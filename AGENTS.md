@@ -3,7 +3,7 @@
 Goal: Guitar Hero III (PS2) in Blood, as close to the original as possible, in the browser and as a native app, later
 at 1080p. Order of importance: the game itself, then the crowd, stage and effects, then everything else.
 
-The method is that of GH2, in `../gh2-decomp` (`git@github.com:vblinden/gh2-decomp.git`). Read its `README.md` and
+The method is that of GH2, in `../gh2` (`git@github.com:vblinden/gh2.git`). Read its `README.md` and
 `HANDOVER.md` first. Then read `docs/INVENTORY.md` and `docs/FORMATS.md` here. Run `tools/extract_all.sh <ISO>` before
 anything else; it must end with `5681 at a symbol start`.
 
@@ -22,7 +22,7 @@ anything else; it must end with `5681 at a symbol start`.
 
 ## What carries over from GH2
 
-| From `../gh2-decomp` | Use here |
+| From `../gh2` | Use here |
 |---|---|
 | `port/native/host.c`, `main.c`, `stage_threads.h` | SDL2 host: smooth song clock, HiDPI, background song decoding, stage threads |
 | `port/web/` | Browser host, stage workers, audio worklet |
@@ -54,7 +54,7 @@ Finish each "done when" before the next phase. Phases 4 and 5 can run at the sam
 1. **Decompile.** Install Ghidra with the `ghidra-emotionengine-reloaded` extension (language `r5900:LE:32:default`;
    the default MIPS language gets many instructions wrong). Import `disc/SLES_549.62`, then apply the names from
    `tools/symbols.py ghidra expanded/localf.bin` with `ImportSymbolsScript.py`, and export with the GH2 scripts. The
-   commands are in `../gh2-decomp/decomp/README.md`. *This import has not been tried yet.*
+   commands are in `../gh2/docs/DECOMP.md`. *This import has not been tried yet.*
    For one function you do not need Ghidra:
    ```sh
    /opt/homebrew/opt/llvm/bin/llvm-objdump -d --mcpu=r5900 --start-address=0x2af580 --stop-address=0x2af668 disc/SLES_549.62

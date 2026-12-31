@@ -2,7 +2,7 @@
 // the main thread only draws the highway and HUD on top of the newest finished
 // picture, which is one frame behind. Each worker has its own core state and
 // draws its share of the rows. Without a picture the core draws the stage
-// itself. After ../gh2-decomp/port/native/stage_threads.h.
+// itself. After ../gh2/port/native/stage_threads.h.
 #ifndef GH3_STAGE_THREADS_H
 #define GH3_STAGE_THREADS_H
 
