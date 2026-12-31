@@ -1,0 +1,224 @@
+namespace gh3.save
+
+// The port's save file: the main VM's global tag store (user options, store
+// ownership and cash, band names, character params, progression, cheat
+// unlocks and calibration values) in a documented little-endian format.
+// This is NOT the PS2 memory card format: the PS2 header is documented in
+// docs/CAMPAIGN.md, but the byte layout of its two script struct blocks
+// (Script::WriteToBuffer/ReadFromBuffer) is not decoded. docs/PERSISTENCE.md
+// describes this format, the hosts and what is saved.
+
+pub const OK: u32 = 0u32
+pub const BAD_FORMAT: u32 = 1u32
+pub const NOT_READY: u32 = 2u32
+pub const UNSUPPORTED: u32 = 3u32
+
+pub const VERSION: u32 = 1u32
+pub const HEADER: u32 = 32u32
+/// Matches qb.blood MAX_TAG_FIELDS / Vm.global_tags capacity (2048), so a
+/// store filled by GlobalTags_UnlockAll or play can still be saved.
+pub const MAX_TAGS: u32 = 2048u32
+const MAX_STRING: u32 = 1024u32
+const MAGIC: [u8; 4] = ['G', 'H', '3', 'S']
+
+const K_NONE: u32 = 0u32
+const K_INT: u32 = 1u32
+const K_FLOAT: u32 = 2u32
+const K_NAME: u32 = 3u32
+// Strings (STRING and runtime RSTRING tags) are stored as a byte string.
+const K_STRING: u32 = 4u32
+const K_PAIR: u32 = 5u32
+const K_WSTRING: u32 = 9u32
+const K_GLOBALREF: u32 = 10u32
+
+fn pad4(n: u32) -> u32 { (n + 3u32) & 0xfffffffcu32 }
+
+fn rd32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) |
+        (d[o + 3u64].to_u32() << 24u32)
+}
+
+fn put32(mut d: [u8], o: u64, v: u32) {
+    d[o] = (v & 255u32).to_u8()
+    d[o + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    d[o + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    d[o + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+fn crc32(data: [u8]) -> u32 {
+    let c = 0xffffffffu32
+    for b in data {
+        c = c ^ b.to_u32()
+        for _ in 0u32..8u32 {
+            c = if (c & 1u32) != 0u32 { (c >> 1u32) ^ 0xedb88320u32 } else { c >> 1u32 }
+        }
+    }
+    c ^ 0xffffffffu32
+}
+
+/// Kinds the save format carries. Complex tag values (STRUCT, ARRAY, VECTOR)
+/// are refused rather than silently dropped.
+fn supported(kind: u32) -> bool {
+    kind == K_NONE || kind == K_INT || kind == K_FLOAT || kind == K_NAME ||
+        kind == K_STRING || kind == K_PAIR || kind == K_WSTRING || kind == K_GLOBALREF ||
+        kind == 11u32
+}
+
+fn is_string_tag(kind: u32) -> bool { kind == gh3.qb.STRING || kind == gh3.qb.RSTRING }
+
+fn record_size(v: gh3.qb.Value) -> u32 {
+    if !supported(v.kind) { return 0u32 }
+    if is_string_tag(v.kind) { 20u32 + pad4(v.b) } else { 20u32 }
+}
+
+/// Bytes `write` needs for the current tag store, or 0 if a tag cannot be
+/// represented or there are too many tags.
+pub fn encoded_size(vm: gh3.qb.Vm) -> u32 {
+    if vm.tag_count > MAX_TAGS { return 0u32 }
+    let total = HEADER
+    for i in 0u32..vm.tag_count {
+        let sz = record_size(vm.global_tags[i.to_u64()].value)
+        if sz == 0u32 { return 0u32 }
+        total += sz
+    }
+    total
+}
+
+/// Serialize the tag store into `out`. Returns the number of bytes written,
+/// or 0 when the buffer is too small or a tag is unsupported.
+pub fn write(vm: gh3.qb.Vm, blob: [u8], mut out: [u8]) -> u32 {
+    let total = encoded_size(vm)
+    if total == 0u32 || out.len() < total.to_u64() { return 0u32 }
+    let payload = total - HEADER
+    for i in 0u32..4u32 { out[i.to_u64()] = MAGIC[i.to_u64()] }
+    put32(mut out, 4u64, VERSION)
+    put32(mut out, 8u64, vm.tag_count)
+    put32(mut out, 12u64, payload)
+    put32(mut out, 16u64, 0u32)
+    put32(mut out, 20u64, 0u32)
+    put32(mut out, 24u64, 0u32)
+    put32(mut out, 28u64, 0u32)
+    let pos = HEADER
+    for i in 0u32..vm.tag_count {
+        let tag = vm.global_tags[i.to_u64()]
+        let v = tag.value
+        let kind = if is_string_tag(v.kind) { K_STRING } else { v.kind }
+        put32(mut out, pos.to_u64(), tag.section)
+        put32(mut out, (pos + 4u32).to_u64(), tag.key)
+        put32(mut out, (pos + 8u32).to_u64(), kind)
+        if is_string_tag(v.kind) {
+            let bytes = gh3.qb.string_bytes(vm, blob, v)
+            if bytes.len().to_u32() != v.b { return 0u32 }
+            put32(mut out, (pos + 12u32).to_u64(), v.b)
+            put32(mut out, (pos + 16u32).to_u64(), 0u32)
+            for k in 0u32..v.b { out[(pos + 20u32 + k).to_u64()] = bytes[k.to_u64()] }
+            let padded = pad4(v.b)
+            for k in v.b..padded { out[(pos + 20u32 + k).to_u64()] = 0u8 }
+            pos += 20u32 + padded
+        } else {
+            put32(mut out, (pos + 12u32).to_u64(), v.a)
+            put32(mut out, (pos + 16u32).to_u64(), v.b)
+            pos += 20u32
+        }
+    }
+    if pos != total { return 0u32 }
+    let crc = crc32(out[HEADER.to_u64()..total.to_u64()])
+    put32(mut out, 16u64, crc)
+    total
+}
+
+fn put_tag(mut vm: gh3.qb.Vm, section: u32, key: u32, value: gh3.qb.Value) -> bool {
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == section && vm.global_tags[i.to_u64()].key == key {
+            vm.global_tags[i.to_u64()].value = value
+            return true
+        }
+    }
+    if vm.tag_count >= MAX_TAGS { return false }
+    vm.global_tags[vm.tag_count.to_u64()] = gh3.qb.GlobalTag { section: section, key: key, value: value }
+    vm.tag_count += 1u32
+    true
+}
+
+/// Check a save payload without touching `vm`. Returns the payload end offset
+/// or 0 on a malformed file.
+fn validate(data: [u8]) -> u64 {
+    if data.len() < HEADER.to_u64() { return 0u64 }
+    for i in 0u32..4u32 { if data[i.to_u64()] != MAGIC[i.to_u64()] { return 0u64 } }
+    if rd32(data, 4u64) != VERSION { return 0u64 }
+    let tag_count = rd32(data, 8u64)
+    let payload = rd32(data, 12u64)
+    let crc = rd32(data, 16u64)
+    if tag_count > MAX_TAGS { return 0u64 }
+    let end = HEADER.to_u64() + payload.to_u64()
+    if end > data.len() { return 0u64 }
+    if crc32(data[HEADER.to_u64()..end]) != crc { return 0u64 }
+    let pos = HEADER.to_u64()
+    for _ in 0u32..tag_count {
+        if pos + 20u64 > end { return 0u64 }
+        let kind = rd32(data, pos + 8u64)
+        if !supported(kind) || kind == gh3.qb.RSTRING { return 0u64 }
+        if kind == K_STRING {
+            let len = rd32(data, pos + 12u64)
+            if len > MAX_STRING { return 0u64 }
+            let step = 20u32 + pad4(len)
+            if pos + step.to_u64() > end { return 0u64 }
+            pos += step.to_u64()
+        } else {
+            pos += 20u64
+        }
+    }
+    if pos != end { return 0u64 }
+    end
+}
+
+/// Validate and load `data` into `vm`, replacing its global tag store with the
+/// saved one. The caller passes the qb blob so saved strings can be resolved to
+/// existing constants or stored as runtime strings. Returns OK, BAD_FORMAT or
+/// UNSUPPORTED.
+pub fn read_into(mut vm: gh3.qb.Vm, blob: [u8], data: [u8]) -> u32 {
+    let end = validate(data)
+    if end == 0u64 { return BAD_FORMAT }
+    let tag_count = rd32(data, 8u64)
+    // Validate before clearing so a bad file leaves the current tags alone.
+    vm.tag_count = 0u32
+    let pos = HEADER
+    for _ in 0u32..tag_count {
+        let p = pos.to_u64()
+        let section = rd32(data, p)
+        let key = rd32(data, p + 4u64)
+        let kind = rd32(data, p + 8u64)
+        let a = rd32(data, p + 12u64)
+        let b = rd32(data, p + 16u64)
+        let value = if kind == K_STRING {
+            let bytes = data[p + 20u64..p + 20u64 + a.to_u64()]
+            let found = if blob.len() >= 24u64 { gh3.qb.string_const(vm, blob, bytes) } else { gh3.qb.Value {} }
+            if found.kind == gh3.qb.STRING {
+                found
+            } else {
+                let s = gh3.qb.alloc_rstring(mut vm, bytes, a)
+                if s.kind != gh3.qb.RSTRING && a != 0u32 { return UNSUPPORTED }
+                s
+            }
+        } else {
+            gh3.qb.Value { kind: kind, a: a, b: b }
+        }
+        if !put_tag(mut vm, section, key, value) { return UNSUPPORTED }
+        pos += 20u32 + if kind == K_STRING { pad4(a) } else { 0u32 }
+    }
+    OK
+}
+
+/// A cheap fingerprint of the tag store for autosave change detection.
+pub fn tags_hash(vm: gh3.qb.Vm) -> u64 {
+    let h = 7u64
+    for i in 0u32..vm.tag_count {
+        let t = vm.global_tags[i.to_u64()]
+        h = (h * 131u64 + t.section.to_u64()) % 1000000007u64
+        h = (h * 131u64 + t.key.to_u64()) % 1000000007u64
+        h = (h * 131u64 + t.value.kind.to_u64()) % 1000000007u64
+        h = (h * 131u64 + t.value.a.to_u64()) % 1000000007u64
+        h = (h * 131u64 + t.value.b.to_u64()) % 1000000007u64
+    }
+    h
+}

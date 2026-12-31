@@ -1,0 +1,294 @@
+namespace gh3.band
+
+// Reads band.bin (tools/build_band.py, docs/BAND.md): skeleton, body clips and skinning. No drawing.
+// Blending between keys is a normalized lerp, a guess: the original's VU code is not decoded.
+
+/// A rotation (x, y, z, w) and a translation.
+@derive(Copy)
+pub struct Xf {
+    pub qx: f32,
+    pub qy: f32,
+    pub qz: f32,
+    pub qw: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+fn rd_u16(d: [u8], o: u64) -> u32 { d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) }
+
+fn rd_i16(d: [u8], o: u64) -> i32 {
+    let v = rd_u16(d, o).to_i32()
+    if v >= 32768i32 { v - 65536i32 } else { v }
+}
+
+fn rd_f32(d: [u8], o: u64) -> f32 { std.f32.from_bits(gh3.draw.rd_u32(d, o)) }
+
+fn at(d: [u8], o: u64) -> u64 { gh3.draw.rd_u32(d, o).to_u64() }
+
+pub fn bone_count(d: [u8]) -> u32 { gh3.draw.rd_u32(d, 8u64) }
+
+pub fn valid(d: [u8]) -> bool {
+    d.len() >= HEADER_SIZE.to_u64() && gh3.draw.rd_u32(d, 0u64) == 0x42334847u32 && gh3.draw.rd_u32(d, 4u64) == 1u32 &&
+        at(d, 48u64) == d.len()
+}
+
+fn bone_at(d: [u8], bone: u32) -> u64 { at(d, 28u64) + (bone * BONE_SIZE).to_u64() }
+
+/// -1 for the root. A parent always comes before its children.
+pub fn parent(d: [u8], bone: u32) -> i32 { gh3.draw.rd_i32(d, bone_at(d, bone) + 4u64) }
+
+/// Index of the bone whose name QbKey is `key`, or -1.
+pub fn bone_named(d: [u8], key: u32) -> i32 {
+    if !valid(d) { return -1i32 }
+    for bone in 0u32..gh3.draw.rd_u32(d, 8u64) {
+        if gh3.draw.rd_u32(d, bone_at(d, bone)) == key { return bone.cast_signed() }
+    }
+    -1i32
+}
+
+/// The neutral pose, relative to the parent.
+pub fn rest(d: [u8], bone: u32) -> Xf {
+    let o = bone_at(d, bone)
+    Xf {
+        x: rd_f32(d, o + 8u64), y: rd_f32(d, o + 12u64), z: rd_f32(d, o + 16u64),
+        qx: rd_f32(d, o + 20u64), qy: rd_f32(d, o + 24u64), qz: rd_f32(d, o + 28u64), qw: rd_f32(d, o + 32u64),
+    }
+}
+
+fn rotate(q: Xf, v: Vec3) -> Vec3 {
+    let tx = 2.0 * (q.qy * v.z - q.qz * v.y)
+    let ty = 2.0 * (q.qz * v.x - q.qx * v.z)
+    let tz = 2.0 * (q.qx * v.y - q.qy * v.x)
+    Vec3 {
+        x: v.x + q.qw * tx + q.qy * tz - q.qz * ty,
+        y: v.y + q.qw * ty + q.qz * tx - q.qx * tz,
+        z: v.z + q.qw * tz + q.qx * ty - q.qy * tx,
+    }
+}
+
+/// `child` expressed in the frame `p` is in.
+pub fn compose(p: Xf, child: Xf) -> Xf {
+    let t = rotate(p, Vec3 { x: child.x, y: child.y, z: child.z })
+    Xf {
+        qx: p.qw * child.qx + p.qx * child.qw + p.qy * child.qz - p.qz * child.qy,
+        qy: p.qw * child.qy - p.qx * child.qz + p.qy * child.qw + p.qz * child.qx,
+        qz: p.qw * child.qz + p.qx * child.qy - p.qy * child.qx + p.qz * child.qw,
+        qw: p.qw * child.qw - p.qx * child.qx - p.qy * child.qy - p.qz * child.qz,
+        x: p.x + t.x, y: p.y + t.y, z: p.z + t.z,
+    }
+}
+
+pub fn inverse(a: Xf) -> Xf {
+    let c = Xf { qx: -a.qx, qy: -a.qy, qz: -a.qz, qw: a.qw, x: 0.0, y: 0.0, z: 0.0 }
+    let t = rotate(c, Vec3 { x: a.x, y: a.y, z: a.z })
+    Xf { qx: c.qx, qy: c.qy, qz: c.qz, qw: c.qw, x: -t.x, y: -t.y, z: -t.z }
+}
+
+pub fn apply(a: Xf, v: Vec3) -> Vec3 {
+    let r = rotate(a, v)
+    Vec3 { x: r.x + a.x, y: r.y + a.y, z: r.z + a.z }
+}
+
+fn clip_at(d: [u8], clip: u32) -> u64 { at(d, 40u64) + (clip * CLIP_SIZE).to_u64() }
+
+/// Seconds.
+pub fn duration(d: [u8], clip: u32) -> f32 { rd_f32(d, clip_at(d, clip) + 8u64) }
+
+/// A clip to lay over another one; pose() does not take these.
+pub fn is_difference(d: [u8], clip: u32) -> bool { gh3.draw.rd_u32(d, clip_at(d, clip) + 12u64) & 2u32 != 0u32 }
+
+fn frame_of(d: [u8], keys: u64, i: u32) -> f32 { rd_u16(d, keys + (i * KEY_SIZE).to_u64()).to_f32() }
+
+/// The key at or before `frame`; the one after it is used too unless this is the last.
+fn key_before(d: [u8], keys: u64, count: u32, frame: f32) -> u32 {
+    let lo = 0u32
+    let hi = count - 1u32
+    while lo < hi {
+        let mid = (lo + hi + 1u32) / 2u32
+        if frame_of(d, keys, mid) <= frame { lo = mid } else { hi = mid - 1u32 }
+    }
+    lo
+}
+
+fn fraction(d: [u8], keys: u64, i: u32, j: u32, frame: f32) -> f32 {
+    if i == j { return 0.0 }
+    let a = frame_of(d, keys, i)
+    let b = frame_of(d, keys, j)
+    if b > a { std.f32.clamp((frame - a) / (b - a), 0.0, 1.0) } else { 0.0 }
+}
+
+fn rotation_key(d: [u8], keys: u64, i: u32) -> Xf {
+    let o = keys + (i * KEY_SIZE).to_u64()
+    let x = rd_i16(d, o + 2u64).to_f32() / 32768.0
+    let y = rd_i16(d, o + 4u64).to_f32() / 32768.0
+    let z = rd_i16(d, o + 6u64).to_f32() / 32768.0
+    let w = std.f32.sqrt(std.f32.max(0.0, 1.0 - x * x - y * y - z * z))
+    Xf { qx: x, qy: y, qz: z, qw: w, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+fn translation_key(d: [u8], keys: u64, i: u32) -> Vec3 {
+    let o = keys + (i * KEY_SIZE).to_u64()
+    Vec3 {
+        x: rd_i16(d, o + 2u64).to_f32() / 256.0,
+        y: rd_i16(d, o + 4u64).to_f32() / 256.0,
+        z: rd_i16(d, o + 6u64).to_f32() / 256.0,
+    }
+}
+
+/// The bone relative to its parent at `seconds` into a full (not difference) clip; the last key is held.
+pub fn local(d: [u8], clip: u32, bone: u32, seconds: f32) -> Xf {
+    let out = rest(d, bone)
+    let c = clip_at(d, clip)
+    let tracks = gh3.draw.rd_u32(d, c + 16u64)
+    let first = at(d, c + 20u64)
+    let frame = seconds * 60.0
+    let relative = gh3.draw.rd_u32(d, c + 12u64) & 1u32 != 0u32
+    for n in 0u32..tracks {
+        let t = first + (n * TRACK_SIZE).to_u64()
+        if rd_u16(d, t) != bone { continue }
+        let rotations = rd_u16(d, t + 4u64)
+        let translations = rd_u16(d, t + 6u64)
+        if rotations > 0u32 {
+            let keys = at(d, t + 8u64)
+            let i = key_before(d, keys, rotations, frame)
+            let j = if i + 1u32 < rotations { i + 1u32 } else { i }
+            let f = fraction(d, keys, i, j, frame)
+            let a = rotation_key(d, keys, i)
+            let b = rotation_key(d, keys, j)
+            let s = if a.qx * b.qx + a.qy * b.qy + a.qz * b.qz + a.qw * b.qw < 0.0 { -1.0 } else { 1.0 }
+            let x = a.qx + (b.qx * s - a.qx) * f
+            let y = a.qy + (b.qy * s - a.qy) * f
+            let z = a.qz + (b.qz * s - a.qz) * f
+            let w = a.qw + (b.qw * s - a.qw) * f
+            let len = std.f32.sqrt(x * x + y * y + z * z + w * w)
+            out.qx = x / len
+            out.qy = y / len
+            out.qz = z / len
+            out.qw = w / len
+        }
+        if translations > 0u32 {
+            let keys = at(d, t + 12u64)
+            let i = key_before(d, keys, translations, frame)
+            let j = if i + 1u32 < translations { i + 1u32 } else { i }
+            let f = fraction(d, keys, i, j, frame)
+            let a = translation_key(d, keys, i)
+            let b = translation_key(d, keys, j)
+            let x = a.x + (b.x - a.x) * f
+            let y = a.y + (b.y - a.y) * f
+            let z = a.z + (b.z - a.z) * f
+            if relative {
+                out.x += x
+                out.y += y
+                out.z += z
+            } else {
+                out.x = x
+                out.y = y
+                out.z = z
+            }
+        }
+        break
+    }
+    out
+}
+
+/// World transform of every bone in the neutral pose.
+pub fn bind_pose(d: [u8]) -> Vec<Xf> {
+    let n = bone_count(d)
+    let world = Vec.with_capacity<Xf>(n.to_u64())
+    for bone in 0u32..n {
+        let p = parent(d, bone)
+        let l = rest(d, bone)
+        let w = if p < 0i32 { l } else { compose(world[p.to_u64()], l) }
+        world.push(move w)
+    }
+    world
+}
+
+/// World transform of every bone at `seconds` into a clip. No inverse kinematics.
+pub fn pose(d: [u8], clip: u32, seconds: f32) -> Vec<Xf> {
+    let n = bone_count(d)
+    let world = Vec.with_capacity<Xf>(n.to_u64())
+    for bone in 0u32..n {
+        let p = parent(d, bone)
+        let l = local(d, clip, bone, seconds)
+        let w = if p < 0i32 { l } else { compose(world[p.to_u64()], l) }
+        world.push(move w)
+    }
+    world
+}
+
+@derive(Copy)
+pub struct Mesh {
+    pub texture: u32,
+    pub vertices: u64,
+    pub vertex_count: u32,
+    pub triangles: u64,
+    pub triangle_count: u32,
+}
+
+pub fn mesh(d: [u8], i: u32) -> Mesh {
+    let o = at(d, 32u64) + (i * MESH_SIZE).to_u64()
+    Mesh {
+        texture: gh3.draw.rd_u32(d, o), vertices: at(d, o + 4u64), vertex_count: gh3.draw.rd_u32(d, o + 8u64),
+        triangles: at(d, o + 12u64), triangle_count: gh3.draw.rd_u32(d, o + 16u64),
+    }
+}
+
+/// Position of a vertex: each of its bones moves it from the neutral pose, blended by weight (of 32).
+/// `moves[b]` is compose(world[b], inverse(bind[b])).
+pub fn skin(d: [u8], m: Mesh, vertex: u32, moves: [Xf]) -> Vec3 {
+    let o = m.vertices + (vertex * VERTEX_SIZE).to_u64()
+    let v = Vec3 { x: rd_f32(d, o), y: rd_f32(d, o + 4u64), z: rd_f32(d, o + 8u64) }
+    let out = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for k in 0u64..4u64 {
+        let weight = d[o + 28u64 + k].to_f32() / 32.0
+        if weight > 0.0 {
+            let p = apply(moves[d[o + 24u64 + k].to_u64()], v)
+            out.x += p.x * weight
+            out.y += p.y * weight
+            out.z += p.z * weight
+        }
+    }
+    out
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0001 }
+
+test "a child turns with its parent" {
+    // A quarter turn about z, then one unit along x.
+    let h = 0.70710677f32
+    let p = Xf { qx: 0.0, qy: 0.0, qz: h, qw: h, x: 0.0, y: 1.0, z: 0.0 }
+    let c = Xf { qx: 0.0, qy: 0.0, qz: 0.0, qw: 1.0, x: 1.0, y: 0.0, z: 0.0 }
+    let w = compose(p, c)
+    assert near(w.x, 0.0) && near(w.y, 2.0) && near(w.z, 0.0)
+    let back = apply(inverse(p), Vec3 { x: w.x, y: w.y, z: w.z })
+    assert near(back.x, 1.0) && near(back.y, 0.0) && near(back.z, 0.0)
+}
+
+fn keys_at(frames: [u32]) -> Vec<u8> {
+    let d = Vec.with_capacity<u8>(frames.len() * KEY_SIZE.to_u64())
+    for i in 0u64..frames.len() {
+        d.push((frames[i] & 255u32).to_u8())
+        d.push((frames[i] >> 8u32).to_u8())
+        for _ in 0u32..6u32 { d.push(0u8) }
+    }
+    d
+}
+
+test "the keys around a frame are found, and the last one is held" {
+    let d = keys_at([0u32, 10u32, 30u32])
+    assert key_before(d, 0u64, 3u32, 0.0) == 0u32
+    assert key_before(d, 0u64, 3u32, 9.5) == 0u32
+    assert key_before(d, 0u64, 3u32, 10.0) == 1u32
+    assert key_before(d, 0u64, 3u32, 99.0) == 2u32
+    assert near(fraction(d, 0u64, 1u32, 2u32, 15.0), 0.25)
+    assert near(fraction(d, 0u64, 2u32, 2u32, 99.0), 0.0)
+}

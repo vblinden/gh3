@@ -1,0 +1,791 @@
+namespace gh3.bandmenu
+
+// MANAGE BAND: the disc's create_choose_band_menu and create_manage_band_menu
+// run through gh3.qb in MenuState.sub_vm, the band name tags they read and the
+// options -> choose band -> manage band -> options path.
+
+const DT: f32 = 1.0f32 / 60.0f32
+const START: u32 = 1u32 << 8u32
+const UP: u32 = 1u32 << 9u32
+const DOWN: u32 = 1u32 << 10u32
+const RIGHT: u32 = 1u32 << 12u32
+const ACCEPT: u32 = 1u32 << 13u32
+const BACK: u32 = 1u32 << 14u32
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn bfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn near(a: f32, b: f32) -> bool { a - b < 0.02f32 && b - a < 0.02f32 }
+
+fn half_rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    (r >> 1u32) | ((g >> 1u32) << 8u32) | ((b >> 1u32) << 16u32) | ((a >> 1u32) << 24u32)
+}
+
+fn band_white_art() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn band_text_is(vm: gh3.qb.Vm, blob: [u8], id: u32, want: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    if e.kind != gh3.qb.KIND_TEXT { return false }
+    let have = gh3.qb.text_of(vm, blob, e)
+    let w: [u8] = want
+    if have.len() != w.len() { return false }
+    for i in 0u64..have.len() { if have[i] != w[i] { return false } }
+    true
+}
+
+fn band_child_text_contains(vm: gh3.qb.Vm, blob: [u8], parent: u32, want: str) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && e.kind == gh3.qb.KIND_TEXT && band_text_is(vm, blob, e.id, want) {
+            return true
+        }
+    }
+    false
+}
+
+fn band_focus_children(vm: gh3.qb.Vm, menu: str) -> u32 {
+    let p = key(menu)
+    let n = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == p && !e.hidden && gh3.qb.focusable(vm, e.id) { n += 1u32 }
+    }
+    n
+}
+
+fn band_row(vm: gh3.qb.Vm, menu: str, index: u32) -> gh3.qb.Element {
+    let p = key(menu)
+    let seen = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == p && !e.hidden && gh3.qb.focusable(vm, e.id) {
+            if seen == index { return e }
+            seen += 1u32
+        }
+    }
+    gh3.qb.Element {}
+}
+
+fn band_child_sprite(vm: gh3.qb.Vm, parent: u32, texture: str) -> gh3.qb.Element {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && e.kind == gh3.qb.KIND_SPRITE && e.texture == key(texture) { return e }
+    }
+    gh3.qb.Element {}
+}
+
+fn band_goto_choose(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    if !gh3.qb.menu_enter_options(mut st, blob, art) { return false }
+    for _ in 0u32..3u32 {
+        let _ = gh3.qb.menu_step_options(mut st, blob, DOWN)
+    }
+    if st.option != 3u32 { return false }
+    if gh3.qb.menu_step_options(mut st, blob, ACCEPT) != gh3.qb.OPT_ACCEPT { return false }
+    if st.hint_item != 0u32 || gh3.qb.option_sub_kind(3u32) != gh3.qb.SUB_CHOOSE_BAND { return false }
+    gh3.qb.manage_band_enter(mut st, blob, art)
+}
+
+fn band_open_choose(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    let ok = gh3.qb.menu_build(mut st, blob, art)
+    if !ok { return false }
+    band_goto_choose(mut st, blob, art)
+}
+
+test "band name tags are seeded and the keys match the script's format" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.band_info_section(1u32) == key("band1_info_p1_career")
+    assert gh3.qb.band_info_section(2u32) == key("band2_info_p1_career")
+    assert gh3.qb.band_info_section(5u32) == key("band5_info_p1_career")
+    // setup_bandtags seeds band1..band(CAREER_BANDS+1) for both careers.
+    for i in 1u32..=gh3.campaign.CAREER_BANDS + 1u32 {
+        let v = gh3.qb.global_tag(st.vm, gh3.qb.band_info_section(i), key("name"))
+        assert v.kind == gh3.qb.STRING && v.b == 0u32
+        assert gh3.qb.band_name_is_empty(st.vm, i)
+    }
+    assert gh3.qb.number(gh3.qb.global_tag(st.vm, key("Progression"), key("current_band"))) == 1.0
+    assert gh3.qb.number(gh3.qb.global_value(st.vm, key("current_band"))) == 1.0
+    // A real STRING from the blob can be a band name; RSTRING/NONE handling is
+    // the same emptiness test.
+    let name = gh3.qb.string_const(st.vm, blob, "OPTIONS")
+    assert name.kind == gh3.qb.STRING && name.b == 7u32
+    gh3.qb.set_global_tag(mut st.vm, gh3.qb.band_info_section(2u32), key("name"), name)
+    assert !gh3.qb.band_name_is_empty(st.vm, 2u32)
+    assert gh3.qb.band_name_is_empty(st.vm, 1u32)
+}
+
+test "MANAGE BAND opens the real choose band menu with tags, focus, navigation and Back" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert band_open_choose(mut st, blob, art)
+    assert st.built && st.options_built && st.sub == gh3.qb.MENU_OPTION_SUB
+    assert st.sub_built && st.sub_kind == gh3.qb.SUB_CHOOSE_BAND && st.sub_focus == 0u32
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(st.sub_vm) == 35u32
+    // Two focus events: new_menu's before the rows existed, then menu_enter_sub's.
+    assert st.sub_vm.events == 2u32
+    assert gh3.qb.running(st.sub_vm) == 0u32
+
+    // Backdrop, ticket, random ticket graphic and overlay are the script's.
+    let bd = gh3.qb.element(st.sub_vm, key("menu_backdrop"))
+    assert bd.kind == gh3.qb.KIND_SPRITE && bd.texture == key("Venue_BG")
+    let ticket = gh3.qb.element(st.sub_vm, key("ticket_image"))
+    assert ticket.texture == key("band_name_ticket") && near(ticket.x, 640.0) && near(ticket.y, 360.0)
+    let overlay = gh3.qb.element(st.sub_vm, key("ticket_overlay"))
+    assert overlay.texture == key("band_name_ticket_bar_overlay")
+    let random = gh3.qb.element(st.sub_vm, key("random_image"))
+    assert random.texture == key("band_name_graphic01") || random.texture == key("band_name_graphic02") ||
+        random.texture == key("band_name_graphic03")
+    assert gh3.qb.element(st.sub_vm, key("logo_vault_image")).texture == key("setlist_icon_generic")
+    let big = gh3.qb.element(st.sub_vm, key("big_blue_box"))
+    assert big.kind == gh3.qb.KIND_SPRITE && !big.hidden
+
+    // Five band rows from the p1_career name tags, all '- NEW BAND -' at first.
+    assert band_focus_children(st.sub_vm, "vmenu_choose_band") == 5u32
+    assert band_child_text_contains(st.sub_vm, blob, big.id, "CHOOSE BAND")
+    for i in 0u32..5u32 {
+        let row = band_row(st.sub_vm, "vmenu_choose_band", i)
+        assert band_text_is(st.sub_vm, blob, row.id, "- NEW BAND -")
+        assert near(gh3.qb.placed(st.sub_vm, row.id).x, 725.0)
+        assert near(gh3.qb.placed(st.sub_vm, row.id).y, 285.0 + i.to_f32() * 55.0)
+        assert near(row.rot_angle, -2.0)
+        assert row.font == key("text_a4")   // text_a3 is not on the disc
+    }
+    let focus_rgba = half_rgba(255u32, 220u32, 140u32, 255u32)
+    let unfocus_rgba = half_rgba(90u32, 25u32, 5u32, 255u32)
+    let r0 = band_row(st.sub_vm, "vmenu_choose_band", 0u32)
+    let r1 = band_row(st.sub_vm, "vmenu_choose_band", 1u32)
+    assert r0.rgba == focus_rgba && r0.scale_x == 1.5 && r0.scale_y == 1.3
+    assert r1.rgba == unfocus_rgba && r1.scale_x == 1.5 && r1.scale_y == 1.3
+    let hl = band_child_sprite(st.sub_vm, big.id, "white")
+    assert hl.id != 0u32 && near(hl.x, 6.0) && near(hl.y, 96.0)
+    assert near(hl.dims_x, 656.0) && near(hl.dims_y, 48.0) && near(hl.rot_angle, 0.0)
+    assert near(gh3.qb.placed(st.sub_vm, hl.id).rot / 0.0174533, -2.0)
+    assert hl.rgba == half_rgba(205u32, 105u32, 110u32, 255u32)
+
+    // Down moves focus through the script's own focus/unfocus handlers and
+    // moves the highlight bar to the row's slice.
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32 && st.sub_vm.error == gh3.qb.OK
+    assert band_row(st.sub_vm, "vmenu_choose_band", 0u32).rgba == unfocus_rgba
+    assert band_row(st.sub_vm, "vmenu_choose_band", 1u32).rgba == focus_rgba
+    let hl1 = gh3.qb.element(st.sub_vm, hl.id)
+    assert near(hl1.x, 6.0) && near(hl1.y, 145.0) && near(hl1.dims_x, 656.0) && near(hl1.dims_y, 58.0)
+    // Down three more to index 4; Down wraps to 0; Up wraps back to 4.
+    for _ in 0u32..3u32 { assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE }
+    assert st.sub_focus == 4u32
+    assert near(gh3.qb.element(st.sub_vm, hl.id).y, 312.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 0u32
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 4u32
+    // Accept on an empty slot asks for the band name entry screen
+    // (menu_choose_band_make_selection select_new_band).
+    let before = gh3.qb.global_tag(st.sub_vm, gh3.qb.band_info_section(5u32), key("name"))
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert st.band == 5u32 && st.band_mode == gh3.qb.BAND_MODE_MANAGE
+    assert st.hint_item == 0u32 && st.hint_ms == 0.0
+    assert st.sub_kind == gh3.qb.SUB_CHOOSE_BAND && st.sub_vm.error == gh3.qb.OK
+    assert before.kind == gh3.qb.STRING && before.b == 0u32
+    // Moving still moves focus in the choose band menu.
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 3u32
+
+    // Back returns to the options menu with its focus (row 3) intact.
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.option == 3u32 && st.options_built
+    assert !st.sub_built && st.sub_kind == gh3.qb.SUB_NONE
+    assert gh3.qb.element_exists(st.options_vm, key("om_black_bg"))
+    assert gh3.qb.element(st.options_vm, key("om_text_4")).rgba != 0u32
+    assert st.vm.error == gh3.qb.OK
+}
+
+test "an existing band opens the real manage band screen; Rename/Delete open their screens" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let name = gh3.qb.string_const(st.vm, blob, "OPTIONS")
+    assert name.kind == gh3.qb.STRING
+    gh3.qb.set_global_tag(mut st.vm, gh3.qb.band_info_section(2u32), key("name"), name)
+    // Open OPTIONS -> MANAGE BAND and focus band slot 2.
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    for _ in 0u32..3u32 { let _ = gh3.qb.menu_step_options(mut st, blob, DOWN) }
+    assert st.option == 3u32
+    assert gh3.qb.menu_step_options(mut st, blob, ACCEPT) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHOOSE_BAND)
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32
+    // The second row shows the name from the band2_info_p1_career tag.
+    let row = band_row(st.sub_vm, "vmenu_choose_band", 1u32)
+    assert band_text_is(st.sub_vm, blob, row.id, "OPTIONS")
+    // The other slots stay '- NEW BAND -'.
+    let other = band_row(st.sub_vm, "vmenu_choose_band", 0u32)
+    assert band_text_is(st.sub_vm, blob, other.id, "- NEW BAND -")
+    // Accept changes current_band and asks the caller for the manage screen.
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_MANAGE
+    assert st.band == 2u32 && st.hint_item == 0u32
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("current_band"))) == 2.0
+    assert gh3.qb.number(gh3.qb.global_value(st.vm, key("current_band"))) == 2.0
+
+    // Build create_manage_band_menu in sub_vm (what the game does on
+    // SUB_STEP_OPEN_MANAGE).
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_MANAGE_BAND)
+    assert st.sub_kind == gh3.qb.SUB_MANAGE_BAND && st.sub_built
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(st.sub_vm) == 34u32
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("current_band"))) == 2.0
+    assert band_focus_children(st.sub_vm, "mb_vmenu") == 2u32
+    // Backdrop, Venue_Overlay, ticket, title and quoted band name.
+    let bd = gh3.qb.element(st.sub_vm, key("menu_backdrop"))
+    assert bd.texture == key("Venue_BG")
+    assert gh3.qb.element(st.sub_vm, key("light_overlay")).texture == key("Venue_Overlay")
+    let ticket = gh3.qb.element(st.sub_vm, key("ticket_image"))
+    assert ticket.texture == key("band_name_ticket")
+    let helper = gh3.qb.element(st.sub_vm, key("mb_helper_container"))
+    assert band_child_text_contains(st.sub_vm, blob, helper.id, "MANAGE BAND")
+    assert band_child_text_contains(st.sub_vm, blob, helper.id, "''OPTIONS''")
+    let focus_rgba = half_rgba(255u32, 220u32, 140u32, 255u32)
+    let unfocus_rgba = half_rgba(90u32, 25u32, 5u32, 255u32)
+    // First row focused: RENAME BAND in focus colour, scale 1.3; bar at pos 1.
+    let rename = gh3.qb.element(st.sub_vm, key("mb_rename_band_id"))
+    let del = gh3.qb.element(st.sub_vm, key("mb_delete_band_id"))
+    assert band_text_is(st.sub_vm, blob, rename.id, "RENAME  BAND")
+    assert band_text_is(st.sub_vm, blob, del.id, "DELETE  BAND")
+    assert rename.rgba == focus_rgba && near(rename.scale_x, 1.3)
+    assert del.rgba == unfocus_rgba && near(del.scale_x, 1.0)
+    let hl = gh3.qb.element(st.sub_vm, key("mb_hlBarID"))
+    assert near(hl.x, 408.0) && near(hl.y, 382.0) && near(hl.dims_x, 654.0) && near(hl.dims_y, 58.0)
+    assert hl.rgba == half_rgba(205u32, 105u32, 110u32, 255u32)
+
+    // Down focuses DELETE BAND: rename unselects, delete scales/colours, bar 2.
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32 && st.sub_vm.error == gh3.qb.OK
+    let rename1 = gh3.qb.element(st.sub_vm, key("mb_rename_band_id"))
+    let del1 = gh3.qb.element(st.sub_vm, key("mb_delete_band_id"))
+    assert rename1.rgba == unfocus_rgba && near(rename1.scale_x, 1.0)
+    assert del1.rgba == focus_rgba && near(del1.scale_x, 1.3)
+    let hl1 = gh3.qb.element(st.sub_vm, key("mb_hlBarID"))
+    assert near(hl1.x, 408.0) && near(hl1.y, 438.0)
+    // Accept on DELETE BAND asks for the confirm delete popup.
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_DELETE
+    assert st.hint_item == 0u32 && st.hint_ms == 0.0 && st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_MANAGE_BAND && st.band == 2u32
+    assert gh3.qb.band_name_is_empty(st.sub_vm, 2u32) == false
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("current_band"))) == 2.0
+    // Up to RENAME BAND and accept: opens the band name entry for the rename.
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 0u32 && st.hint_item == 0u32
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert st.band_mode == gh3.qb.BAND_MODE_RENAME && st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element(st.sub_vm, key("mb_rename_band_id")).rgba == focus_rgba
+
+    // Back from manage asks for the choose band screen again (stack).
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK_CHOOSE
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHOOSE_BAND)
+    assert st.sub_kind == gh3.qb.SUB_CHOOSE_BAND && st.sub_vm.error == gh3.qb.OK
+    assert st.sub_focus == 0u32 && st.hint_item == 0u32
+    assert gh3.qb.element_count(st.sub_vm) == 35u32
+    assert band_text_is(st.sub_vm, blob, band_row(st.sub_vm, "vmenu_choose_band", 1u32).id, "OPTIONS")
+    // Back from choose returns to options with its VM and row 3 intact.
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.option == 3u32 && st.options_built
+    assert st.options_vm.error == gh3.qb.OK && !st.sub_built
+    assert gh3.qb.band_name_is_empty(st.vm, 2u32) == false
+}
+
+test "choose band and manage band drawing and element positions" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = band_white_art()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let name = gh3.qb.string_const(st.vm, blob, "OPTIONS")
+    gh3.qb.set_global_tag(mut st.vm, gh3.qb.band_info_section(2u32), key("name"), name)
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    for _ in 0u32..3u32 { let _ = gh3.qb.menu_step_options(mut st, blob, DOWN) }
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHOOSE_BAND)
+
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    gh3.draw.clear(mut fb, 0u32)
+    let c = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert c.no_font == 0u32 && c.no_texture == 0u32
+    // 15 sprites (backdrop, big blue box, ticket, random, overlay, highlight,
+    // 3 pills each body+2 ends = 15), 12 texts (title, logo is sprite, 5 rows,
+    // 3 labels, 3 button glyphs), 1 unseen (alpha 0 big_blue_box).
+    assert c.sprites == 15u32 && c.texts == 12u32 && c.unseen >= 1u32
+    let lit = 0u32
+    for px in fb { if px != 0u32 { lit += 1u32 } }
+    assert lit > 100000u32
+
+    // Manage band, focused row 0; layout positions match the script's
+    // coordinates (the row labels sit in the ticket's right column).
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_MANAGE
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_MANAGE_BAND)
+    let rename = gh3.qb.element(st.sub_vm, key("mb_rename_band_id"))
+    let del = gh3.qb.element(st.sub_vm, key("mb_delete_band_id"))
+    assert near(gh3.qb.placed(st.sub_vm, rename.id).x, 732.0)
+    assert near(gh3.qb.placed(st.sub_vm, rename.id).y, 314.0)
+    assert near(gh3.qb.placed(st.sub_vm, del.id).y, 369.98)
+    let title = gh3.qb.element(st.sub_vm, key("mb_helper_container"))
+    assert title.id != 0u32
+    gh3.draw.clear(mut fb, 0u32)
+    let m = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert m.no_font == 0u32 && m.no_texture == 0u32
+    // 15 sprites (backdrop, overlay, ticket, random, underline, highlight,
+    // 3 pills x3), 10 texts (title, band name, 2 rows, 3 helper labels,
+    // 3 button glyphs), 2 unseen (the two empty focus rows).
+    assert m.sprites == 15u32 && m.texts == 10u32 && m.unseen >= 2u32
+    let lit2 = 0u32
+    for px in fb { if px != 0u32 { lit2 += 1u32 } }
+    assert lit2 > 100000u32
+}
+
+fn band_updates(mut vm: gh3.qb.Vm, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut vm, blob, 0.0, DT) }
+}
+
+fn band_tag_name_is(vm: gh3.qb.Vm, blob: [u8], section: str, want: str) -> bool {
+    let v = gh3.qb.global_tag(vm, key(section), key("name"))
+    if v.kind != gh3.qb.STRING && v.kind != gh3.qb.RSTRING && v.kind != gh3.qb.WSTRING { return false }
+    let got = gh3.qb.string_bytes(vm, blob, v)
+    let w: [u8] = want
+    if got.len() != w.len() { return false }
+    for i in 0u64..w.len() { if got[i] != w[i] { return false } }
+    true
+}
+
+fn band_set_name(mut vm: gh3.qb.Vm, blob: [u8], section: str, text: str) {
+    let b: [u8] = text
+    let s = gh3.qb.alloc_rstring(mut vm, b, b.len().to_u32())
+    assert s.kind == gh3.qb.RSTRING
+    gh3.qb.set_global_tag(mut vm, key(section), key("name"), s)
+}
+
+fn band_enter_band(vm: gh3.qb.Vm, blob: [u8]) -> bool {
+    let name = gh3.qb.element(vm, key("band_name_text"))
+    gh3.qb.text_of(vm, blob, name).len() == 0u64
+}
+
+fn band_open_manage(mut st: gh3.qb.MenuState, blob: [u8], art: [u8], slot: u32) -> bool {
+    if !band_goto_choose(mut st, blob, art) { return false }
+    for _ in 0u32..slot - 1u32 {
+        if gh3.qb.menu_step_sub(mut st, blob, DOWN) != gh3.qb.SUB_STEP_MOVE { return false }
+    }
+    if gh3.qb.menu_step_sub(mut st, blob, ACCEPT) != gh3.qb.SUB_STEP_OPEN_MANAGE { return false }
+    gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_MANAGE_BAND)
+}
+
+test "band name entry: new band typed on the on-screen keyboard writes the tags" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert band_open_choose(mut st, blob, art)
+    assert st.sub_kind == gh3.qb.SUB_CHOOSE_BAND && st.band_mode == gh3.qb.BAND_MODE_MANAGE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert st.band == 1u32
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    assert st.sub_kind == gh3.qb.SUB_ENTER_BAND_NAME && st.sub_built && st.sub_vm.error == gh3.qb.OK
+    assert st.sub_vm.events == 1u32   // LaunchEvent focus ebn_marker
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("options_for_manage_band"))) == 1.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("menu_flow_locked"))) == 1.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("new_band_index"))) == 0.0
+    assert st.sub_vm.last_net_func == key("stats_init")
+    // The ticket, backdrop, header, date, sponsor, band text, blinking entry
+    // character and marker, and the four helper pills (NEXT, BACK, UP/DOWN,
+    // ACCEPT) are built by the disc's create_enter_band_name_menu.
+    for id in [key("ebn_container"), key("menu_backdrop"), key("ticket_image"), key("random_image"),
+        key("ebn_header_text"), key("ebn_tour_text"), key("ebn_address_text"), key("ebn_date_text"),
+        key("ebn_sponsor_text"), key("logo_vault_image"), key("band_name_text_container"),
+        key("band_name_text"), key("band_name_entry_char"), key("ebn_marker"),
+        key("user_control_container")] {
+        assert gh3.qb.element_exists(st.sub_vm, id)
+    }
+    let random = gh3.qb.element(st.sub_vm, key("random_image"))
+    assert random.texture == key("band_name_graphic01") || random.texture == key("band_name_graphic02") ||
+        random.texture == key("band_name_graphic03")
+    assert gh3.qb.element(st.sub_vm, key("ebn_marker")).texture == key("band_name_underline")
+    assert band_text_is(st.sub_vm, blob, key("ebn_header_text"), "ENTER BAND NAME")
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), "A")
+    assert gh3.qb.string_bytes(st.sub_vm, blob, gh3.qb.global_value(st.sub_vm, key("new_band_flashing_char"))) ==
+        gh3.qb.string_bytes(st.sub_vm, blob, gh3.qb.string_const(st.sub_vm, blob, "A"))
+    assert band_text_is(st.sub_vm, blob, key("ebn_date_text"), "") == false   // a month, day and year
+
+    // Up/Down cycle the flashing character through default_band_characters;
+    // the pad events carry device_num 0 (not a guitar controller).
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), "B")
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), "A")
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), " ")   // wraps to the last character
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), "A")
+
+    // Right runs pad_choose (band_advance_pointer NEXT): commits 'A', moves
+    // the pointer, resets the flashing character, refreshes band_name_text.
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("new_band_index"))) == 1.0
+    assert band_text_is(st.sub_vm, blob, key("band_name_text"), "A")
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), "A")
+    // Second letter B: "AB".
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), "B")
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert band_text_is(st.sub_vm, blob, key("band_name_text"), "AB")
+    // Back runs pad_back (band_retreat_pointer): removes 'B', restores it as
+    // the flashing character, pointer back at index 1.
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("new_band_index"))) == 1.0
+    assert band_text_is(st.sub_vm, blob, key("band_name_text"), "A")
+    assert band_text_is(st.sub_vm, blob, key("band_name_entry_char"), "B")
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("ebn_transitioning_back"))) == 0.0
+    // Type B again -> "AB", then Accept runs pad_start (confirm_band_name).
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert band_text_is(st.sub_vm, blob, key("band_name_text"), "AB")
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ENTER_TO_CHOOSE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert band_tag_name_is(st.sub_vm, blob, "band1_info_p1_career", "AB")
+    let uid = gh3.qb.global_tag(st.sub_vm, key("band1_info_p1_career"), key("band_unique_id"))
+    assert uid.kind == gh3.qb.NAME
+    // The tag sync to the main VM carries the RSTRING name correctly.
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert band_tag_name_is(st.vm, blob, "band1_info_p1_career", "AB")
+    // The choose band screen rebuilt shows the new name and the other slots
+    // keep '- NEW BAND -'.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHOOSE_BAND)
+    assert band_text_is(st.sub_vm, blob, band_row(st.sub_vm, "vmenu_choose_band", 0u32).id, "AB")
+    assert band_text_is(st.sub_vm, blob, band_row(st.sub_vm, "vmenu_choose_band", 1u32).id, "- NEW BAND -")
+    // Accepting the named slot now opens the manage band screen.
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_MANAGE
+}
+
+test "band name entry: Start confirms, empty and duplicate names show the alert popup" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    band_set_name(mut st.vm, blob, "band1_info_p1_career", "ROCK")
+    assert band_open_choose(mut st, blob, art)
+    // Slot 2 is empty: accept -> enter band name.
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert st.band == 2u32
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    // Accept with an empty name: confirm_band_name resets variables and
+    // create_alert_popup shows the warning; the tag stays empty.
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element_exists(st.sub_vm, key("ap_popup_container"))
+    assert gh3.qb.element_exists(st.sub_vm, key("ap_alert_text"))
+    assert gh3.qb.band_name_is_empty(st.sub_vm, 2u32)
+    assert band_text_is(st.sub_vm, blob, key("ap_alert_text"), "You must enter a Band Name to proceed!")
+    // Input other than accept does not dismiss the popup.
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_NONE
+    assert gh3.qb.element_exists(st.sub_vm, key("ap_popup_container"))
+    // Accept runs pad_choose on ap_popup_scroll -> destroy_alert_popup:
+    // popup gone, ebn_marker focused again and the four helpers restored.
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !gh3.qb.element_exists(st.sub_vm, key("ap_popup_container"))
+    // Enter a name equal to band1's: duplicate -> the other alert text.
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE       // A -> B
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT // commit B at 0
+    // Name must equal ROCK: cycle back to R then O C K? Easier: set slot 1 to "B".
+    assert band_text_is(st.sub_vm, blob, key("band_name_text"), "B")
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ENTER_TO_CHOOSE
+    assert band_tag_name_is(st.sub_vm, blob, "band2_info_p1_career", "B")
+    // Now slot 3 tries the same name "B": duplicate alert.
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHOOSE_BAND)
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert st.band == 3u32
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.element_exists(st.sub_vm, key("ap_popup_container"))
+    assert band_text_is(st.sub_vm, blob, key("ap_alert_text"),
+        "The Band Name you entered already exists.  Please enter a different Band Name.")
+    assert gh3.qb.band_name_is_empty(st.sub_vm, 3u32)
+    // Dismiss popup and leave with Back at index 0 (band_retreat_pointer
+    // sets ebn_transitioning_back and responds go_back -> choose band).
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK_TO_CHOOSE
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("ebn_transitioning_back"))) == 1.0
+    assert st.band_mode == gh3.qb.BAND_MODE_MANAGE
+    // Start (bit 8) also confirms, as pad_start does on the original.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, START) == gh3.qb.SUB_STEP_ENTER_TO_CHOOSE
+    assert band_tag_name_is(st.sub_vm, blob, "band3_info_p1_career", "C")
+}
+
+test "manage band Rename opens the entry empty (as the script resets it) and replaces the name" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    band_set_name(mut st.vm, blob, "band1_info_p1_career", "ROCK")
+    assert band_open_manage(mut st, blob, art, 1u32)
+    assert st.sub_kind == gh3.qb.SUB_MANAGE_BAND
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert st.band_mode == gh3.qb.BAND_MODE_RENAME
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    // create_enter_band_name_menu calls enter_band_name_reset_variables: the
+    // original has no prefill for Rename.
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("new_band_index"))) == 0.0
+    assert band_text_is(st.sub_vm, blob, key("band_name_text"), "")
+    // Confirming the empty field on Rename must not be taken for success
+    // even though the old band tag is non-empty: it shows the alert.
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.element_exists(st.sub_vm, key("ap_popup_container"))
+    assert band_tag_name_is(st.sub_vm, blob, "band1_info_p1_career", "ROCK")
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    // Type "B" and confirm: name replaced and the manage band screen rebuilt.
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ENTER_TO_MANAGE
+    assert st.band_mode == gh3.qb.BAND_MODE_MANAGE
+    assert band_tag_name_is(st.sub_vm, blob, "band1_info_p1_career", "B")
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert band_tag_name_is(st.vm, blob, "band1_info_p1_career", "B")
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_MANAGE_BAND)
+    assert band_child_text_contains(st.sub_vm, blob, key("mb_helper_container"), "''B''")
+    // Rename Back (empty field at index 0) returns to manage band.
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK_TO_MANAGE
+    assert st.band_mode == gh3.qb.BAND_MODE_MANAGE
+}
+
+test "manage band Delete: confirm popup NO keeps tags, YES resets both careers to default_bandtags" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    band_set_name(mut st.vm, blob, "band1_info_p1_career", "ROCK")
+    band_set_name(mut st.vm, blob, "band1_info_p2_career", "ROCK2")
+    gh3.qb.set_global_tag(mut st.vm, gh3.qb.band_info_section(1u32), key("cash"), gh3.qb.int(1234i32))
+    gh3.qb.set_global_tag(mut st.vm, gh3.qb.band_info_section(1u32), key("first_play"), gh3.qb.int(0i32))
+    assert band_open_manage(mut st, blob, art, 1u32)
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_DELETE
+    assert st.band_mode == gh3.qb.BAND_MODE_MANAGE
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CONFIRM_DELETE)
+    assert st.sub_kind == gh3.qb.SUB_CONFIRM_DELETE && st.sub_built && st.sub_vm.error == gh3.qb.OK
+    // Elements from create_confirm_band_delete_menu + warning text and options.
+    for id in [key("cbd_container"), key("cbd_warning_scroll"), key("cbd_warning_vmenu"),
+        key("hi_left"), key("hi_right"), key("pause_menu_frame_container")] {
+        assert gh3.qb.element_exists(st.sub_vm, id)
+    }
+    // Two focusable rows NO, YES. The menu focus event focused NO.
+    assert band_focus_children(st.sub_vm, "cbd_warning_vmenu") == 2u32
+    assert st.sub_focus == 0u32
+    let no = band_row(st.sub_vm, "cbd_warning_vmenu", 0u32)
+    let yes = band_row(st.sub_vm, "cbd_warning_vmenu", 1u32)
+    assert band_text_is(st.sub_vm, blob, no.id, "NO")
+    assert band_text_is(st.sub_vm, blob, yes.id, "YES")
+    let hi_l = gh3.qb.element(st.sub_vm, key("hi_left"))
+    let hi_r = gh3.qb.element(st.sub_vm, key("hi_right"))
+    assert near(hi_l.x, 545.0) && near(hi_l.y, 502.0) && near(hi_r.x, 680.0) && near(hi_r.y, 502.0)
+    let warn = gh3.qb.element(st.sub_vm, key("cbd_container"))
+    // The WARNING text and the three-line text block are in cbd_container.
+    assert band_child_text_contains(st.sub_vm, blob, warn.id, "WARNING")
+    let found_block = false
+    for i in 0u32..gh3.qb.element_count(st.sub_vm) {
+        let e = gh3.qb.element_at(st.sub_vm, i)
+        if e.kind == gh3.qb.KIND_TEXTBLOCK && e.parent == warn.id {
+            assert e.text_kind == gh3.qb.TEXT_BLOCK
+            let t = gh3.qb.text_of(st.sub_vm, blob, e)
+            assert t.len() == 144u64
+            assert t[0] == 'Y'
+            found_block = true
+        }
+    }
+    assert found_block
+    // Down to YES moves the highlight joiners.
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32
+    assert near(gh3.qb.element(st.sub_vm, key("hi_left")).x, 540.0)
+    assert near(gh3.qb.element(st.sub_vm, key("hi_left")).y, 548.0)
+    assert near(gh3.qb.element(st.sub_vm, key("hi_right")).x, 685.0)
+    // NO: returns to manage band and leaves the tags alone.
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_BACK_TO_MANAGE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert band_tag_name_is(st.sub_vm, blob, "band1_info_p1_career", "ROCK")
+    assert gh3.qb.number(gh3.qb.global_tag(st.sub_vm, gh3.qb.band_info_section(1u32), key("cash"))) == 1234.0
+    // Back is go_back -> manage band.
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK_TO_MANAGE
+    // Open the popup again and confirm YES: the disc's
+    // menu_confirm_band_delete_select_yes runs.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CONFIRM_DELETE)
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_DELETE_TO_CHOOSE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert band_tag_name_is(st.sub_vm, blob, "band1_info_p1_career", "")
+    assert band_tag_name_is(st.sub_vm, blob, "band1_info_p2_career", "")
+    assert gh3.qb.number(gh3.qb.global_tag(st.sub_vm, gh3.qb.band_info_section(1u32), key("cash"))) == 0.0
+    assert gh3.qb.number(gh3.qb.global_tag(st.sub_vm, gh3.qb.band_info_section(1u32), key("first_play"))) == 1.0
+    let uid = gh3.qb.global_tag(st.sub_vm, gh3.qb.band_info_section(1u32), key("band_unique_id"))
+    assert uid.kind == gh3.qb.NAME && uid.a == key("non_existent_checksum")
+    assert gh3.qb.number(gh3.qb.global_tag(st.sub_vm, gh3.qb.band_info_section(1u32),
+        key("hendrix_achievement_easy"))) == -1.0
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert gh3.qb.band_name_is_empty(st.vm, 1u32)
+    // The rebuilt choose band screen shows '- NEW BAND -' for the slot again.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHOOSE_BAND)
+    assert band_text_is(st.sub_vm, blob, band_row(st.sub_vm, "vmenu_choose_band", 0u32).id, "- NEW BAND -")
+}
+
+test "store picker: THE STORE opens choose band first; existing and new bands enter the store with their tags" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    band_set_name(mut st.vm, blob, "band2_info_p1_career", "ROCK")
+    let c2 = gh3.qb.band_info_section(2u32)
+    gh3.qb.set_global_tag(mut st.vm, c2, key("cash"), gh3.qb.int(1000i32))
+    gh3.qb.set_global_tag(mut st.vm, gh3.qb.band_info_section(1u32), key("cash"), gh3.qb.int(7777i32))
+    // OPTIONS -> THE STORE (row 6) is options_choose_band_for_store_fs:
+    // create_choose_band_menu in the store picker mode, no store screen yet.
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    for _ in 0u32..6u32 { let _ = gh3.qb.menu_step_options(mut st, blob, DOWN) }
+    assert st.option == 6u32
+    assert gh3.qb.option_sub_kind(6u32) == gh3.qb.SUB_STORE
+    assert gh3.qb.menu_step_options(mut st, blob, ACCEPT) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.store_picker_enter(mut st, blob, art)
+    assert st.sub_kind == gh3.qb.SUB_CHOOSE_BAND && st.band_mode == gh3.qb.BAND_MODE_STORE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(st.sub_vm) == 35u32
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("options_for_manage_band"))) == 0.0
+    assert band_text_is(st.sub_vm, blob, band_row(st.sub_vm, "vmenu_choose_band", 1u32).id, "ROCK")
+    // Back from the picker returns to options with its focus intact.
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.option == 6u32 && st.options_built
+    // Enter THE STORE again and pick band 2 (ROCK): select_existing_band with
+    // set_store_came_from_options opens store_fs for current_band 2.
+    assert gh3.qb.store_picker_enter(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_STORE
+    assert st.band == 2u32 && st.band_mode == gh3.qb.BAND_MODE_STORE
+    assert gh3.qb.number(gh3.qb.global_value(st.vm, key("current_band"))) == 2.0
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_STORE)
+    assert st.sub_kind == gh3.qb.SUB_STORE && st.store_screen == gh3.qb.STORE_HUB && st.sub_vm.error == gh3.qb.OK
+    assert st.store_from_picker
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("current_band"))) == 2.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("progression_pop_count"))) == 1.0
+    // The hub shows band 2's cash, not band 1's (store_update_band_cash ->
+    // get_current_band_info -> $current_band -> band2_info_p1_career).
+    assert gh3.qb.number(gh3.qb.global_tag(st.sub_vm, c2, key("cash"))) == 1000.0
+    assert band_text_is(st.sub_vm, blob, key("store_cash_text"), "$1,000")
+    // Buying a song ($500) deducts from band 2's cash tag and leaves band 1's.
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    band_updates(mut st.sub_vm, blob, 20u32)
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    band_updates(mut st.sub_vm, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.number(gh3.qb.global_tag(st.sub_vm, c2, key("cash"))) == 500.0
+    assert gh3.qb.number(gh3.qb.global_tag(st.sub_vm, gh3.qb.band_info_section(1u32), key("cash"))) == 7777.0
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert gh3.qb.number(gh3.qb.global_tag(st.vm, c2, key("cash"))) == 500.0
+    // Back from the category -> hub; Back from the hub -> the store picker
+    // (go_back_to_where_you_came_from, store_came_from options).
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_MOVE
+    band_updates(mut st.sub_vm, blob, 10u32)
+    assert gh3.qb.menu_step_sub(mut st, blob, BACK) == gh3.qb.SUB_STEP_BACK_STORE_PICKER
+    assert gh3.qb.store_picker_enter(mut st, blob, art)
+    assert st.sub_kind == gh3.qb.SUB_CHOOSE_BAND && st.band_mode == gh3.qb.BAND_MODE_STORE
+    // New Band from the store picker: enter band name, type "B", confirm ->
+    // enter the store as current_band 3 with that name written.
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert st.band == 3u32 && st.band_mode == gh3.qb.BAND_MODE_STORE
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("options_for_manage_band"))) == 0.0
+    assert gh3.qb.menu_step_sub(mut st, blob, UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ENTER_TO_STORE
+    assert band_tag_name_is(st.sub_vm, blob, "band3_info_p1_career", "B")
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert band_tag_name_is(st.vm, blob, "band3_info_p1_career", "B")
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_STORE)
+    assert st.sub_vm.error == gh3.qb.OK && st.store_from_picker
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("current_band"))) == 3.0
+    assert band_text_is(st.sub_vm, blob, key("store_cash_text"), "$0")
+    // store_init_tags did not clear the band names written in MANAGE BAND.
+    assert band_tag_name_is(st.sub_vm, blob, "band2_info_p1_career", "ROCK")
+    assert band_tag_name_is(st.sub_vm, blob, "band3_info_p1_career", "B")
+}
+
+test "band name entry and delete confirm draw with the real texture names" {
+    let blob = provide { std.sys.Host } { bfile("assets/qb.bin")? }
+    let art = band_white_art()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert band_open_choose(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_ENTER
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_ENTER_BAND_NAME)
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    gh3.draw.clear(mut fb, 0u32)
+    let c = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert c.no_font == 0u32 && c.no_texture == 0u32
+    assert c.sprites >= 12u32 && c.texts >= 8u32
+    let lit = 0u32
+    for px in fb { if px != 0u32 { lit += 1u32 } }
+    assert lit > 100000u32
+    // Type a letter and check the refreshed band_name_text width is drawn.
+    assert gh3.qb.menu_step_sub(mut st, blob, RIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert band_text_is(st.sub_vm, blob, key("band_name_text"), "A")
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_ENTER_TO_CHOOSE
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_MANAGE_BAND)
+    assert gh3.qb.menu_step_sub(mut st, blob, DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, ACCEPT) == gh3.qb.SUB_STEP_OPEN_DELETE
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CONFIRM_DELETE)
+    gh3.draw.clear(mut fb, 0u32)
+    let d = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert d.no_font == 0u32 && d.no_texture == 0u32
+    assert d.texts >= 4u32   // WARNING, the 3-line block, NO, YES
+    let lit2 = 0u32
+    for px in fb { if px != 0u32 { lit2 += 1u32 } }
+    assert lit2 > 100000u32
+}
+
+
+

@@ -1,0 +1,441 @@
+namespace gh3.banddraw
+
+// Poses a band.bin character and draws it with gh3.raster: body clip, difference clips, two-bone arm IK, skinning.
+// docs/BANDDRAW.md says what was read from the original and what is a guess.
+
+/// Anm::CApplyDifferenceAnimNode::GetPose (0x17b8e0): a difference clip and its weight.
+@derive(Copy)
+pub struct Layer {
+    pub clip: u32,
+    pub seconds: f32,
+    pub weight: f32,
+}
+
+/// One directional light for the preview/store shader: direction from the
+/// surface toward the light, linear RGB and intensity (docs/STORE3D.md).
+@derive(Copy)
+pub struct Light {
+    pub dx: f32,
+    pub dy: f32,
+    pub dz: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub intensity: f32,
+}
+
+/// One record of the IK table (Hero_Ik_params of guitar_anim_tree.q).
+@derive(Copy)
+pub struct Chain {
+    pub upper: u32,
+    pub fore: u32,
+    pub palm: u32,
+    pub target: u32,
+    /// Elbow axis in the forearm's frame.
+    pub hinge: gh3.band.Vec3,
+    /// Cosines of the elbow's interior angle at its most open and most closed.
+    pub cos_open: f32,
+    pub cos_closed: f32,
+}
+
+/// A preview camera. It is not the original's camera.
+@derive(Copy)
+pub struct Camera {
+    pub eye: gh3.band.Vec3,
+    pub target: gh3.band.Vec3,
+    /// Whole vertical field of view in radians.
+    pub fov_y: f32,
+}
+
+fn word(d: [u8], o: u64) -> u32 { gh3.draw.rd_u32(d, o) }
+
+fn float(d: [u8], o: u64) -> f32 { std.f32.from_bits(word(d, o)) }
+
+pub fn bone_count(d: [u8]) -> u32 { word(d, 8u64) }
+
+pub fn mesh_count(d: [u8]) -> u32 { word(d, 12u64) }
+
+pub fn chain_count(d: [u8]) -> u32 { word(d, 24u64) }
+
+pub fn chain(d: [u8], i: u32) -> Chain {
+    let o = word(d, 44u64).to_u64() + (i * gh3.band.IK_SIZE).to_u64()
+    Chain {
+        upper: gh3.draw.rd_u16(d, o), fore: gh3.draw.rd_u16(d, o + 2u64),
+        palm: gh3.draw.rd_u16(d, o + 4u64), target: gh3.draw.rd_u16(d, o + 6u64),
+        hinge: gh3.band.Vec3 { x: float(d, o + 8u64), y: float(d, o + 12u64), z: float(d, o + 16u64) },
+        cos_open: float(d, o + 20u64), cos_closed: float(d, o + 24u64),
+    }
+}
+
+// ---- quaternions and vectors ----
+
+fn vec(x: f32, y: f32, z: f32) -> gh3.band.Vec3 { gh3.band.Vec3 { x: x, y: y, z: z } }
+
+fn sub(a: gh3.band.Vec3, b: gh3.band.Vec3) -> gh3.band.Vec3 { vec(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+fn dot(a: gh3.band.Vec3, b: gh3.band.Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+fn cross(a: gh3.band.Vec3, b: gh3.band.Vec3) -> gh3.band.Vec3 {
+    vec(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+fn length(a: gh3.band.Vec3) -> f32 { std.f32.sqrt(dot(a, a)) }
+
+fn unit(a: gh3.band.Vec3) -> gh3.band.Vec3 {
+    let l = length(a)
+    if l > 0.000001 { vec(a.x / l, a.y / l, a.z / l) } else { vec(0.0, 0.0, 0.0) }
+}
+
+fn origin(a: gh3.band.Xf) -> gh3.band.Vec3 { vec(a.x, a.y, a.z) }
+
+fn turn(x: f32, y: f32, z: f32, w: f32) -> gh3.band.Xf {
+    gh3.band.Xf { qx: x, qy: y, qz: z, qw: w, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+fn rotation(a: gh3.band.Xf) -> gh3.band.Xf { turn(a.qx, a.qy, a.qz, a.qw) }
+
+/// Rotation `a` after rotation `b`.
+fn then(a: gh3.band.Xf, b: gh3.band.Xf) -> gh3.band.Xf { gh3.band.compose(rotation(a), rotation(b)) }
+
+fn conjugate(a: gh3.band.Xf) -> gh3.band.Xf { turn(-a.qx, -a.qy, -a.qz, a.qw) }
+
+fn normalized(x: f32, y: f32, z: f32, w: f32) -> gh3.band.Xf {
+    let l = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    if l > 0.000001 { turn(x / l, y / l, z / l, w / l) } else { turn(0.0, 0.0, 0.0, 1.0) }
+}
+
+/// Normalized lerp on the shorter arc.
+fn blend(a: gh3.band.Xf, b: gh3.band.Xf, f: f32) -> gh3.band.Xf {
+    let s = if a.qx * b.qx + a.qy * b.qy + a.qz * b.qz + a.qw * b.qw < 0.0 { -1.0 } else { 1.0 }
+    normalized(a.qx + (b.qx * s - a.qx) * f, a.qy + (b.qy * s - a.qy) * f, a.qz + (b.qz * s - a.qz) * f,
+        a.qw + (b.qw * s - a.qw) * f)
+}
+
+fn axis_angle(axis: gh3.band.Vec3, angle: f32) -> gh3.band.Xf {
+    let s = std.f32.sin(angle * 0.5)
+    turn(axis.x * s, axis.y * s, axis.z * s, std.f32.cos(angle * 0.5))
+}
+
+/// The shortest rotation taking direction `from` to direction `to`, both unit length.
+fn shortest(from: gh3.band.Vec3, to: gh3.band.Vec3) -> gh3.band.Xf {
+    let w = 1.0 + dot(from, to)
+    if w < 0.00001 {
+        // Opposite: half a turn about any axis across them.
+        let side = cross(from, if std.f32.abs(from.x) < 0.9 { vec(1.0, 0.0, 0.0) } else { vec(0.0, 1.0, 0.0) })
+        let a = unit(side)
+        return turn(a.x, a.y, a.z, 0.0)
+    }
+    let c = cross(from, to)
+    normalized(c.x, c.y, c.z, w)
+}
+
+fn angle_of(cosine: f32) -> f32 {
+    let c = std.f32.clamp(cosine, -1.0, 1.0)
+    std.f32.atan2(std.f32.sqrt(std.f32.max(0.0, 1.0 - c * c)), c)
+}
+
+// ---- pose ----
+
+/// Whether the clip has rotation keys for the bone.
+fn rotates(d: [u8], clip: u32, bone: u32) -> bool {
+    let c = word(d, 40u64).to_u64() + (clip * gh3.band.CLIP_SIZE).to_u64()
+    let first = word(d, c + 20u64).to_u64()
+    for n in 0u32..word(d, c + 16u64) {
+        let t = first + (n * gh3.band.TRACK_SIZE).to_u64()
+        if word(d, t) & 65535u32 == bone { return word(d, t + 4u64) & 65535u32 != 0u32 }
+    }
+    false
+}
+
+/// Lays a difference clip over one bone: the difference turns after the base, in the parent's frame, and its
+/// translation is added. A bone without keys is left alone.
+pub fn layered(d: [u8], layer: Layer, bone: u32, base: gh3.band.Xf) -> gh3.band.Xf {
+    let at = gh3.band.local(d, layer.clip, bone, layer.seconds)
+    let rest = gh3.band.rest(d, bone)
+    let q = if rotates(d, layer.clip, bone) {
+        blend(base, then(at, base), layer.weight)
+    } else {
+        rotation(base)
+    }
+    q.x = base.x + (at.x - rest.x) * layer.weight
+    q.y = base.y + (at.y - rest.y) * layer.weight
+    q.z = base.z + (at.z - rest.z) * layer.weight
+    q
+}
+
+/// Each bone relative to its parent: a full clip, then the difference clips in order.
+pub fn locals(d: [u8], clip: u32, seconds: f32, layers: [Layer]) -> Vec<gh3.band.Xf> {
+    let out = Vec.with_capacity<gh3.band.Xf>(bone_count(d).to_u64())
+    for bone in 0u32..bone_count(d) {
+        let l = gh3.band.local(d, clip, bone, seconds)
+        for i in 0u64..layers.len() { l = layered(d, layers[i], bone, l) }
+        out.push(move l)
+    }
+    out
+}
+
+/// World transforms from parent-relative ones. Parents come first.
+pub fn world_into(d: [u8], local: [gh3.band.Xf], mut world: [gh3.band.Xf]) {
+    for bone in 0u32..bone_count(d) {
+        let p = gh3.band.parent(d, bone)
+        let b = bone.to_u64()
+        world[b] = if p < 0i32 { local[b] } else { gh3.band.compose(world[p.to_u64()], local[b]) }
+    }
+}
+
+/// Two-bone IK after NxTwoJointsIkSolver::solve (0x17fa70) and Anm::CIKAnimNode::GetPose (0x180730): open the elbow
+/// to the angle that gives the right reach, swing the upper arm onto the target, give the hand the target's rotation.
+/// `world` must match `local`; it is stale for this arm's bones and their children afterwards.
+pub fn solve(d: [u8], c: Chain, strength: f32, mut local: [gh3.band.Xf], world: [gh3.band.Xf]) {
+    let u = c.upper.to_u64()
+    let f = c.fore.to_u64()
+    let shoulder = origin(world[u])
+    let elbow = origin(world[f])
+    let wrist = origin(world[c.palm.to_u64()])
+    let target = origin(world[c.target.to_u64()])
+    let upper = sub(elbow, shoulder)
+    let fore = sub(wrist, elbow)
+    let a = length(upper)
+    let b = length(fore)
+    if a < 0.000001 || b < 0.000001 { return }
+    let reach = sub(target, shoulder)
+    let wanted_cos = std.f32.clamp((dot(reach, reach) - a * a - b * b) / (-2.0 * a * b), c.cos_open, c.cos_closed)
+    let wanted = angle_of(wanted_cos)
+    let now = angle_of(-dot(upper, fore) / (a * b))
+    let change = (wanted - now) * strength
+    let q_upper = rotation(world[u])
+    let q_fore = rotation(world[f])
+    let axis = unit(gh3.band.apply(q_fore, c.hinge))
+    // Which way round opens the elbow depends on the sense of the original's quaternions: take the one that does.
+    let plus = angle_of(-dot(upper, gh3.band.apply(axis_angle(axis, change), fore)) / (a * b))
+    let minus = angle_of(-dot(upper, gh3.band.apply(axis_angle(axis, -change), fore)) / (a * b))
+    let goal = now + change
+    let bend = axis_angle(axis, if std.f32.abs(plus - goal) <= std.f32.abs(minus - goal) { change } else { -change })
+    let new_fore = then(bend, q_fore)
+    let moved = gh3.band.apply(bend, fore)
+    let hand = vec(upper.x + moved.x, upper.y + moved.y, upper.z + moved.z)
+    let swing = blend(turn(0.0, 0.0, 0.0, 1.0), shortest(unit(hand), unit(reach)), strength)
+    let swung_upper = then(swing, q_upper)
+    let swung_fore = then(swing, new_fore)
+
+    let p = gh3.band.parent(d, c.upper)
+    let q_parent = if p < 0i32 { turn(0.0, 0.0, 0.0, 1.0) } else { rotation(world[p.to_u64()]) }
+    set_rotation(mut local, c.upper, then(conjugate(q_parent), swung_upper))
+    set_rotation(mut local, c.fore, then(conjugate(q_upper), new_fore))
+    let k = c.palm.to_u64()
+    let held = then(conjugate(swung_fore), rotation(world[c.target.to_u64()]))
+    set_rotation(mut local, c.palm, blend(local[k], held, strength))
+}
+
+fn set_rotation(mut local: [gh3.band.Xf], bone: u32, q: gh3.band.Xf) {
+    let i = bone.to_u64()
+    let l = local[i]
+    l.qx = q.qx
+    l.qy = q.qy
+    l.qz = q.qz
+    l.qw = q.qw
+    local[i] = l
+}
+
+fn finish_pose(d: [u8], mut local: Vec<gh3.band.Xf>, arms: f32) -> Vec<gh3.band.Xf> {
+    let world = Vec.filled<gh3.band.Xf>(bone_count(d).to_u64(), turn(0.0, 0.0, 0.0, 1.0))
+    world_into(d, local, mut world)
+    if arms > 0.0 {
+        for i in 0u32..chain_count(d) {
+            solve(d, chain(d, i), arms, mut local, world)
+            world_into(d, local, mut world)
+        }
+    }
+    world
+}
+
+/// World transform of every bone: a body clip, the difference clips, then both arms at `arms` strength (0..1,
+/// the ik_setchainstrength of the scripts).
+pub fn pose(d: [u8], clip: u32, seconds: f32, layers: [Layer], arms: f32) -> Vec<gh3.band.Xf> {
+    let local = locals(d, clip, seconds, layers)
+    finish_pose(d, mut local, arms)
+}
+
+/// Blend two full clips bone by bone (normalized lerp of the local rotations, linear translations), then the
+/// difference layers and IK. `f` is 0 at clip B and 1 at clip B: f=0 gives clip_a, f=1 gives clip_b.
+pub fn pose_blend(d: [u8], clip_a: u32, seconds_a: f32, clip_b: u32, seconds_b: f32, f: f32, layers: [Layer],
+                 arms: f32) -> Vec<gh3.band.Xf> {
+    let la = locals(d, clip_a, seconds_a, layers)
+    let lb = locals(d, clip_b, seconds_b, layers)
+    let local = Vec.with_capacity<gh3.band.Xf>(bone_count(d).to_u64())
+    for b in 0u32..bone_count(d) {
+        let a = la[b.to_u64()]
+        let c = lb[b.to_u64()]
+        let q = blend(a, c, f)
+        local.push(move gh3.band.Xf {
+            qx: q.qx, qy: q.qy, qz: q.qz, qw: q.qw,
+            x: a.x + (c.x - a.x) * f, y: a.y + (c.y - a.y) * f, z: a.z + (c.z - a.z) * f,
+        })
+    }
+    finish_pose(d, mut local, arms)
+}
+
+/// What a vertex goes through from the neutral pose to the posed one, per bone.
+pub fn moves(d: [u8], world: [gh3.band.Xf]) -> Vec<gh3.band.Xf> {
+    let bind = Vec.with_capacity<gh3.band.Xf>(bone_count(d).to_u64())
+    let out = Vec.with_capacity<gh3.band.Xf>(bone_count(d).to_u64())
+    for bone in 0u32..bone_count(d) {
+        let p = gh3.band.parent(d, bone)
+        let l = gh3.band.rest(d, bone)
+        let w = if p < 0i32 { l } else { gh3.band.compose(bind[p.to_u64()], l) }
+        out.push(gh3.band.compose(world[bone.to_u64()], gh3.band.inverse(w)))
+        bind.push(move w)
+    }
+    out
+}
+
+// ---- drawing ----
+
+/// View and projection for a camera with y up.
+pub fn view_projection(c: Camera, aspect: f32, near: f32) -> gh3.raster.Mat4 {
+    let back = unit(sub(c.eye, c.target))
+    let right = unit(cross(vec(0.0, 1.0, 0.0), back))
+    let up = cross(back, right)
+    let view = gh3.raster.identity()
+    let rows: [gh3.band.Vec3; 3] = [right, up, back]
+    for r in 0u64..3u64 {
+        let row = rows[r]
+        view.m[r * 4u64] = row.x
+        view.m[r * 4u64 + 1u64] = row.y
+        view.m[r * 4u64 + 2u64] = row.z
+        view.m[r * 4u64 + 3u64] = -dot(row, c.eye)
+    }
+    gh3.raster.mul(gh3.raster.perspective(c.fov_y, aspect, near), view)
+}
+
+/// The vertex's four bytes: a colour (the last is 0) is used as it is, a normal (last is 1) gets plain white.
+/// No lighting.
+fn shade(d: [u8], o: u64) -> u32 {
+    if d[o + 3u64] != 0u8 { return gh3.raster.WHITE }
+    gh3.raster.rgba(d[o].to_u32(), d[o + 1u64].to_u32(), d[o + 2u64].to_u32(), 128u32)
+}
+
+fn signed_byte(v: u8) -> f32 {
+    if v >= 128u8 { (v.to_i32() - 256i32).to_f32() } else { v.to_f32() }
+}
+
+fn rot_q(q: gh3.band.Xf, v: gh3.band.Vec3) -> gh3.band.Vec3 {
+    let tx = 2.0 * (q.qy * v.z - q.qz * v.y)
+    let ty = 2.0 * (q.qz * v.x - q.qx * v.z)
+    let tz = 2.0 * (q.qx * v.y - q.qy * v.x)
+    vec(v.x + q.qw * tx + (q.qy * tz - q.qz * ty),
+        v.y + q.qw * ty + (q.qz * tx - q.qx * tz),
+        v.z + q.qw * tz + (q.qx * ty - q.qy * tx))
+}
+
+/// Directional light on a skinned normal: the same bone rotations as the skin, then the model matrix's
+/// rotation, normalized; Lambert diffuse from every light plus a flat ambient term. A guess for the original's
+/// material/Gouraud equations (docs/STORE3D.md). `o` is the vertex start.
+fn shade_lit(d: [u8], o: u64, moves: [gh3.band.Xf], m: gh3.raster.Mat4, lights: [Light], ambient: [f32; 3]) -> u32 {
+    let s = o + 20u64
+    if d[s + 3u64] == 0u8 {
+        return gh3.raster.rgba(d[s].to_u32(), d[s + 1u64].to_u32(), d[s + 2u64].to_u32(), 128u32)
+    }
+    let nx = signed_byte(d[s]) / 127.0
+    let ny = signed_byte(d[s + 1u64]) / 127.0
+    let nz = signed_byte(d[s + 2u64]) / 127.0
+    let n = vec(0.0, 0.0, 0.0)
+    for k in 0u64..4u64 {
+        let weight = d[o + 28u64 + k].to_f32() / 32.0
+        if weight > 0.0 {
+            let b = d[o + 24u64 + k].to_u64()
+            let r = rot_q(moves[b], vec(nx, ny, nz))
+            n.x += r.x * weight
+            n.y += r.y * weight
+            n.z += r.z * weight
+        }
+    }
+    let w = vec(m.m[0u64] * n.x + m.m[1u64] * n.y + m.m[2u64] * n.z,
+                m.m[4u64] * n.x + m.m[5u64] * n.y + m.m[6u64] * n.z,
+                m.m[8u64] * n.x + m.m[9u64] * n.y + m.m[10u64] * n.z)
+    let l = length(w)
+    let wn = if l > 0.000001 { vec(w.x / l, w.y / l, w.z / l) } else { vec(0.0, 1.0, 0.0) }
+    let cr = ambient[0u64]
+    let cg = ambient[1u64]
+    let cb = ambient[2u64]
+    for i in 0u64..lights.len() {
+        let light = lights[i]
+        let ndl = wn.x * light.dx + wn.y * light.dy + wn.z * light.dz
+        if ndl > 0.0 {
+            let f = ndl * light.intensity
+            cr += light.r * f
+            cg += light.g * f
+            cb += light.b * f
+        }
+    }
+    let rr = std.f32.clamp(cr * 128.0, 0.0, 255.0).to_u32()
+    let gg = std.f32.clamp(cg * 128.0, 0.0, 255.0).to_u32()
+    let bb = std.f32.clamp(cb * 128.0, 0.0, 255.0).to_u32()
+    gh3.raster.rgba(rr, gg, bb, 128u32)
+}
+
+fn texture(d: [u8], i: u32) -> gh3.raster.Texture {
+    let o = word(d, 36u64).to_u64() + (i * gh3.band.TEXTURE_SIZE).to_u64()
+    let size = word(d, o + 4u64)
+    gh3.raster.texture_rgba(size & 65535u32, size >> 16u32, word(d, o + 8u64).to_u64())
+}
+
+/// Draws every mesh posed by `moves` with a ready model-to-clip matrix (the game's stage camera and placement).
+/// Returns the triangles that reached the screen area.
+pub fn draw_with(t: gh3.raster.Target, mut fb: [u32], mut z: [f32], s: gh3.raster.State, d: [u8], moves: [gh3.band.Xf], m: gh3.raster.Mat4) -> u32 {
+    let drawn = 0u32
+    for n in 0u32..mesh_count(d) {
+        let mesh = gh3.band.mesh(d, n)
+        let verts = Vec.with_capacity<gh3.raster.ClipVertex>(mesh.vertex_count.to_u64())
+        for i in 0u32..mesh.vertex_count {
+            let p = gh3.band.skin(d, mesh, i, moves)
+            let o = mesh.vertices + (i * gh3.band.VERTEX_SIZE).to_u64()
+            verts.push(gh3.raster.transform(m, gh3.raster.Vertex {
+                x: p.x, y: p.y, z: p.z, u: float(d, o + 12u64), v: float(d, o + 16u64), rgba: shade(d, o + 20u64),
+            }))
+        }
+        let tex = texture(d, mesh.texture)
+        for k in 0u32..mesh.triangle_count {
+            let o = mesh.triangles + (k * 6u32).to_u64()
+            let a = verts[gh3.draw.rd_u16(d, o).to_u64()]
+            let b = verts[gh3.draw.rd_u16(d, o + 2u64).to_u64()]
+            let c = verts[gh3.draw.rd_u16(d, o + 4u64).to_u64()]
+            if gh3.raster.triangle(t, mut fb, mut z, s, tex, d, a, b, c) { drawn += 1u32 }
+        }
+    }
+    drawn
+}
+
+/// Draws every mesh posed by `moves` with directional lights (the store/character path). Coloured vertices stay
+/// unlit; normal vertices get Lambert diffuse plus `ambient` (0..2 scale, 1 = full white).
+pub fn draw_lit_with(t: gh3.raster.Target, mut fb: [u32], mut z: [f32], s: gh3.raster.State, d: [u8],
+                     moves: [gh3.band.Xf], m: gh3.raster.Mat4, world: gh3.raster.Mat4, lights: [Light],
+                     ambient: [f32; 3]) -> u32 {
+    let drawn = 0u32
+    for n in 0u32..mesh_count(d) {
+        let mesh = gh3.band.mesh(d, n)
+        let verts = Vec.with_capacity<gh3.raster.ClipVertex>(mesh.vertex_count.to_u64())
+        for i in 0u32..mesh.vertex_count {
+            let p = gh3.band.skin(d, mesh, i, moves)
+            let o = mesh.vertices + (i * gh3.band.VERTEX_SIZE).to_u64()
+            verts.push(gh3.raster.transform(m, gh3.raster.Vertex {
+                x: p.x, y: p.y, z: p.z, u: float(d, o + 12u64), v: float(d, o + 16u64),
+                rgba: shade_lit(d, o, moves, world, lights, ambient),
+            }))
+        }
+        let tex = texture(d, mesh.texture)
+        for k in 0u32..mesh.triangle_count {
+            let o = mesh.triangles + (k * 6u32).to_u64()
+            let a = verts[gh3.draw.rd_u16(d, o).to_u64()]
+            let b = verts[gh3.draw.rd_u16(d, o + 2u64).to_u64()]
+            let c = verts[gh3.draw.rd_u16(d, o + 4u64).to_u64()]
+            if gh3.raster.triangle(t, mut fb, mut z, s, tex, d, a, b, c) { drawn += 1u32 }
+        }
+    }
+    drawn
+}
+
+/// Draws every mesh posed by `moves` from the preview camera.
+pub fn draw(t: gh3.raster.Target, mut fb: [u32], mut z: [f32], s: gh3.raster.State, d: [u8], moves: [gh3.band.Xf], camera: Camera) -> u32 {
+    draw_with(t, mut fb, mut z, s, d, moves, view_projection(camera, t.vw / t.vh, t.near))
+}

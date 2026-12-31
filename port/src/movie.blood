@@ -1,0 +1,106 @@
+namespace gh3.movie
+
+// One movie player slot per VM, driven by the disc's PlayMovie / KillMovie /
+// IsMoviePlaying / PauseMovie / ResumeMovie commands and the hosts. The hosts
+// decode the images and sound; this is the playback clock and state, so
+// PlayMovieAndWait's skip logic and the end of a movie follow the original
+// scripts. docs/FORMATS.md and docs/MOVIES.md describe the movie assets.
+
+@repr(C)
+pub struct State {
+    pub active: bool = false,
+    pub paused: bool = false,
+    /// KillMovie was called for the current movie (WasMovieAborted).
+    pub aborted: bool = false,
+    pub looping: bool = false,
+    pub slot: u32 = 0u32,
+    /// Index in gh3.movies.NAMES, or -1 when none.
+    pub index: i32 = -1i32,
+    /// The movie name as a QbKey (the movie= argument).
+    pub key: u32 = 0u32,
+    pub ms: f32 = 0.0f32,
+    pub duration_ms: f32 = 0.0f32,
+    /// Increments on every PlayMovie so hosts restart decoding and audio.
+    pub serial: u32 = 0u32,
+    /// PreLoadMovie/StartPreLoadedMovie state for later end-credit use.
+    pub preloaded: bool = false,
+    pub preload_index: i32 = -1i32,
+    pub preload_key: u32 = 0u32,
+    pub preload_slot: u32 = 0u32,
+}
+
+pub fn active_slot(m: State, slot: u32) -> bool {
+    m.active && m.slot == slot
+}
+
+/// Start a movie. An unknown movie name starts an inactive slot so
+/// IsMoviePlaying stays false and PlayMovieAndWait returns without hanging.
+pub fn start(mut m: State, index: i32, key: u32, slot: u32, duration_ms: f32, looping: bool) -> bool {
+    m.serial += 1u32
+    m.key = key
+    m.slot = slot
+    m.ms = 0.0f32
+    m.aborted = false
+    m.paused = false
+    m.looping = looping
+    m.index = index
+    m.duration_ms = duration_ms
+    m.active = index >= 0i32 && duration_ms > 0.0f32
+    m.preloaded = false
+    m.preload_index = -1i32
+    m.active
+}
+
+pub fn advance(mut m: State, dt_ms: f32) {
+    if !m.active || m.paused || dt_ms <= 0.0f32 { return }
+    m.ms += dt_ms
+    if m.ms >= m.duration_ms {
+        if m.looping && m.duration_ms > 0.0f32 {
+            m.ms = m.ms % m.duration_ms
+        } else {
+            m.ms = m.duration_ms
+            m.active = false
+        }
+    }
+}
+
+pub fn pause(mut m: State, slot: u32) {
+    if m.active && m.slot == slot { m.paused = true }
+}
+
+pub fn resume(mut m: State, slot: u32) {
+    if m.active && m.slot == slot { m.paused = false }
+}
+
+pub fn kill(mut m: State, slot: u32) -> bool {
+    if m.active && m.slot == slot {
+        m.active = false
+        m.aborted = true
+        m.paused = false
+        return true
+    }
+    false
+}
+
+pub fn seek(mut m: State, slot: u32, ms: f32) {
+    if m.active && m.slot == slot {
+        let want = if ms < 0.0f32 { 0.0f32 } else if ms > m.duration_ms { m.duration_ms } else { ms }
+        m.ms = want
+    }
+}
+
+pub fn preload(mut m: State, index: i32, key: u32, slot: u32) {
+    m.preloaded = index >= 0i32
+    m.preload_index = index
+    m.preload_key = key
+    m.preload_slot = slot
+}
+
+pub fn start_preloaded(mut m: State, slot: u32) -> bool {
+    if !m.preloaded || m.preload_index < 0i32 || m.preload_slot != slot {
+        m.active = false
+        return false
+    }
+    let dur = gh3.movies.DURATION_MS[m.preload_index.to_u64()].to_f32()
+    start(mut m, m.preload_index, m.preload_key, slot, dur, false)
+}

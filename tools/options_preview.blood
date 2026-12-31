@@ -1,0 +1,96 @@
+namespace gh3.menuscript
+
+// tools/options_preview.sh builds this with the game's sources. It runs the
+// disc's `create_options_menu`, prints the element tree it builds (screen units,
+// 1280x720) and writes options.bmp: outlines only, or with a file `textured`
+// beside it the menu art and text themselves.
+
+fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { std.sys.IoError { .. } => {} }
+}
+
+fn bmp(fb: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(54u64 + fb.len() * 4u64)
+    out.push(66u8)
+    out.push(77u8)
+    out.push_u32_le(54u32 + 960u32 * 540u32 * 4u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(54u32)
+    out.push_u32_le(40u32)
+    out.push_u32_le(960u32)
+    out.push_u32_le(540u32)
+    out.push_u32_le(1u32 | (32u32 << 16u32))
+    for _ in 0u32..6u32 { out.push_u32_le(0u32) }
+    for row in 0u32..540u32 {
+        let start = (539u32 - row) * 960u32
+        for x in 0u32..960u32 {
+            let c = fb[(start + x).to_u64()]
+            out.push_u32_le((c & 0xff00ff00u32) | ((c & 255u32) << 16u32) | ((c >> 16u32) & 255u32))
+        }
+    }
+    out
+}
+
+fn report(vm: gh3.qb.Vm, blob: [u8], art: [u8]) needs { std.sys.Stdio } {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        let p = gh3.qb.placed(vm, e.id)
+        let a = opacity(e.rgba, p.alpha)
+        let shown = !p.hidden && a > 0.0
+        let what = if e.kind == gh3.qb.KIND_SPRITE { image(art, e.texture) }
+            else if e.kind == gh3.qb.KIND_TEXT { e.font } else { 0u32 }
+        let w = if e.kind == gh3.qb.KIND_SPRITE { e.dims_x * p.sx }
+            else if e.kind == gh3.qb.KIND_TEXT && font_of(e.font) != NO_FONT && e.text_len > 0u32 {
+                text_width(font_of(e.font), gh3.qb.text_of(vm, blob, e), e.font_spacing) * p.sx
+            } else if e.kind == gh3.qb.KIND_TEXT { e.dims_x * p.sx }
+            else { 0.0f32 }
+        let h = if e.kind == gh3.qb.KIND_SPRITE { e.dims_y * p.sy }
+            else if e.kind == gh3.qb.KIND_TEXT && font_of(e.font) != NO_FONT { line_height(font_of(e.font)) * p.sy }
+            else { 0.0f32 }
+        let kind = e.kind
+        let id = e.id
+        let parent = e.parent
+        let x = p.x
+        let y = p.y
+        let ux = p.ul_x
+        let uy = p.ul_y
+        let sx = p.sx
+        let sy = p.sy
+        let rot = p.rot / 0.0174533
+        let z = e.z_priority
+        say("E $kind $id $parent $x $y $ux $uy $w $h $sx $sy $rot $z $a $shown $what")
+        if e.kind == gh3.qb.KIND_TEXT && e.text_len > 0u32 {
+            std.sys.Stdio.write_out(std.bytes.of_str("T $id ")) catch { std.sys.IoError { .. } => {} }
+            std.sys.Stdio.write_out(gh3.qb.text_of(vm, blob, e)) catch { std.sys.IoError { .. } => {} }
+            std.sys.Stdio.write_out(std.bytes.of_str("\n")) catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let blob = std.sys.Fs.read("assets/qb.bin") catch { std.sys.IoError { .. } => { return 1u8 } }
+        let art = std.sys.Fs.read("assets/art.bin") catch { std.sys.IoError { .. } => { return 1u8 } }
+        let textured = std.sys.Fs.read("textured") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        let vm = gh3.qb.Vm {}
+        let finished = gh3.optionsscript.build(mut vm, blob, art)
+        let error = vm.error
+        let error_key = vm.error_key
+        let elements = gh3.qb.element_count(vm)
+        let threads = gh3.qb.running(vm)
+        say("finished $finished error $error key $error_key elements $elements threads $threads")
+        say("events ${vm.events} last_event ${vm.last_event} target ${vm.last_event_target}")
+        report(vm, blob, art)
+        let fbvec = std.Vec.filled(518400u64, 0xff000000u32)
+        let fb = std.Vec.view_of_mut(mut fbvec)
+        let done = draw(mut fb, vm, blob, art, textured.len() == 0u64)
+        let sprites = done.sprites
+        let texts = done.texts
+        let unseen = done.unseen
+        let no_texture = done.no_texture
+        let no_font = done.no_font
+        say("sprites $sprites texts $texts unseen $unseen no texture $no_texture no font $no_font")
+        std.sys.Fs.write("options.bmp", bmp(fb)) catch { std.sys.IoError { .. } => { return 1u8 } }
+        0u8
+    }
+}

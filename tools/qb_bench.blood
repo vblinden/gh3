@@ -1,0 +1,194 @@
+namespace gh3.qb
+
+// Timing of the script interpreter. tools/bench_qb.sh builds it next to a copy
+// of port/src/qb.blood and runs it on port/assets/qb.bin.
+
+const DT: f32 = 1.0f32 / 60.0f32
+const RUNS: u32 = 20000u32
+const LOOPS: u32 = 200000u32
+
+fn hud_id(base: str, player: str) -> u32 {
+    let b: [u8] = player
+    extend_crc(qbkey(base), b)
+}
+
+fn setup(mut vm: Vm, blob: [u8]) {
+    init(mut vm, blob)
+    add_element(mut vm, hud_id("HUD2D_rock_container", "p1"))
+    add_element(mut vm, hud_id("HUD2D_score_container", "p1"))
+}
+
+/// The whole slide-in, `updates` long. Returns the longest single update.
+fn slide(mut vm: Vm, blob: [u8], mut updates: u32) -> u64 {
+    // The script reads the clock as it starts, so wind it back.
+    vm.song_ms = 0.0
+    let start = std.perf.now_ns()
+    arg(mut vm, qbkey("morph_time"), float(1.0))
+    spawn(mut vm, blob, qbkey("move_2d_elements_to_default"))
+    let worst = std.perf.now_ns() - start
+    let n = 0u32
+    while running(vm) > 0u32 {
+        n += 1u32
+        let before = std.perf.now_ns()
+        update(mut vm, blob, n.to_f32() * 1000.0 / 60.0, DT)
+        let took = std.perf.now_ns() - before
+        if took > worst { worst = took }
+    }
+    updates = n + 1u32
+    worst
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { std.sys.IoError { .. } => {} }
+}
+
+fn report(what: str, ns: u64, count: u32) needs { std.sys.Stdio } {
+    let per = ns.to_f64() / count.to_f64()
+    say("$what: $per ns")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let blob = std.sys.Fs.read("assets/qb.bin") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        if blob.len() == 0u64 { return 1u8 }
+        let vm = Vm {}
+        setup(mut vm, blob)
+
+        let updates = 0u32
+        let steps_before = vm.steps
+        slide(mut vm, blob, mut updates)
+        if vm.error != OK { return 2u8 }
+        let steps = vm.steps - steps_before
+        let size = std.mem.size_of<Vm>()
+        let thread = std.mem.size_of<Thread>()
+        let bytes = blob.len()
+        say("state: Vm $size bytes (one thread $thread); blob $bytes bytes")
+        say("one slide-in: $updates updates, $steps instructions")
+
+        // Whole runs, timed without clock reads inside.
+        let allocs = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        for r in 0u32..RUNS {
+            vm.song_ms = 0.0
+            arg(mut vm, qbkey("morph_time"), float(1.0))
+            spawn(mut vm, blob, qbkey("move_2d_elements_to_default"))
+            let n = 0u32
+            while running(vm) > 0u32 {
+                n += 1u32
+                update(mut vm, blob, n.to_f32() * 1000.0 / 60.0, DT)
+            }
+        }
+        let total = std.perf.now_ns() - start
+        let allocated = std.perf.heap_allocs() - allocs
+        if vm.error != OK { return 3u8 }
+        say("heap allocations in $RUNS slide-ins: $allocated")
+        report("whole slide-in", total, RUNS)
+        report("average update", total, RUNS * updates)
+
+        // The longest update of each of many runs: the median and the maximum.
+        let worst = Vec.with_capacity<u64>(2000u64)
+        for r in 0u32..2000u32 {
+            let n = 0u32
+            worst.push(slide(mut vm, blob, mut n))
+        }
+        worst.sort()
+        let median = worst[1000u64]
+        let max = worst[1999u64]
+        say("longest update of a slide-in: median $median ns, maximum of 2000 runs $max ns")
+
+        start = std.perf.now_ns()
+        for r in 0u32..RUNS {
+            init(mut vm, blob)
+        }
+        report("init", std.perf.now_ns() - start, RUNS)
+        setup(mut vm, blob)
+
+        // Updates in which every thread only waits.
+        vm.song_ms = 0.0
+        for k in 0u32..4u32 {
+            arg(mut vm, qbkey("morph_time"), float(100000000.0))
+            spawn(mut vm, blob, qbkey("move_2d_elements_to_default"))
+        }
+        for k in 0u32..4u32 {
+            let w = vm.threads[k.to_u64()].wait
+            wait_updates(mut w, 4000000000u32)
+            vm.threads[k.to_u64()].wait = w
+        }
+        start = std.perf.now_ns()
+        for r in 0u32..LOOPS {
+            update(mut vm, blob, 0.0, DT)
+        }
+        report("update of 4 waiting threads", std.perf.now_ns() - start, LOOPS)
+        if vm.error != OK { return 6u8 }
+        setup(mut vm, blob)
+
+        // One call of the per-frame script and the script it calls.
+        steps_before = vm.steps
+        start = std.perf.now_ns()
+        for r in 0u32..LOOPS {
+            arg(mut vm, qbkey("delta"), float(0.5))
+            spawn(mut vm, blob, qbkey("morph_2d_hud_elements"))
+        }
+        total = std.perf.now_ns() - start
+        if vm.error != OK { return 4u8 }
+        report("morph_2d_hud_elements with morph_gamertags", total, LOOPS)
+        let per = (vm.steps - steps_before) / LOOPS.to_u64()
+        say("  $per instructions each")
+
+        // Commands on their own, including putting their arguments in place.
+        vm.threads[0u64].depth = 1u32
+        let rock = hud_id("HUD2D_rock_container", "p1")
+        let base = qbkey("HUD2D_rock_container")
+        let id_key = qbkey("id")
+        let pos_key = qbkey("pos")
+        let rot_key = qbkey("rot_angle")
+        for id in 0u32..6u32 {
+            start = std.perf.now_ns()
+            for r in 0u32..LOOPS {
+                mark(mut vm)
+                if id == 1u32 {
+                    arg(mut vm, 0u32, name(base))
+                    arg(mut vm, 0u32, Value { kind: STRING, a: 0u32, b: 2u32 })
+                    arg(mut vm, K_OUT, name(K_OUT))
+                } else if id == 2u32 {
+                    arg(mut vm, id_key, name(rock))
+                } else if id == 3u32 {
+                    arg(mut vm, id_key, name(rock))
+                    arg(mut vm, pos_key, pair(1.0, 2.0))
+                    arg(mut vm, K_TIME, float(0.1))
+                    arg(mut vm, rot_key, int(5i32))
+                } else if id == 5u32 {
+                    arg(mut vm, 0u32, float(0.1))
+                    arg(mut vm, 0u32, name(K_SECONDS))
+                }
+                command(mut vm, blob, 0u64, id)
+            }
+            total = std.perf.now_ns() - start
+            let what = ["GetSongTimeMs", "ExtendCrc", "ScreenElementExists", "DoScreenElementMorph",
+                "WaitOneGameFrame", "wait"]
+            report(what[id.to_u64()], total, LOOPS)
+        }
+        if vm.error != OK { return 5u8 }
+
+        // Screen elements in the middle of a morph, every one of them.
+        setup(mut vm, blob)
+        vm.threads[0u64].depth = 1u32
+        for k in 0u32..126u32 {
+            add_element(mut vm, 1000u32 + k)
+            mark(mut vm)
+            arg(mut vm, id_key, name(1000u32 + k))
+            arg(mut vm, pos_key, pair(500.0, 300.0))
+            arg(mut vm, K_TIME, float(1000.0))
+            command(mut vm, blob, 0u64, 3u32)
+        }
+        vm.threads[0u64].depth = 0u32
+        start = std.perf.now_ns()
+        for r in 0u32..RUNS {
+            update(mut vm, blob, 0.0, DT)
+        }
+        report("update of 128 elements, 126 of them morphing", std.perf.now_ns() - start, RUNS)
+        if vm.error != OK { return 7u8 }
+        let sum = element(vm, rock).morphs.black_box()
+        0u8
+    }
+}

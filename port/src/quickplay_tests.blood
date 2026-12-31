@@ -1,0 +1,531 @@
+namespace gh3.quickplaytests
+
+// Quickplay flow, tags, result screens and drawing (docs/QUICKPLAY.md).
+
+const QUP: u32 = 1u32 << 9u32
+const QDOWN: u32 = 1u32 << 10u32
+const QLEFT: u32 = 1u32 << 11u32
+const QRIGHT: u32 = 1u32 << 12u32
+const QACCEPT: u32 = 1u32 << 13u32
+const QBACK: u32 = 1u32 << 14u32
+const QSTART: u32 = 1u32 << 8u32
+const QOPTION: u32 = 1u32 << 15u32
+const QOPTION2: u32 = 1u32 << 16u32
+const QDT: f32 = 1.0f32 / 60.0f32
+
+fn qkey(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn qfile(path: str) -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn qtag(vm: gh3.qb.Vm, section: str, key: str) -> u32 {
+    let v = gh3.qb.global_tag(vm, qkey(section), qkey(key))
+    if v.kind == gh3.qb.INT { v.a } else { 0u32 }
+}
+
+fn qtag_name(vm: gh3.qb.Vm, section: str, key: str) -> u32 {
+    let v = gh3.qb.global_tag(vm, qkey(section), qkey(key))
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn qhas(vm: gh3.qb.Vm, name: str) -> bool {
+    gh3.qb.element_exists(vm, qkey(name))
+}
+
+fn qstate(st: gh3.qb.MenuState, blob: [u8]) -> u32 {
+    let arr = gh3.qb.global_value(st.sub_vm, qkey("ui_flow_manager_state"))
+    let v = gh3.qb.array_item(st.sub_vm, blob, arr, 0u32)
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn qgint(vm: gh3.qb.Vm, name: str) -> i32 {
+    let v = gh3.qb.global_value(vm, qkey(name))
+    if v.kind == gh3.qb.INT { v.a.cast_signed() } else { 0i32 }
+}
+
+fn qgname(vm: gh3.qb.Vm, name: str) -> u32 {
+    let v = gh3.qb.global_value(vm, qkey(name))
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn qupdate(mut st: gh3.qb.MenuState, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.quickplay_flow_tick(mut st, blob, 0.0, QDT) }
+}
+
+fn qart_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G'); out.push('H'); out.push('3'); out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn qdraw_ok(vm: gh3.qb.Vm, blob: [u8]) -> (bool, u32) {
+    let white = qart_white()
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = gh3.menuscript.draw(mut fb, vm, blob, white, false)
+    (done.no_texture == 0u32 && done.no_font == 0u32, done.sprites + done.texts)
+}
+
+fn qopen(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    if !gh3.qb.menu_build(mut st, blob, art) { return false }
+    if !gh3.qb.menu_enter_quickplay_flow(mut st, blob, art) { return false }
+    qupdate(mut st, blob, 5u32)
+    st.sub_vm.error == gh3.qb.OK && qstate(st, blob) == qkey("quickplay_select_difficulty_fs")
+}
+
+fn qto_setlist(mut st: gh3.qb.MenuState, blob: [u8], art: [u8], diff_down: u32) -> bool {
+    for _ in 0u32..diff_down { let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN) }
+    let code = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    qupdate(mut st, blob, 5u32)
+    code == gh3.qb.CF_NONE && st.sub_vm.error == gh3.qb.OK &&
+        qstate(st, blob) == qkey("quickplay_setlist_fs")
+}
+
+test "quickplay: fresh-save tags seed the original lists, bonus and venues" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert st.vm.error == gh3.qb.OK
+    // General list: tiers 1 and 2 open with four songs each; the rest locked.
+    assert qtag(st.vm, "generaltier1", "unlocked") == 1u32
+    assert qtag(st.vm, "generaltier2", "unlocked") == 1u32
+    assert qtag(st.vm, "generaltier3", "unlocked") == 0u32
+    assert qtag(st.vm, "general_song1_tier1", "unlocked") == 1u32
+    assert qtag(st.vm, "general_song4_tier1", "unlocked") == 1u32
+    assert qtag(st.vm, "general_song5_tier1", "unlocked") == 0u32
+    assert qtag(st.vm, "general_song4_tier2", "unlocked") == 1u32
+    assert qtag(st.vm, "general_song5_tier2", "unlocked") == 0u32
+    // Bonus list exists, none of its songs are unlocked on a new save.
+    assert qtag(st.vm, "bonustier1", "unlocked") == 1u32
+    assert qtag(st.vm, "bonus_song1_tier1", "unlocked") == 0u32
+    assert qtag(st.vm, "avalancha", "unlocked") == 0u32
+    // Venue z_party is open for the random quickplay venue.
+    assert qtag(st.vm, "venue_z_party", "unlocked") == 1u32
+    assert qtag(st.vm, "venue_z_dive", "unlocked") == 0u32
+}
+
+test "quickplay: main menu QUICKPLAY opens the original difficulty screen" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 2u32)
+    assert gh3.qb.menu_step_main(mut st, blob, QACCEPT) == gh3.qb.ACT_QUICKPLAY
+    assert gh3.qb.menu_enter_quickplay_flow(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub == gh3.qb.MENU_QUICKPLAY_DIFF && st.sub_kind == gh3.qb.SUB_QUICKPLAY
+    assert qstate(st, blob) == qkey("quickplay_select_difficulty_fs")
+    assert qhas(st.sub_vm, "easy_title_text") && qhas(st.sub_vm, "sd_white_p1")
+    assert qhas(st.sub_vm, "Difficulty_1p_BG_dummy") == false
+    assert qgint(st.sub_vm, "menu_select_difficulty_p1_difficulty_index") == 0i32
+    // Down moves the script highlight (sd_white_p1) via its focus handler.
+    let p0 = gh3.qb.element(st.sub_vm, qkey("sd_white_p1"))
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qgint(st.sub_vm, "menu_select_difficulty_p1_difficulty_index") == 1i32
+    let p1 = gh3.qb.element(st.sub_vm, qkey("sd_white_p1"))
+    assert p1.target_x != p0.target_x || p1.target_y != p0.target_y
+    assert st.quickplay.difficulty == 1u32
+    // Back returns to the main menu VM with QUICKPLAY still focused.
+    assert gh3.qb.quickplay_flow_step(mut st, blob, art, QBACK) == gh3.qb.CF_BACK_MAIN
+    gh3.qb.quickplay_flow_close(mut st)
+    assert st.focus == 2u32
+    let w = qdraw_ok(st.sub_vm, blob)
+    let _ = w
+}
+
+test "quickplay: difficulty opens the setlist with quickplay songs and stars layout" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert qopen(mut st, blob, art)
+    // EASY initial selection -> setlist.
+    assert qto_setlist(mut st, blob, art, 0u32)
+    assert st.sub == gh3.qb.MENU_QUICKPLAY_SETLIST
+    assert qgint(st.sub_vm, "setlist_num_songs") == 8i32
+    assert qgint(st.sub_vm, "setlist_selection_tier") == 1i32
+    assert qgint(st.sub_vm, "setlist_selection_song") == 0i32
+    assert qhas(st.sub_vm, "setlist_menu") && qhas(st.sub_vm, "id_song0")
+    assert qgname(st.sub_vm, "current_song") == qkey("slowride")
+    // Script token names: slowride and the next tier are present.
+    assert qhas(st.sub_vm, "sl_page1_title")
+    assert qhas(st.sub_vm, "id_song7")
+    // Down moves to Talk Dirty to Me (slot 1); Up returns.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qgint(st.sub_vm, "setlist_selection_song") == 1i32
+    assert st.quickplay.slot == 1u32
+    assert st.quickplay.song == gh3.quickplay.setlist_song(0u32, 1u32, 0u32)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    assert qgint(st.sub_vm, "setlist_selection_song") == 0i32
+    // Drawing uses only art.bin textures/fonts.
+    let (ok, n) = qdraw_ok(st.sub_vm, blob)
+    assert ok && n > 10u32
+}
+
+test "quickplay: all eight tiers and the bonus tab come from the disc list" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    // Unlock every GH3_General_Songs tier/song and one bonus song.
+    for t in 0u32..8u32 {
+        let ci = gh3.campaign.tier(gh3.campaign.SETLIST_QUICKPLAY, t)
+        gh3.qb.set_global_tag(mut st.vm, gh3.quickplay.tier_section_key("general", t),
+            qkey("unlocked"), gh3.qb.int(1i32))
+        for k in 0u32..gh3.campaign.tier_size(ci) {
+            gh3.qb.set_global_tag(mut st.vm, gh3.quickplay.song_entry_key("general", k, t),
+                qkey("unlocked"), gh3.qb.int(1i32))
+        }
+    }
+    gh3.qb.set_global_tag(mut st.vm, qkey("avalancha"), qkey("unlocked"), gh3.qb.int(1i32))
+    assert gh3.qb.menu_enter_quickplay_flow(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    assert qto_setlist(mut st, blob, art, 0u32)
+    assert qgint(st.sub_vm, "setlist_num_songs") == 45i32
+    assert qhas(st.sub_vm, "id_song44")
+    // pad_option switches to the bonus tab; one unlocked song is listed.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QOPTION)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qgname(st.sub_vm, "current_tab") == qkey("tab_bonus")
+    assert st.quickplay.tab == 1u32
+    assert qgint(st.sub_vm, "setlist_num_songs") == 1i32
+    assert st.quickplay.song == gh3.quickplay.setlist_song(0u32, 0u32, 1u32)
+    assert qhas(st.sub_vm, "id_song0")
+    let (bok, bn) = qdraw_ok(st.sub_vm, blob)
+    assert bok && bn > 10u32
+    // pad_option2 returns to the setlist tab.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QOPTION2)
+    assert qgname(st.sub_vm, "current_tab") == qkey("tab_setlist")
+    assert qgint(st.sub_vm, "setlist_num_songs") == 45i32
+    let (ok, n) = qdraw_ok(st.sub_vm, blob)
+    assert ok && n > 50u32
+}
+
+test "quickplay: setlist accept runs quickplay_start_song and starts the song" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert qopen(mut st, blob, art)
+    assert qto_setlist(mut st, blob, art, 1u32)
+    assert st.quickplay.difficulty == 1u32
+    // Select Talk Dirty to Me, then start.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    let code0 = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert code0 == gh3.qb.CF_NONE && st.quickplay.pending_start
+    // The loading-screen transition waits five game frames before
+    // quickplay_start_song and quickplay_play_song_fs.
+    let code = gh3.qb.CF_NONE
+    for _ in 0u32..20u32 {
+        qupdate(mut st, blob, 1u32)
+        if st.sub_vm.error != gh3.qb.OK { break }
+        let c = gh3.qb.quickplay_flow_step(mut st, blob, art, 0u32)
+        if c != gh3.qb.CF_NONE { code = c; break }
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_vm.error_key == 0u32
+    assert qtag(st.vm, "Progression", "current_tier") == 1u32
+    assert qgint(st.sub_vm, "setlist_selection_song") == 1i32
+    assert qgname(st.sub_vm, "current_song") == qkey("talkdirtytome")
+    assert qstate(st, blob) == qkey("quickplay_play_song_fs")
+    assert code == gh3.qb.CF_START_SONG
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.quickplay.in_song
+    assert st.quickplay.song == gh3.quickplay.setlist_song(0u32, 1u32, 0u32)
+    assert qstate(st, blob) == qkey("quickplay_play_song_fs")
+    assert st.quickplay.level == qkey("load_z_party")
+    assert st.quickplay.character != 0u32 && st.quickplay.instrument != 0u32
+    assert qtag(st.vm, "Progression", "current_tier") == 1u32
+    assert qtag(st.vm, "Progression", "current_song_count") == 1u32
+}
+
+fn qstart_song(mut st: gh3.qb.MenuState, blob: [u8], art: [u8], diff_down: u32, down: u32) -> bool {
+    if !qopen(mut st, blob, art) { return false }
+    if !qto_setlist(mut st, blob, art, diff_down) { return false }
+    for _ in 0u32..down { let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN) }
+    let c = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    if c != gh3.qb.CF_NONE { return false }
+    for _ in 0u32..30u32 {
+        qupdate(mut st, blob, 1u32)
+        if st.sub_vm.error != gh3.qb.OK { return false }
+        let code = gh3.qb.quickplay_flow_step(mut st, blob, art, 0u32)
+        if code == gh3.qb.CF_START_SONG { return st.quickplay.in_song }
+        if code != gh3.qb.CF_NONE { return false }
+    }
+    false
+}
+
+fn qtag_text_is(vm: gh3.qb.Vm, blob: [u8], section: str, key: str, want: str) -> bool {
+    let v = gh3.qb.global_tag(vm, qkey(section), qkey(key))
+    if v.kind != gh3.qb.STRING && v.kind != gh3.qb.RSTRING { return false }
+    let got = gh3.qb.string_bytes(vm, blob, v)
+    let w: [u8] = want
+    if got.len() != w.len() { return false }
+    for i in 0u64..w.len() { if got[i] != w[i] { return false } }
+    true
+}
+
+fn qelement_text_is(vm: gh3.qb.Vm, blob: [u8], id: str, want: str) -> bool {
+    let e = gh3.qb.element(vm, qkey(id))
+    if e.kind != gh3.qb.KIND_TEXT && e.kind != gh3.qb.KIND_TEXTBLOCK { return false }
+    let got = gh3.qb.text_of(vm, blob, e)
+    let w: [u8] = want
+    if got.len() != w.len() { return false }
+    for i in 0u64..w.len() { if got[i] != w[i] { return false } }
+    true
+}
+
+fn qrecord_win(mut st: gh3.qb.MenuState) {
+    let hits: [u32; 48] = [0u32; 48]
+    let maxs: [u32; 48] = [0u32; 48]
+    for i in 0u32..3u32 {
+        hits[i.to_u64()] = 4u32 - i
+        maxs[i.to_u64()] = 4u32
+    }
+    gh3.quickplay.record_win(mut st.vm, mut st.quickplay, 30000i32, 10000i32, 100u32, 100u32,
+        50u32, 1.0f32, 3u32, 5u32, 3u32, hits, maxs)
+}
+
+test "quickplay: win opens newspaper, detailed stats and the new-score TOP ROCKERS entry" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert qstart_song(mut st, blob, art, 0u32, 0u32)
+    qrecord_win(mut st)
+    gh3.qb.quickplay_flow_on_won(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_win_song_fs")
+    assert st.sub == gh3.qb.MENU_QUICKPLAY_RESULT
+    assert qhas(st.sub_vm, "newspaper_container") && qhas(st.sub_vm, "newspaper_vmenu")
+    // Progression_SongWon's quickplay tags and the newspaper's nowrite score check.
+    assert qtag(st.vm, "slowride_easy", "percent100") == 1u32
+    assert qtag(st.vm, "slowride_easy", "achievement_gold_star") == 1u32
+    assert qtag(st.vm, "slowride_easy", "bestscore") == 30000u32
+    assert qtag(st.vm, "slowride_easy", "beststars") == 5u32
+    // A top-five score hides RETRY SONG: CONTINUE and MORE STATS remain.
+    assert qgint(st.sub_vm, "g_np_options_index") == 0i32
+    assert qhas(st.sub_vm, "np_option_1")
+    let (dok, dn) = qdraw_ok(st.sub_vm, blob)
+    assert dok && dn > 10u32
+    // Down to MORE STATS, Accept -> original detailed stats paper.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    assert qgint(st.sub_vm, "g_np_options_index") == 1i32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_detailed_stats_fs")
+    assert qhas(st.sub_vm, "ds_container") && qhas(st.sub_vm, "continue_text")
+    // Sections come from the quickplay song's markers and the recorded arrays.
+    let h = gh3.qb.global_value(st.sub_vm, qkey("p1_last_song_detailed_stats"))
+    assert h.kind == gh3.qb.ARRAY && h.b >= 3u32
+    let (sok, sn) = qdraw_ok(st.sub_vm, blob)
+    assert sok && sn > 10u32
+    // Back returns to the newspaper; Up to CONTINUE, Accept -> TOP ROCKERS.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QBACK)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_win_song_fs")
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    assert qgint(st.sub_vm, "g_np_options_index") == 0i32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_toprockers_fs")
+    assert qhas(st.sub_vm, "tr_container") && qhas(st.sub_vm, "score_name1")
+    assert qgint(st.sub_vm, "tr_first_time_initialised") == 1i32
+    // The new score is highlighted row 0 with 'A' ready for initials.
+    assert qtag(st.vm, "slowride_easy", "score1") == 30000u32
+    assert qtag(st.vm, "slowride_easy", "score2") == 19737u32
+    assert qelement_text_is(st.sub_vm, blob, "score_name1", "A")
+    // Up/Down cycle the character via menu_tr_change_character. On a
+    // non-guitar controller Up advances A->B and Down goes back B->A.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qelement_text_is(st.sub_vm, blob, "score_name1", "B")
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    assert qelement_text_is(st.sub_vm, blob, "score_name1", "A")
+    // Right advances the pointer; Up chooses B in slot 2.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QRIGHT)
+    assert qgint(st.sub_vm, "new_band_index") == 1i32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    assert qelement_text_is(st.sub_vm, blob, "score_name1", "AB")
+    // Back deletes the last letter, Right re-adds it, Accept confirms.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QBACK)
+    assert qgint(st.sub_vm, "new_band_index") == 0i32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QRIGHT)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    assert qelement_text_is(st.sub_vm, blob, "score_name1", "AB")
+    let (tok, tn) = qdraw_ok(st.sub_vm, blob)
+    assert tok && tn > 20u32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_autosave_fs") || qstate(st, blob) == qkey("quickplay_setlist_fs")
+    // The shared autosave shell (memcard_sequence_begin_autosave stub) finishes
+    // next frame and returns to the setlist with the new name saved.
+    for _ in 0u32..20u32 {
+        qupdate(mut st, blob, 1u32)
+        if qstate(st, blob) == qkey("quickplay_setlist_fs") { break }
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_setlist_fs")
+    assert qtag_text_is(st.vm, blob, "slowride_easy", "name1", "AB")
+    assert qtag(st.vm, "slowride_easy", "bestscore") == 30000u32
+    assert qtag(st.vm, "slowride_easy", "stars1") == 5u32
+}
+
+test "quickplay: no new high score shows the BACK continue view, and fail flow rows work" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert qstart_song(mut st, blob, art, 0u32, 0u32)
+    // A low score is not in the default easy top five.
+    let hits: [u32; 48] = [0u32; 48]
+    let maxs: [u32; 48] = [0u32; 48]
+    gh3.quickplay.record_win(mut st.vm, mut st.quickplay, 100i32, 10000i32, 50u32, 100u32,
+        10u32, 0.5f32, 0u32, 0u32, 0u32, hits, maxs)
+    gh3.qb.quickplay_flow_on_won(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    assert qstate(st, blob) == qkey("quickplay_win_song_fs")
+    // With no top-five score show_replay = 1: CONTINUE, RETRY SONG, MORE STATS.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    assert qgint(st.sub_vm, "g_np_options_index") == 2i32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    assert qgint(st.sub_vm, "g_np_options_index") == 0i32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_toprockers_fs")
+    // No new score: the script made the BACK continue button, no initials.
+    assert qhas(st.sub_vm, "continue_text")
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QBACK)
+    qupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_setlist_fs")
+    // Fail a song: the original fail menu with RETRY / NEW SONG / QUIT.
+    assert qstart_song(mut st, blob, art, 0u32, 0u32)
+    gh3.quickplay.record_failure(mut st.quickplay, 100i32, 10000i32, 10u32, 100u32, 5u32,
+        0.2f32, 0u32, 0u32, 0u32, hits, maxs, 1500i32)
+    gh3.qb.quickplay_flow_on_failed(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_fail_song_fs")
+    assert qhas(st.sub_vm, "fail_song_vmenu_id")
+    assert qhas(st.sub_vm, "song_failed_retry") && qhas(st.sub_vm, "song_failed_new_song") &&
+        qhas(st.sub_vm, "song_failed_new_quit")
+    let (fok, fcount) = qdraw_ok(st.sub_vm, blob)
+    assert fok && fcount > 5u32
+    // Retry starts the same song again.
+    let rc = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    assert rc == gh3.qb.CF_RETRY_SONG
+    assert st.quickplay.in_song
+    // Fail again; New Song returns to the setlist phase.
+    gh3.quickplay.record_failure(mut st.quickplay, 100i32, 10000i32, 10u32, 100u32, 5u32,
+        0.2f32, 0u32, 0u32, 0u32, hits, maxs, 1500i32)
+    gh3.qb.quickplay_flow_on_failed(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    let nc = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    assert nc == gh3.qb.CF_OPEN_MENU
+    qupdate(mut st, blob, 5u32)
+    assert qstate(st, blob) == qkey("quickplay_setlist_fs")
+    assert st.sub == gh3.qb.MENU_QUICKPLAY_SETLIST
+}
+
+test "quickplay: setlist Back returns to difficulty and Retry Song restarts through autosave" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert qopen(mut st, blob, art)
+    assert qto_setlist(mut st, blob, art, 1u32)
+    assert st.quickplay.difficulty == 1u32
+    // Back from the setlist goes to the difficulty screen; MEDIUM is kept.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QBACK)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_select_difficulty_fs")
+    assert st.sub == gh3.qb.MENU_QUICKPLAY_DIFF
+    assert qgint(st.sub_vm, "menu_select_difficulty_p1_difficulty_index") == 1i32
+    assert st.quickplay.difficulty == 1u32
+    // Enter again -> setlist starts at slot 0 of the same difficulty; start.
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    qupdate(mut st, blob, 5u32)
+    assert qstate(st, blob) == qkey("quickplay_setlist_fs")
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    let started = false
+    for _ in 0u32..30u32 {
+        qupdate(mut st, blob, 1u32)
+        if gh3.qb.quickplay_flow_step(mut st, blob, art, 0u32) == gh3.qb.CF_START_SONG {
+            started = true
+            break
+        }
+    }
+    assert started && st.quickplay.in_song
+    // A new best but no top-five score (100 points): newspaper shows RETRY
+    // SONG (save_and_try_again) at index 1.
+    let hits: [u32; 48] = [0u32; 48]
+    let maxs: [u32; 48] = [0u32; 48]
+    gh3.quickplay.record_win(mut st.vm, mut st.quickplay, 100i32, 10000i32, 1u32, 100u32,
+        1u32, 0.1f32, 0u32, 0u32, 0u32, hits, maxs)
+    gh3.qb.quickplay_flow_on_won(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    assert qstate(st, blob) == qkey("quickplay_win_song_fs")
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN)
+    assert qgint(st.sub_vm, "g_np_options_index") == 1i32
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert qstate(st, blob) == qkey("quickplay_tryagainautosave_fs")
+    assert st.quickplay.pending_restart
+    let code = gh3.qb.CF_NONE
+    for _ in 0u32..30u32 {
+        qupdate(mut st, blob, 1u32)
+        if st.sub_vm.error != gh3.qb.OK { break }
+        let c = gh3.qb.quickplay_flow_step(mut st, blob, art, 0u32)
+        if c != gh3.qb.CF_NONE { code = c; break }
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert code == gh3.qb.CF_RETRY_SONG
+    assert st.quickplay.in_song && !st.quickplay.pending_restart
+    assert st.quickplay.last_score == 0i32
+    assert st.quickplay.difficulty == 1u32
+}
+
+test "quickplay: tags stay within the 2048-field store with career and co-op seeded" {
+    let blob = provide { std.sys.Host } { qfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert qopen(mut st, blob, art)
+    gh3.qb.store_ensure_tags(mut st)
+    gh3.career.ensure_tags(mut st.vm)
+    gh3.coopcareer.ensure_tags(mut st.vm)
+    gh3.quickplay.ensure_tags(mut st.vm)
+    assert st.vm.tag_count <= 2048u32
+    assert st.vm.tag_count < 2048u32
+    // A quickplay result's top-five/name fields still fit.
+    assert qstart_song(mut st, blob, art, 0u32, 0u32)
+    qrecord_win(mut st)
+    gh3.qb.quickplay_flow_on_won(mut st, blob, art)
+    qupdate(mut st, blob, 5u32)
+    for _ in 0u32..3u32 { let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QDOWN) }
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QUP)
+    let _ = gh3.qb.quickplay_flow_step(mut st, blob, art, QACCEPT)
+    qupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.vm.tag_count <= 2048u32
+}

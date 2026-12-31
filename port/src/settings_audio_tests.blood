@@ -1,0 +1,219 @@
+namespace gh3.settingstest
+
+// User option settings applied to audio gains, stereo, widescreen, lefty
+// input, lag calibration and the menu sound events (docs/SETTINGSAUDIO.md).
+
+const DOWN: u32 = 1u32 << 10u32
+const GREEN: u32 = 1u32 << 0u32
+const STRUM: u32 = 1u32 << 5u32
+const BLIND: u32 = 1u32 << 30u32
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn near(a: f32, b: f32) -> bool { a - b < 0.002f32 && b - a < 0.002f32 }
+
+fn put(mut vm: gh3.qb.Vm, section: str, keyname: str, v: gh3.qb.Value) {
+    let s = key(section)
+    let k = key(keyname)
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == s && vm.global_tags[i.to_u64()].key == k {
+            vm.global_tags[i.to_u64()].value = v
+            return
+        }
+    }
+    vm.global_tags[vm.tag_count.to_u64()] = gh3.qb.GlobalTag { section: s, key: k, value: v }
+    vm.tag_count += 1u32
+}
+
+fn w32(mut d: Vec<u8>, v: u32) {
+    for i in 0u32..4u32 { d.push(((v >> (i * 8u32)) & 255u32).to_u8()) }
+}
+
+/// A one-song chart with one orange note at 2000 ms.
+fn make_charts() -> Vec<u8> {
+    let d = Vec.new<u8>()
+    d.push('G')
+    d.push('H')
+    d.push('3')
+    d.push('C')
+    w32(mut d, 1u32)
+    let notes = 12u32
+    let notes_at = 8u32 + 128u32
+    let phrases_at = notes_at + notes * 4u32
+    let beats = 12u32
+    let frets_at = phrases_at
+    let sigs_at = frets_at + beats * 4u32
+    let end = sigs_at + 12u32
+    w32(mut d, 0u32)          // QbKey
+    w32(mut d, 2500u32)       // end ms
+    w32(mut d, 0u32)          // gem_offset
+    w32(mut d, 0u32)          // input_offset
+    w32(mut d, 0u32)          // guitar volume 0 dB
+    w32(mut d, 0u32)          // band volume 0 dB
+    w32(mut d, std.f32.to_bits(2.95f32))
+    w32(mut d, 0u32)          // flags
+    for _ in 0u32..4u32 {
+        w32(mut d, notes_at)
+        w32(mut d, 1u32)
+    }
+    for _ in 0u32..4u32 {
+        w32(mut d, phrases_at)
+        w32(mut d, 0u32)
+    }
+    w32(mut d, frets_at)
+    w32(mut d, beats)
+    w32(mut d, sigs_at)
+    w32(mut d, 1u32)
+    w32(mut d, end) // empty sections
+    w32(mut d, 0u32)
+    w32(mut d, 0u32) // no boss block
+    w32(mut d, 0u32)
+    // note: time 2000, length 0, mask 16 (orange)
+    w32(mut d, 2000u32)
+    w32(mut d, 0u32)
+    w32(mut d, 16u32)
+    for k in 0u32..beats { w32(mut d, k * 500u32) }
+    w32(mut d, 0u32)
+    w32(mut d, 4u32)
+    w32(mut d, 4u32)
+    d
+}
+
+test "volume table, settings read and pure helpers" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    assert gh3.menuscript.build(mut vm, blob, art)
+    let d = gh3.settings.read(vm)
+    assert d.band_vol == 11u32 && d.guitar_vol == 11u32 && d.sfx_vol == 11u32
+    assert d.stereo && !d.widescreen && !d.lefty_p1 && !d.lefty_p2 && d.autosave
+    assert d.lag_ms == 0.0 && near(d.band_gain, 1.0) && near(d.guitar_gain, 1.0) &&
+        near(d.sfx_gain, 1.0) && near(d.menu_music_gain, 0.89) && near(d.preview_gain, 1.0)
+
+    // menu_audio_settings_get_buss_volume: the full 12-entry dB table.
+    assert gh3.settings.buss_db(11u32) == 0.0 && gh3.settings.buss_db(10u32) == -1.2
+    assert gh3.settings.buss_db(9u32) == -2.4 && gh3.settings.buss_db(8u32) == -3.7
+    assert gh3.settings.buss_db(7u32) == -4.9 && gh3.settings.buss_db(6u32) == -6.2
+    assert gh3.settings.buss_db(5u32) == -8.0 && gh3.settings.buss_db(4u32) == -10.0
+    assert gh3.settings.buss_db(3u32) == -13.0 && gh3.settings.buss_db(2u32) == -17.0
+    assert gh3.settings.buss_db(1u32) == -21.0 && gh3.settings.buss_db(0u32) == -100.0
+    assert near(gh3.settings.user_gain(11u32), 1.0)
+    assert gh3.settings.user_gain(0u32) == 0.0
+    assert near(gh3.settings.user_gain(5u32), std.f32.exp(0.115525f32 * -8.0f32))
+    assert near(gh3.settings.db_amp(100.0f32), 4.0)
+    assert near(gh3.settings.menu_music_gain(11u32), 0.89)
+    assert near(gh3.settings.menu_music_gain(10u32), 10.0f32 / 11.0f32 * 0.89f32)
+    assert gh3.settings.menu_music_gain(0u32) == 0.0
+
+    put(mut vm, "user_options", "band_volume", gh3.qb.int(10i32))
+    put(mut vm, "user_options", "guitar_volume", gh3.qb.int(0i32))
+    put(mut vm, "user_options", "sfx_volume", gh3.qb.int(5i32))
+    put(mut vm, "user_options", "PS2_Stereo_Sound", gh3.qb.int(0i32))
+    put(mut vm, "user_options", "ps2_widescreen", gh3.qb.int(1i32))
+    put(mut vm, "user_options", "lefty_flip_p1", gh3.qb.int(1i32))
+    put(mut vm, "user_options", "lefty_flip_p2", gh3.qb.int(1i32))
+    put(mut vm, "user_options", "lag_calibration", gh3.qb.float(37.5f32))
+    put(mut vm, "user_options", "autosave", gh3.qb.int(0i32))
+    let s = gh3.settings.read(vm)
+    assert s.band_vol == 10u32 && s.guitar_vol == 0u32 && s.sfx_vol == 5u32
+    assert !s.stereo && s.widescreen && s.lefty_p1 && s.lefty_p2 && !s.autosave
+    assert s.lag_ms == 37.5f32
+    assert near(s.band_gain, std.f32.exp(0.115525f32 * -1.2f32))
+    assert s.guitar_gain == 0.0
+    assert near(s.menu_music_gain, 10.0f32 / 11.0f32 * 0.89f32)
+    // lag is clamped to the calibration screen's 0..200 ms cap
+    put(mut vm, "user_options", "lag_calibration", gh3.qb.float(-5.0f32))
+    assert gh3.settings.read(vm).lag_ms == 0.0
+    put(mut vm, "user_options", "lag_calibration", gh3.qb.float(300.0f32))
+    assert gh3.settings.read(vm).lag_ms == 200.0
+
+    // Lefty maps green<->orange and red<->blue, leaving other bits alone.
+    assert gh3.settings.map_frets(0b10101u32, true) == 0b10101u32
+    assert gh3.settings.map_frets(1u32, true) == 16u32
+    assert gh3.settings.map_frets(2u32, true) == 8u32
+    assert gh3.settings.map_frets(4u32, true) == 4u32
+    assert gh3.settings.map_frets(8u32, true) == 2u32
+    assert gh3.settings.map_frets(16u32, true) == 1u32
+    assert gh3.settings.map_frets(STRUM | GREEN, true) == STRUM | 16u32
+    assert gh3.settings.map_frets(3u32, false) == 3u32
+    assert gh3.settings.input_offset(0.0f32) == -41.0f32
+    assert gh3.settings.input_offset(30.0f32) == -71.0f32
+
+    // Analog axes: tilt 0..1000 maps righty +1..-1; Up/Star still full tilt.
+    assert gh3.settings.tilt_righty(0u32) == 1.0f32
+    assert gh3.settings.tilt_righty(500u32) == 0.0f32
+    assert gh3.settings.tilt_righty(1000u32) == -1.0f32
+    assert gh3.settings.tilt_righty(2000u32) == -1.0f32
+    assert gh3.settings.input_tilt(300u32, 0u32) == 300u32
+    assert gh3.settings.input_tilt(300u32, 1u32 << 9u32) == 1000u32
+    assert gh3.settings.input_tilt(300u32, 1u32 << 7u32) == 1000u32
+    assert !gh3.settings.star_tilt_down(500u32, 0u32, -1.0f32)
+    assert gh3.settings.star_tilt_down(1000u32, 0u32, -1.0f32)
+    assert gh3.settings.star_tilt_down(750u32, 0u32, -0.5f32)
+    assert !gh3.settings.star_tilt_down(500u32, 0u32, -0.5f32)
+    assert gh3.settings.star_tilt_down(0u32, 1u32 << 9u32, -1.0f32)
+    // Calibrated threshold comes from user_options.star_power_position_device_0.
+    assert gh3.settings.read(vm).star_tilt_threshold == -1.0f32
+    put(mut vm, "user_options", "star_power_position_device_0", gh3.qb.float(-0.35f32))
+    assert near(gh3.settings.read(vm).star_tilt_threshold, -0.35f32)
+    put(mut vm, "user_options", "star_power_position_device_0", gh3.qb.float(0.5f32))
+    assert gh3.settings.read(vm).star_tilt_threshold == 0.0f32
+
+    // IsGuitarController: controller >= 2 original rule; 0/1 only with the
+    // host's guitar-mapped-pad flag.
+    let v2 = gh3.qb.Vm {}
+    assert !gh3.qb.is_guitar_controller(v2, 0i32)
+    assert gh3.qb.is_guitar_controller(v2, 2i32)
+    v2.input_bits = gh3.qb.INPUT_GUITAR
+    assert gh3.qb.is_guitar_controller(v2, 0i32) && gh3.qb.is_guitar_controller(v2, 1i32)
+    assert !gh3.qb.is_guitar_controller(v2, -1i32)
+}
+
+test "menu sound events: table lookup, random choice, two-event scroll drain" {
+    let q = gh3.menuaudio.Queue {}
+    assert gh3.menuaudio.play_event(mut q, key("ui_sfx_scroll"))
+    assert q.n == 1u32 && q.sfx[0u64] == gh3.sfx.SCROLL
+    // Front_End bus is -8.5 dB (master -2.5 + -6); percent 100.
+    let want = (100.0f32 * 10.0f32 * std.f32.exp(0.115525f32 * -8.5f32)).to_u32()
+    assert q.gain[0u64] == want
+    assert !gh3.menuaudio.play_event(mut q, key("No_Such_Event"))
+
+    // Generic menu up/down emits ui_sfx_scroll then ui_sfx_scroll_add; the VM
+    // keeps only the last key and the count, which drain turns into both.
+    let vm = gh3.qb.Vm {}
+    vm.last_sound = key("ui_sfx_scroll_add")
+    vm.sound_events = 2u32
+    let q2 = gh3.menuaudio.Queue {}
+    assert gh3.menuaudio.drain(mut q2, vm, 0u32) == 2u32
+    assert q2.n == 2u32 && q2.sfx[0u64] == gh3.sfx.SCROLL && q2.sfx[1u64] == gh3.sfx.UI_SCROLL_ADD2
+    let want_add = (62.0f32 * 10.0f32 * std.f32.exp(0.115525f32 * -8.5f32)).to_u32()
+    assert q2.gain[1u64] == want_add
+    // Same VM count already seen: no new sound.
+    assert gh3.menuaudio.drain(mut q2, vm, 2u32) == 2u32 && q2.n == 2u32
+    // Reinitialized VM: sound_events resets to 0, then a new select event.
+    vm.sound_events = 0u32
+    assert gh3.menuaudio.drain(mut q2, vm, 2u32) == 0u32 && q2.n == 2u32
+    vm.sound_events = 1u32
+    vm.last_sound = key("Cash_Sound")
+    assert gh3.menuaudio.drain(mut q2, vm, 2u32) == 1u32
+    assert q2.n == 3u32 && q2.sfx[2u64] == gh3.sfx.CASH
+    assert q2.gain[2u64] == (60.0f32 * 10.0f32 * std.f32.exp(0.115525f32 * -8.5f32)).to_u32()
+
+    // Checkbox events are on UI_Star_Power (-8.5 dB total) at 80%.
+    let q3 = gh3.menuaudio.Queue {}
+    assert gh3.menuaudio.play_event(mut q3, key("CheckBox_Check_SFX"))
+    assert q3.n == 1u32 && q3.sfx[0u64] == gh3.sfx.CHECKBOX_CHECK_SFX
+    assert q3.gain[0u64] == (80.0f32 * 10.0f32 * std.f32.exp(0.115525f32 * -8.5f32)).to_u32()
+
+    // ui_sfx_select picks one of its three randomly weighted-unweighted sounds.
+    let q4 = gh3.menuaudio.Queue {}
+    let a = gh3.menuaudio.play_event(mut q4, key("ui_sfx_select"))
+    let b = gh3.menuaudio.play_event(mut q4, key("ui_sfx_select"))
+    let c = gh3.menuaudio.play_event(mut q4, key("ui_sfx_select"))
+    let d = gh3.menuaudio.play_event(mut q4, key("ui_sfx_select"))
+    assert a && b && c && d && q4.n == 4u32
+    for i in 0u32..4u32 {
+        let id = q4.sfx[i.to_u64()]
+        assert id == gh3.sfx.UI_SOUND_01 || id == gh3.sfx.UI_SOUND_05 || id == gh3.sfx.UI_SOUND_06
+    }
+}

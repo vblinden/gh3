@@ -1,0 +1,160 @@
+namespace gh3.settings
+
+// Settings read live from the main VM's global tag store (user_options and
+// friends). The menu scripts write the tags and the bus/state calls in qb.blood
+// are only state; this file turns the saved tags into the gains, flags and
+// offsets the game and hosts actually apply. docs/SETTINGSAUDIO.md explains
+// the source of every number below.
+
+pub const VOLUME_MAX: u32 = 11u32
+/// Menu_Music_Array / BCSND::SetMenuMusicVolume's 0.89 factor.
+pub const MENU_MUSIC_MAX: f32 = 0.89f32
+
+@repr(C) @derive(Copy)
+pub struct Settings {
+    pub band_vol: u32 = 11u32,
+    pub guitar_vol: u32 = 11u32,
+    pub sfx_vol: u32 = 11u32,
+    pub stereo: bool = true,
+    pub widescreen: bool = false,
+    pub lefty_p1: bool = false,
+    pub lefty_p2: bool = false,
+    pub autosave: bool = true,
+    pub lag_ms: f32 = 0.0f32,
+    /// user_options.star_power_position_device_0, the calibrated tilt
+    /// trigger (-1 default = fully tilted up).
+    pub star_tilt_threshold: f32 = -1.0f32,
+    /// Linear amplitude of the User_Band, User_Guitar and User_Sfx buses.
+    pub band_gain: f32 = 1.0f32,
+    pub guitar_gain: f32 = 1.0f32,
+    pub sfx_gain: f32 = 1.0f32,
+    /// Menu music stream gain (band volume through SetMenuMusicVolume).
+    pub menu_music_gain: f32 = 0.89f32,
+    /// Song preview gain (the preview stream follows the band setting).
+    pub preview_gain: f32 = 1.0f32,
+}
+
+/// `menu_audio_settings_get_buss_volume`: the 12-step dB table of the audio
+/// options screen. 11 is 0 dB and 0 is -100 dB (silent).
+pub fn buss_db(vol: u32) -> f32 {
+    if vol == 11u32 { 0.0f32 }
+    else if vol == 10u32 { -1.2f32 }
+    else if vol == 9u32 { -2.4f32 }
+    else if vol == 8u32 { -3.7f32 }
+    else if vol == 7u32 { -4.9f32 }
+    else if vol == 6u32 { -6.2f32 }
+    else if vol == 5u32 { -8.0f32 }
+    else if vol == 4u32 { -10.0f32 }
+    else if vol == 3u32 { -13.0f32 }
+    else if vol == 2u32 { -17.0f32 }
+    else if vol == 1u32 { -21.0f32 }
+    else { -100.0f32 }
+}
+
+/// Sfx::CSoundManager::sConvertVolumeDBtoPercent 0x26a790, as a linear
+/// amplitude (the original returns 100 * exp(0.115525 * dB), capped at 400%;
+/// -100 dB and below return 0).
+pub fn db_amp(db: f32) -> f32 {
+    if db <= -100.0f32 { return 0.0f32 }
+    let v = std.f32.exp(0.115525f32 * db)
+    if v > 4.0f32 { 4.0f32 } else { v }
+}
+
+pub fn user_gain(vol: u32) -> f32 { db_amp(buss_db(vol)) }
+
+/// BCSND::SetMenuMusicVolume 0x2ea810 with ScriptSetMenuMusicVolume's vol/11:
+/// linear (vol / 11) * 0.89, clamped to 1.
+pub fn menu_music_gain(vol: u32) -> f32 {
+    let g = vol.to_f32() / 11.0f32 * MENU_MUSIC_MAX
+    if g > 1.0f32 { 1.0f32 } else { g }
+}
+
+/// A numeric tag from section `user_options` or `default` if missing.
+pub fn tag_num(vm: gh3.qb.Vm, key: u32, default: f32) -> f32 {
+    let v = gh3.qb.global_tag(vm, gh3.qb.qbkey("user_options"), key)
+    if v.kind == gh3.qb.INT || v.kind == gh3.qb.FLOAT { gh3.qb.number(v) } else { default }
+}
+
+fn clamp_vol(v: u32) -> u32 {
+    if v > VOLUME_MAX { VOLUME_MAX } else { v }
+}
+
+fn tag_flag(vm: gh3.qb.Vm, key: u32, default: bool) -> bool {
+    let v = gh3.qb.global_tag(vm, gh3.qb.qbkey("user_options"), key)
+    if v.kind == gh3.qb.INT || v.kind == gh3.qb.FLOAT { gh3.qb.number(v) != 0.0f32 } else { default }
+}
+
+/// Read the current user options from the main VM.
+pub fn read(vm: gh3.qb.Vm) -> Settings {
+    let band_vol = clamp_vol(tag_num(vm, gh3.qb.qbkey("band_volume"), 11.0f32).to_u32())
+    let guitar_vol = clamp_vol(tag_num(vm, gh3.qb.qbkey("guitar_volume"), 11.0f32).to_u32())
+    let sfx_vol = clamp_vol(tag_num(vm, gh3.qb.qbkey("sfx_volume"), 11.0f32).to_u32())
+    let lag = tag_num(vm, gh3.qb.qbkey("lag_calibration"), 0.0f32)
+    let lag_ms = if lag < 0.0f32 { 0.0f32 } else if lag > 200.0f32 { 200.0f32 } else { lag }
+    let tilt = tag_num(vm, gh3.qb.qbkey("star_power_position_device_0"), -1.0f32)
+    let star_tilt_threshold = if tilt > 0.0f32 { 0.0f32 } else if tilt < -1.0f32 { -1.0f32 } else { tilt }
+    let band_gain = user_gain(band_vol)
+    Settings {
+        band_vol: band_vol,
+        guitar_vol: guitar_vol,
+        sfx_vol: sfx_vol,
+        stereo: tag_flag(vm, gh3.qb.qbkey("PS2_Stereo_Sound"), true),
+        widescreen: tag_flag(vm, gh3.qb.qbkey("ps2_widescreen"), false),
+        lefty_p1: tag_flag(vm, gh3.qb.qbkey("lefty_flip_p1"), false),
+        lefty_p2: tag_flag(vm, gh3.qb.qbkey("lefty_flip_p2"), false),
+        autosave: tag_flag(vm, gh3.qb.qbkey("autosave"), true),
+        lag_ms: lag_ms,
+        star_tilt_threshold: star_tilt_threshold,
+        band_gain: band_gain,
+        guitar_gain: user_gain(guitar_vol),
+        sfx_gain: user_gain(sfx_vol),
+        menu_music_gain: menu_music_gain(band_vol),
+        preview_gain: band_gain,
+    }
+}
+
+/// GuitarFuncs::GuitarInputLogicInit/PerFrame and the lefty flip options:
+/// the original mirrors the highway geometry and the button-up models
+/// (generate_pos_table's left_start_x swaps green/orange and red/blue) and
+/// leaves the physical fret colours matching the chart's colour bits. The
+/// port cannot mirror the highway from game.blood (highway.blood is owned by
+/// the highway part), so lefty is a fret-bit swap here: green<->orange and
+/// red<->blue in the low five chord bits. Strum/star/start bits are untouched.
+pub fn map_frets(held: u32, lefty: bool) -> u32 {
+    if !lefty { return held }
+    let out = held & 0xffffffe0u32
+    if (held & 1u32) != 0u32 { out = out | 16u32 }
+    if (held & 2u32) != 0u32 { out = out | 8u32 }
+    if (held & 4u32) != 0u32 { out = out | 4u32 }
+    if (held & 8u32) != 0u32 { out = out | 2u32 }
+    if (held & 16u32) != 0u32 { out = out | 1u32 }
+    out
+}
+
+/// The judging clock offset the game puts in Play.input_offset_ms before
+/// play.start (which adds the song's own input_offset). The PS2 build uses
+/// ps2_input_offset -41 ms; guitar_gems subtracts lag_calibration from it.
+pub fn input_offset(lag_ms: f32) -> f32 {
+    gh3.play.PS2_INPUT_OFFSET_MS - lag_ms
+}
+
+/// Analog tilt axis 0..1000 (0 at rest, 1000 fully tilted up) onto
+/// GuitarGetAnalogueInfo.righty: +1 at rest to -1 at full tilt, matching the
+/// original's rest/up endpoints. Keyboard Up/Star (bits 9 and 7) still tilt
+/// fully as the keyboard fallback.
+pub fn input_tilt(tilt: u32, input_bits: u32) -> u32 {
+    if (input_bits & ((1u32 << 7u32) | (1u32 << 9u32))) != 0u32 { return 1000u32 }
+    if tilt > 1000u32 { 1000u32 } else { tilt }
+}
+
+pub fn tilt_righty(tilt: u32) -> f32 {
+    let t = input_tilt(tilt, 0u32).to_f32() / 1000.0f32
+    1.0f32 - 2.0f32 * t
+}
+
+/// True when the tilt reaches the calibrated star-power threshold
+/// (`star_power_position_device_0`, default -1).
+pub fn star_tilt_down(tilt: u32, input_bits: u32, threshold: f32) -> bool {
+    let t = input_tilt(tilt, input_bits).to_f32() / 1000.0f32
+    (1.0f32 - 2.0f32 * t) <= threshold
+}

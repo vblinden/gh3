@@ -1,0 +1,2154 @@
+namespace gh3.game
+
+// Phases, menus and the exports of CONTRACT.md.
+
+const MENU: u32 = 0u32
+const WAIT: u32 = 1u32
+const PLAY: u32 = 2u32
+const PAUSE: u32 = 3u32
+const WON: u32 = 4u32
+const FAILED: u32 = 5u32
+/// First devil win: "Now Finish Him!" before the marker-37 restart.
+const DEVIL: u32 = 6u32
+/// Final devil win: "YOU'RE A / ROCK LEGEND!" before the career result flow.
+const LEGEND: u32 = 7u32
+
+const COUNT_IN_MS: i32 = 3000
+/// The highway and HUD arrive during the first part of the count-in.
+// Default_Intro_Transition / Default_FastIntro_Transition times
+// (guitar_transitions.qb): how long before song time 0 a song begins.
+const LINES: u32 = 64u32
+const BOT: u32 = 0x80000000u32
+/// Tests: run the rules without drawing.
+const BLIND: u32 = 0x40000000u32
+const NO_HIT: i32 = -1000000
+const B_START: u32 = 8u32
+const B_UP: u32 = 9u32
+const B_DOWN: u32 = 10u32
+const B_LEFT: u32 = 11u32
+const B_RIGHT: u32 = 12u32
+const B_ACCEPT: u32 = 13u32
+const B_BACK: u32 = 14u32
+
+// Loudness of the buses, dB below the master's -2.5 (docs/SOUND.md).
+const FRONT_END: f32 = -8.5
+const STAR_BUS: f32 = -8.5
+const WRONG: f32 = -6.0
+const CROWD: f32 = -9.5
+const CROWD_STAR: f32 = -3.5
+const COUNTOFFS: f32 = -9.5
+const FULL: f32 = -2.5
+
+/// The engine's dB to amplitude (sConvertVolumeDBtoPercent).
+fn amp(db: f32) -> f32 { std.f32.min(std.f32.exp(0.115525 * db), 4.0) }
+
+fn accept_game(press: u32) -> bool {
+    let back = (press & (1u32 << B_BACK)) != 0u32
+    (press & (1u32 << B_ACCEPT)) != 0u32 || ((press & (1u32 << B_START)) != 0u32 && !back)
+}
+
+fn child_contains(vm: gh3.qb.Vm, parent: u32, want: u32) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && e.id == want { return true }
+    }
+    false
+}
+
+/// The DATA settings row under the focused container: 1 SAVE GAME, 2 LOAD
+/// GAME, 0 anything else. The script rows are containers with auto ids; the
+/// labels ds_savegame/ds_loadgame/ds_autosave are their children.
+fn data_row_action(g: gh3.Game) -> u32 {
+    if g.menu.sub_kind != gh3.qb.SUB_DATA || !g.menu.sub_built { return 0u32 }
+    let vm = g.menu.sub_vm
+    let menu = gh3.qb.qbkey("cds_vmenu")
+    let seen = 0u32
+    let focus = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == menu && !e.hidden && gh3.qb.focusable(vm, e.id) {
+            if seen == g.menu.sub_focus { focus = e.id }
+            seen += 1u32
+        }
+    }
+    if focus == 0u32 { return 0u32 }
+    if child_contains(vm, focus, gh3.qb.qbkey("ds_savegame")) { return 1u32 }
+    if child_contains(vm, focus, gh3.qb.qbkey("ds_loadgame")) { return 2u32 }
+    0u32
+}
+
+/// The movie on the fullscreen slot 0, from whichever menu VM has one.
+fn active_movie(g: gh3.Game) -> gh3.movie.State {
+    if g.menu.sub_built && g.menu.sub_vm.movie.active && g.menu.sub_vm.movie.slot == 0u32 {
+        return g.menu.sub_vm.movie
+    }
+    if g.menu.options_built && g.menu.options_vm.movie.active && g.menu.options_vm.movie.slot == 0u32 {
+        return g.menu.options_vm.movie
+    }
+    if g.menu.vm.movie.active && g.menu.vm.movie.slot == 0u32 { return g.menu.vm.movie }
+    gh3.movie.State {}
+}
+
+fn movie_active(g: gh3.Game) -> bool { active_movie(g).active }
+
+/// The menus where the original plays the selected song's preview instead
+/// of menu music: the song lists (the setlist scripts call Menu_Music_Off and
+/// start the preview stream). Every other menu keeps Menu_Music_On running.
+/// A movie over the menu also silences the menu music (movie audio plays).
+pub fn preview_screen(phase: u32, built: bool, sub: u32, sub_kind: u32, store_screen: u32, movie: bool) -> bool {
+    if phase != MENU || !built || movie { return false }
+    if sub == gh3.qb.MENU_SONGS { return true }
+    if sub == gh3.qb.MENU_CAREER_SETLIST &&
+        (sub_kind == gh3.qb.SUB_CAREER || sub_kind == gh3.qb.SUB_COOP_CAREER) {
+        return true
+    }
+    if sub == gh3.qb.MENU_QUICKPLAY_SETLIST && sub_kind == gh3.qb.SUB_QUICKPLAY { return true }
+    if sub == gh3.qb.MENU_OPTION_SUB && sub_kind == gh3.qb.SUB_STORE &&
+        store_screen == gh3.qb.STORE_SONGS {
+        return true
+    }
+    false
+}
+
+fn song_preview_active(g: gh3.Game) -> bool {
+    preview_screen(g.phase, g.menu.built, g.menu.sub, g.menu.sub_kind, g.menu.store_screen, movie_active(g))
+}
+
+fn menu_music_active(g: gh3.Game) -> bool {
+    if g.phase != MENU || !g.menu.built { return false }
+    if movie_active(g) { return false }
+    !song_preview_active(g)
+}
+
+fn sound(mut g: gh3.Game, id: u32, percent: f32, db: f32) {
+    if id != gh3.songs.NO_SOUND && g.snd.n < 16u32 {
+        g.snd.sfx[g.snd.n.to_u64()] = id
+        g.snd.gain[g.snd.n.to_u64()] = (percent * 10.0 * amp(db)).to_u32()
+        g.snd.n += 1u32
+    }
+}
+
+/// The intro's button ripple and sounds (guitar_intro.qb): the buttons rise one
+/// every 100 ms from -800, the highway sound 500 ms into its rise from -2000,
+/// the kick as the HUD lands. Sound volumes are the events' own.
+fn intro_cues(mut g: gh3.Game, before: i32, now: i32) {
+    if before >= 0 { return }
+    // 100 ms into the transition; the clock starts on its first step.
+    let warmup = 100 - gh3.stage_draw.intro_lead(g.intro)
+    if before < warmup && now >= warmup { sound(mut g, intro_stream(g), 100.0, -6.0) }
+    if before < -1500 && now >= -1500 { sound(mut g, gh3.sfx.HIGHWAY_RISE, 115.0, FRONT_END) }
+    if before < -800 && now >= -800 { sound(mut g, gh3.sfx.NOTES_RIPPLE_UP_01, 100.0, FRONT_END) }
+    for lane in 0u32..5u32 {
+        let t = -700 + lane.to_i32() * 100
+        if before < t && now >= t {
+            gh3.highway.raise(mut g.hw, lane.to_u64())
+            if g.coop_song { gh3.highway.raise(mut g.hw2, lane.to_u64()) }
+        }
+    }
+    if before < -200 && now >= -200 { sound(mut g, gh3.sfx.UI_SONG_INTRO_KICK, 120.0, FRONT_END) }
+}
+
+fn random(mut g: gh3.Game, n: u32) -> u32 {
+    g.seed = (g.seed ^ (g.seed << 13u32))
+    g.seed = (g.seed ^ (g.seed >> 17u32))
+    g.seed = (g.seed ^ (g.seed << 5u32))
+    g.seed % n
+}
+
+fn enter(mut g: gh3.Game, phase: u32) {
+    g.phase = phase
+    g.phase_ms = 0.0
+    g.choice = 0u32
+    if phase == MENU {
+        gh3.loading.reset(mut g.loading)
+        g.menu.sub = gh3.qb.MENU_MAIN
+        g.menu.options_built = false
+        g.menu.sub_built = false
+        g.menu.sub_kind = gh3.qb.SUB_NONE
+        g.menu.band_mode = gh3.qb.BAND_MODE_MANAGE
+        g.menu.store_from_picker = false
+        g.menu.store_from_career = false
+        g.menu.hint_item = 0u32
+        g.menu.hint_ms = 0.0f32
+        gh3.quickplay.close(mut g.menu.quickplay)
+    }
+}
+
+/// Start a fresh song attempt: take the selected venue from the active menu
+/// state (career/co-op/quickplay) and wait for audio.
+fn start_song_request(mut g: gh3.Game) {
+    g.level = gh3.venue.menu_level(g.menu)
+    g.devil_finish = false
+    g.intro = transition(g)
+    g.start_pos_ms = -gh3.stage_draw.intro_lead(g.intro)
+    g.rock_legend_ms = 0.0f32
+    gh3.loading.request(mut g.loading)
+    enter(mut g, WAIT)
+}
+
+/// The transition a song starts with. A retry is the fast one; the career's
+/// encores and the two human bosses have their own (the devil uses the fast one).
+fn transition(g: gh3.Game) -> u32 {
+    if g.phase != MENU { return gh3.stage_draw.INTRO_FAST }
+    let m = g.menu
+    let career = m.sub_kind == gh3.qb.SUB_CAREER && m.career.in_song
+    let coop = m.sub_kind == gh3.qb.SUB_COOP_CAREER && m.coop.in_song
+    let boss = career && gh3.career.is_boss(m.career.tier, m.career.slot)
+    let encore = (career && gh3.career.is_encore(m.career.tier, m.career.slot)) ||
+        (coop && gh3.coopcareer.is_encore(m.coop.tier, m.coop.slot))
+    if boss {
+        let devil = gh3.venue.venue_of_level(g.level) == gh3.stage_meta.HELL
+        if devil { gh3.stage_draw.INTRO_FAST } else { gh3.stage_draw.INTRO_BOSS }
+    } else if encore { gh3.stage_draw.INTRO_ENCORE }
+    else { gh3.stage_draw.INTRO_FULL }
+}
+
+/// The stream the transition plays for the current venue (GH_SFX_Intro_WarmUp
+/// and its encore and boss forms; vol -6 is bus Crowd_PreSong_Intro).
+fn intro_stream(g: gh3.Game) -> u32 {
+    let v = gh3.venue.venue_of_level(g.level)
+    if g.intro == gh3.stage_draw.INTRO_BOSS {
+        return if v == gh3.stage_meta.DIVE { gh3.sfx.INTRO_TOM } else { gh3.sfx.INTRO_SLASH }
+    }
+    if g.intro == gh3.stage_draw.INTRO_ENCORE {
+        return if v == gh3.stage_meta.PARTY { gh3.sfx.ENCORE_PARTY }
+            else if v == gh3.stage_meta.DIVE { gh3.sfx.ENCORE_DIVE }
+            else if v == gh3.stage_meta.VIDEO { gh3.sfx.ENCORE_VIDEO }
+            else if v == gh3.stage_meta.PRISON { gh3.sfx.ENCORE_PRISON }
+            else if v == gh3.stage_meta.WIKKER { gh3.sfx.ENCORE_WIKKER }
+            else if v == gh3.stage_meta.BUDOKAN { gh3.sfx.ENCORE_BUDOKAN }
+            else { gh3.sfx.ENCORE_ARTDECO }
+    }
+    if g.intro != gh3.stage_draw.INTRO_FULL { return gh3.songs.NO_SOUND }
+    if v == gh3.stage_meta.PARTY { gh3.sfx.INTRO_PARTY }
+    else if v == gh3.stage_meta.DIVE { gh3.sfx.INTRO_DIVE }
+    else if v == gh3.stage_meta.VIDEO { gh3.sfx.INTRO_VIDEO }
+    else if v == gh3.stage_meta.PRISON { gh3.sfx.INTRO_PRISON }
+    else if v == gh3.stage_meta.WIKKER { gh3.sfx.INTRO_WIKKER }
+    else if v == gh3.stage_meta.BUDOKAN { gh3.sfx.INTRO_BUDOKAN }
+    else { gh3.sfx.INTRO_ARTDECO }
+}
+
+/// Back to the career setlist in phase 0 (cancelled loading).
+fn enter_career_menu(mut g: gh3.Game, qb: [u8], art: [u8]) {
+    gh3.loading.reset(mut g.loading)
+    g.phase = MENU
+    g.phase_ms = 0.0
+    g.choice = 0u32
+    g.menu.options_built = false
+    g.menu.hint_item = 0u32
+    g.menu.hint_ms = 0.0f32
+    g.menu.career.view = gh3.career.VIEW_SETLIST
+    gh3.qb.career_flow_enter_setlist(mut g.menu, qb, art)
+}
+
+/// Back to the co-op career setlist in phase 0 (cancelled loading).
+fn enter_coop_menu(mut g: gh3.Game, qb: [u8], art: [u8]) {
+    gh3.loading.reset(mut g.loading)
+    g.phase = MENU
+    g.phase_ms = 0.0
+    g.choice = 0u32
+    g.menu.options_built = false
+    g.menu.hint_item = 0u32
+    g.menu.hint_ms = 0.0f32
+    g.menu.coop.view = gh3.coopcareer.VIEW_SETLIST
+    gh3.qb.coop_flow_enter_setlist(mut g.menu, qb, art)
+}
+
+/// True in the career/co-op states whose 2D menu sits over the 3D character hub.
+fn hub_backdrop(m: gh3.qb.MenuState) -> bool {
+    let st = if m.sub_kind == gh3.qb.SUB_CAREER { m.career.flow_state }
+        else if m.sub_kind == gh3.qb.SUB_COOP_CAREER { m.coop.flow_state }
+        else { return false }
+    st == gh3.qb.qbkey("career_character_hub_fs") ||
+        st == gh3.qb.qbkey("career_select_character_fs") ||
+        st == gh3.qb.qbkey("career_select_outfit_fs") ||
+        st == gh3.qb.qbkey("career_select_style_fs") ||
+        st == gh3.qb.qbkey("career_select_guitar_fs") ||
+        st == gh3.qb.qbkey("career_select_guitar_finish_fs") ||
+        st == gh3.qb.qbkey("coop_career_character_hub_fs") ||
+        st == gh3.qb.qbkey("coop_career_character_select_fs") ||
+        st == gh3.qb.qbkey("coop_career_select_outfit_fs") ||
+        st == gh3.qb.qbkey("coop_career_select_style_fs") ||
+        st == gh3.qb.qbkey("coop_career_select_guitar_fs") ||
+        st == gh3.qb.qbkey("coop_career_select_guitar_finish_fs") ||
+        st == gh3.qb.qbkey("coop_career_select_bass_fs")
+}
+
+/// Draw the career flow VM's elements over the framebuffer.
+fn draw_career_flow(mut g: gh3.Game, qb: [u8], art: [u8], band: [u8]) {
+    if hub_backdrop(g.menu) {
+        let _ = gh3.storedraw.draw_hub(mut g.fb, mut g.depth, mut g.verts, band, mut g.menu.sub_vm, qb)
+    }
+    let _ = gh3.menuscript.draw(mut g.fb, g.menu.sub_vm, qb, art, false)
+}
+
+/// Apply a career_flow_step result to the game phase. Returns true when the
+/// phase was changed.
+fn career_phase_to_menu(mut g: gh3.Game) {
+    g.phase = MENU
+    g.phase_ms = 0.0
+    g.choice = 0u32
+    g.menu.options_built = false
+    g.menu.career.in_song = false
+    g.menu.hint_item = 0u32
+    g.menu.hint_ms = 0.0f32
+    g.song = gh3.qb.career_flow_song(g.menu)
+}
+
+fn apply_career_step(mut g: gh3.Game, qb: [u8], art: [u8], code: u32) -> bool {
+    if code == gh3.qb.CF_START_SONG || code == gh3.qb.CF_RETRY_SONG {
+        g.song = gh3.career.tier_song(g.menu.career.tier, g.menu.career.slot)
+        g.difficulty = g.menu.career.difficulty
+        g.menu.career.in_song = true
+        g.coop_song = false
+        g.difficulty2 = g.difficulty
+        g.menu.career.won = false
+        g.menu.career.result = gh3.career.WinResult {}
+        start_song_request(mut g)
+        return true
+    } else if code == gh3.qb.CF_OPEN_MENU {
+        career_phase_to_menu(mut g)
+        return true
+    } else if code == gh3.qb.CF_BACK_MAIN {
+        gh3.qb.career_flow_close(mut g.menu)
+        gh3.career.close(mut g.menu.career)
+        enter(mut g, MENU)
+        return true
+    } else if code == gh3.qb.CF_RESUME {
+        // Pause -> Resume: the flow manager ran select_resume and created
+        // career_play_song_fs; drop the pause overlay and continue the song.
+        gh3.qb.career_flow_close(mut g.menu)
+        g.phase = PLAY
+        g.choice = 0u32
+        return true
+    } else if code == gh3.qb.CF_BACK_TO_PAUSE {
+        // Cancel of a pause warning/audio screen: the flow manager returned
+        // to the career pause screen; keep the real pause flow over the song.
+        g.phase = PAUSE
+        g.choice = 0u32
+        return true
+    }
+    false
+}
+
+/// Back to the quickplay setlist in phase 0 (cancelled loading).
+fn enter_quickplay_menu(mut g: gh3.Game, qb: [u8], art: [u8]) {
+    g.phase = MENU
+    g.phase_ms = 0.0
+    g.choice = 0u32
+    g.menu.options_built = false
+    g.menu.hint_item = 0u32
+    g.menu.hint_ms = 0.0f32
+    g.menu.quickplay.in_song = false
+    gh3.qb.quickplay_flow_enter_setlist(mut g.menu, qb, art)
+    g.song = gh3.qb.quickplay_flow_song(g.menu)
+}
+
+/// Quickplay result flow returned to its setlist: enter phase 0 with the same
+/// flow VM and tags it just built.
+fn quickplay_phase_to_menu(mut g: gh3.Game) {
+    g.phase = MENU
+    g.phase_ms = 0.0
+    g.choice = 0u32
+    g.menu.options_built = false
+    g.menu.quickplay.in_song = false
+    g.menu.hint_item = 0u32
+    g.menu.hint_ms = 0.0f32
+    g.song = gh3.qb.quickplay_flow_song(g.menu)
+}
+
+fn apply_quickplay_step(mut g: gh3.Game, qb: [u8], art: [u8], code: u32) -> bool {
+    if code == gh3.qb.CF_START_SONG || code == gh3.qb.CF_RETRY_SONG {
+        g.song = g.menu.quickplay.song
+        g.difficulty = g.menu.quickplay.difficulty
+        g.difficulty2 = g.difficulty
+        g.coop_song = false
+        g.menu.quickplay.in_song = true
+        g.menu.options_built = false
+        g.boss = gh3.boss.Boss {}
+        start_song_request(mut g)
+        return true
+    } else if code == gh3.qb.CF_OPEN_MENU {
+        quickplay_phase_to_menu(mut g)
+        return true
+    } else if code == gh3.qb.CF_BACK_MAIN {
+        gh3.qb.quickplay_flow_close(mut g.menu)
+        gh3.quickplay.close(mut g.menu.quickplay)
+        enter(mut g, MENU)
+        return true
+    }
+    let _ = qb
+    let _ = art
+    false
+}
+
+/// Back to the co-op career menu phase (setlist or venue select).
+fn coop_phase_to_menu(mut g: gh3.Game) {
+    g.phase = MENU
+    g.phase_ms = 0.0
+    g.choice = 0u32
+    g.menu.options_built = false
+    g.menu.coop.in_song = false
+    g.menu.hint_item = 0u32
+    g.menu.hint_ms = 0.0f32
+    g.song = gh3.qb.coop_flow_song(g.menu)
+}
+
+/// Apply a coop_flow_step result to the game phase.
+fn apply_coop_step(mut g: gh3.Game, qb: [u8], art: [u8], code: u32) -> bool {
+    if code == gh3.qb.CF_START_SONG || code == gh3.qb.CF_RETRY_SONG {
+        g.song = gh3.coopcareer.tier_song(g.menu.coop.tier, g.menu.coop.slot)
+        g.difficulty = g.menu.coop.difficulty
+        g.difficulty2 = g.menu.coop.difficulty2
+        g.menu.coop.in_song = true
+        g.coop_song = true
+        g.coop_p1_part = g.menu.coop.p1_part
+        g.coop_p2_part = g.menu.coop.p2_part
+        g.menu.options_built = false
+        g.boss = gh3.boss.Boss {}
+        start_song_request(mut g)
+        return true
+    } else if code == gh3.qb.CF_RESUME {
+        if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER {
+            g.phase = PLAY
+            g.phase_ms = 0.0
+            g.choice = 0u32
+            g.coop_song = true
+            g.coop_p1_part = g.menu.coop.p1_part
+            g.coop_p2_part = g.menu.coop.p2_part
+            return true
+        }
+    } else if code == gh3.qb.CF_OPEN_MENU {
+        coop_phase_to_menu(mut g)
+        return true
+    } else if code == gh3.qb.CF_BACK_MAIN {
+        gh3.qb.coop_flow_close(mut g.menu)
+        gh3.coopcareer.close(mut g.menu.coop)
+        g.coop_song = false
+        enter(mut g, MENU)
+        return true
+    } else if code == gh3.qb.CF_BACK_TO_PAUSE {
+        g.phase = PAUSE
+        g.choice = 0u32
+        return true
+    }
+    false
+}
+
+fn accept_key(press: u32) -> bool {
+    let back = (press & (1u32 << B_BACK)) != 0u32
+    (press & (1u32 << B_ACCEPT)) != 0u32 || ((press & (1u32 << B_START)) != 0u32 && !back)
+}
+
+// --- song list ------------------------------------------------------------
+
+/// Lines of the list: every career song by tier, then the bonus songs.
+fn line_count() -> u32 {
+    let n: u32 = gh3.songs.BONUS_COUNT
+    for t in 0u32..gh3.songs.TIER_COUNT { n += gh3.songs.tier_song_count(t) }
+    n
+}
+
+fn line_song(line: u32) -> u32 {
+    let i = line
+    for t in 0u32..gh3.songs.TIER_COUNT {
+        let n = gh3.songs.tier_song_count(t)
+        if i < n { return gh3.songs.tier_song(t, i) }
+        i -= n
+    }
+    gh3.songs.bonus_song(i % gh3.songs.BONUS_COUNT)
+}
+
+/// Tier whose first song is on this line, or 99.
+fn line_tier(line: u32) -> u32 {
+    let at: u32 = 0u32
+    for t in 0u32..gh3.songs.TIER_COUNT {
+        if at == line { return t }
+        at += gh3.songs.tier_song_count(t)
+    }
+    if at == line { gh3.songs.TIER_COUNT } else { 99u32 }
+}
+
+fn difficulty_name(d: u32) -> str {
+    if d == 0u32 { "Easy" } else if d == 1u32 { "Medium" } else if d == 2u32 { "Hard" } else { "Expert" }
+}
+
+fn draw_menu(mut g: gh3.Game, art: [u8]) {
+    gh3.draw.clear(mut g.fb, 0xff0c0c14u32)
+    let s = gh3.draw.sprite(art, gh3.art.LOADING_BACKGROUND, 640.0, 360.0)
+    s.w = 1280.0
+    s.h = 720.0
+    s.alpha = 0.35
+    gh3.draw.draw(mut g.fb, art, s)
+    // Room for the tier titles above their first song.
+    let y0 = 360.0 - g.scroll
+    let y: f32 = 0.0
+    for i in 0u32..line_count() {
+        let t = line_tier(i)
+        if t != 99u32 {
+            y += 34.0
+            let ty = y0 + y
+            if ty > -60.0 && ty < 740.0 {
+                let name = if t < gh3.songs.TIER_COUNT { gh3.songs.tier_title(t) } else { "Bonus" }
+                gh3.text.left(mut g.fb, art, gh3.text.TITLE, name, 150.0, ty, 0.85, 0x30c0f0u32, 1.0)
+            }
+            y += 46.0
+        }
+        let ly = y0 + y
+        if ly > -60.0 && ly < 740.0 {
+            let song = line_song(i)
+            let on = i == g.cursor
+            if on { gh3.draw.rect(mut g.fb, 130.0, ly - 2.0, 1020.0, 42.0, 0x2030a0u32, 0.8) }
+            gh3.text.left(mut g.fb, art, gh3.text.BODY, gh3.songs.title(song), 170.0, ly, 1.0, if on { 0xffffffu32 } else { 0xc0c0c0u32 }, 1.0)
+            let artist = gh3.songs.artist(song)
+            let w = gh3.text.width(gh3.text.BODY, artist, 0.7)
+            gh3.text.left(mut g.fb, art, gh3.text.BODY, artist, 1130.0 - w, ly + 8.0, 0.7, if on { 0xe0e0e0u32 } else { 0x909090u32 }, 1.0)
+        }
+        y += 42.0
+    }
+    gh3.draw.rect(mut g.fb, 0.0, 0.0, 1280.0, 74.0, 0u32, 0.8)
+    gh3.text.center(mut g.fb, art, "Choose a Song", 330.0, 38.0, 1.0, 0xffffffu32, 1.0)
+    gh3.text.center(mut g.fb, art, difficulty_name(g.difficulty), 1000.0, 38.0, 1.0, 0x40e0ffu32, 1.0)
+}
+
+/// The disc's main menu, drawn by gh3.menuscript, plus its short hint.
+fn draw_script_menu(mut g: gh3.Game, qb: [u8], art: [u8]) {
+    gh3.draw.clear(mut g.fb, 0xff000000u32)
+    let _ = gh3.menuscript.draw(mut g.fb, g.menu.vm, qb, art, false)
+    if g.menu.hint_ms > 0.0 && g.menu.hint_item != 0u32 {
+        let a = std.f32.min(g.menu.hint_ms / 300.0, 1.0)
+        gh3.text.center(mut g.fb, art, "Not yet ported", 640.0, 610.0, 0.6, 0xffe060u32, a)
+    }
+}
+
+/// The disc's options menu, drawn by gh3.menuscript from its own VM, plus
+/// its short hint when Enter is pressed on a category.
+fn draw_script_options(mut g: gh3.Game, qb: [u8], art: [u8]) {
+    gh3.draw.clear(mut g.fb, 0xff000000u32)
+    let _ = gh3.menuscript.draw(mut g.fb, g.menu.options_vm, qb, art, false)
+    if g.menu.hint_ms > 0.0 && g.menu.hint_item != 0u32 {
+        let a = std.f32.min(g.menu.hint_ms / 300.0, 1.0)
+        gh3.text.center(mut g.fb, art, "Not yet ported", 640.0, 605.0, 0.6, 0xffe060u32, a)
+    }
+}
+
+/// An options category sub-screen (audio, video, controller, data, videos),
+/// drawn by gh3.menuscript from the separate sub_vm, plus its hint for an
+/// action that needs the flow manager, a calibration screen or a memcard.
+fn draw_script_sub(mut g: gh3.Game, qb: [u8], art: [u8], band: [u8]) {
+    if g.menu.sub_kind == gh3.qb.SUB_STORE {
+        // The store draws z_soundcheck and its guitar/character behind the 2D UI (docs/STORE3D.md).
+        let _ = gh3.storedraw.draw_scene(mut g.fb, mut g.depth, mut g.verts, band, mut g.menu.sub_vm, qb, g.menu.store_screen)
+    } else {
+        gh3.draw.clear(mut g.fb, 0xff000000u32)
+    }
+    if g.menu.sub_kind == gh3.qb.SUB_STORE {
+        let _ = gh3.menuscript.draw_depth(mut g.fb, g.depth, g.menu.sub_vm, qb, art, false)
+    } else {
+        let _ = gh3.menuscript.draw(mut g.fb, g.menu.sub_vm, qb, art, false)
+    }
+    if g.menu.hint_ms > 0.0 && g.menu.hint_item != 0u32 {
+        let a = std.f32.min(g.menu.hint_ms / 300.0, 1.0)
+        gh3.text.center(mut g.fb, art, "Not yet ported", 640.0, 605.0, 0.6, 0xffe060u32, a)
+    }
+}
+
+/// Height of a line in the list, as in draw_menu.
+fn line_y(line: u32) -> f32 {
+    let y: f32 = 0.0
+    for i in 0u32..line + 1u32 {
+        if line_tier(i) != 99u32 { y += 80.0 }
+        if i < line { y += 42.0 }
+    }
+    y
+}
+
+/// The song and difficulty list: Up/Down choose the song, Left/Right the
+/// difficulty. Returns true if accept (not Back) was pressed.
+fn step_songlist(mut g: gh3.Game, press: u32, dt: f32) -> bool {
+    let n = line_count()
+    let moved = false
+    if (press & (1u32 << B_UP)) != 0u32 {
+        g.cursor = (g.cursor + n - 1u32) % n
+        moved = true
+    }
+    if (press & (1u32 << B_DOWN)) != 0u32 {
+        g.cursor = (g.cursor + 1u32) % n
+        moved = true
+    }
+    if (press & (1u32 << B_LEFT)) != 0u32 && g.difficulty > 0u32 {
+        g.difficulty -= 1u32
+        moved = true
+    }
+    if (press & (1u32 << B_RIGHT)) != 0u32 && g.difficulty < 3u32 {
+        g.difficulty += 1u32
+        moved = true
+    }
+    if moved {
+        sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END)
+        sound(mut g, gh3.sfx.UI_SCROLL_ADD2, 62.0, FRONT_END)
+    }
+    g.song = line_song(g.cursor)
+    let want = line_y(g.cursor)
+    g.scroll = g.scroll + (want - g.scroll) * std.f32.min(dt / 80.0, 1.0)
+    let back = (press & (1u32 << B_BACK)) != 0u32
+    (press & (1u32 << B_ACCEPT)) != 0u32 || ((press & (1u32 << B_START)) != 0u32 && !back)
+}
+
+/// Fallback plain song list when no qb slice was loaded.
+fn step_menu(mut g: gh3.Game, press: u32, dt: f32) {
+    let _ = step_songlist(mut g, press, dt)
+    if (press & ((1u32 << B_ACCEPT) | (1u32 << B_START))) != 0u32 {
+        sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END)
+        start_song_request(mut g)
+    }
+}
+
+/// Quickplay's song+difficulty list behind the script main menu. Back
+/// returns to the main menu; accept/start begins the song.
+fn step_quickplay(mut g: gh3.Game, press: u32, dt: f32) {
+    if (press & (1u32 << B_BACK)) != 0u32 {
+        sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END)
+        g.menu.sub = gh3.qb.MENU_MAIN
+        return
+    }
+    if step_songlist(mut g, press, dt) {
+        sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END)
+        start_song_request(mut g)
+    }
+}
+
+// --- song -----------------------------------------------------------------
+
+fn begin(mut g: gh3.Game, charts: [u8]) {
+    if g.menu.built {
+        g.settings = gh3.settings.read(g.menu.vm)
+        g.menu.cheats = gh3.qb.cheat_state(g.menu.vm)
+    }
+    let ch = g.menu.cheats
+    let restarting_devil = g.devil_finish && g.start_pos_ms > 0i32
+    let from_ms = if restarting_devil { g.start_pos_ms.to_f32() } else { 0.0f32 }
+    g.play.input_offset_ms = gh3.settings.input_offset(g.settings.lag_ms)
+    gh3.play.start_at(mut g.play, charts, g.song, g.difficulty, from_ms, restarting_devil)
+    gh3.play.apply_cheats(mut g.play, ch.early_ms, ch.late_ms, ch.no_fail)
+    g.boss = gh3.boss.Boss {}
+    let _ = gh3.boss.start(mut g.boss, charts, g.song, g.difficulty, ch.hyperspeed, from_ms, g.devil_finish)
+    g.boss.lefty_user = [g.settings.lefty_p1, g.settings.lefty_p2]
+    if g.boss.active {
+        gh3.play.set_boss_scroll(mut g.play, charts, g.boss.travel_ms + 1000.0f32)
+        g.boss.gem_next[0u64] = g.play.cur
+    }
+    gh3.highway.reset(mut g.hw)
+    gh3.hud.reset(mut g.hud)
+    g.first_note = 0u32
+    g.countoff = if g.start_pos_ms > 0i32 { gh3.songs.countoff_count(g.song) } else { 0u32 }
+    g.song_ms = g.start_pos_ms
+    g.last_ms = g.start_pos_ms
+    g.hit_ms = NO_HIT
+    g.tilt_held = false
+    g.bot_attack_cd_ms = 0.0f32
+    g.bot_burst = 0u32
+    let rec = 8u64 + g.song.to_u64() * 128u64
+    let end_ms = gh3.draw.rd_u32(charts, rec + 4u64).to_i32()
+    g.menu.career.last_song_end_ms = end_ms
+    g.menu.coop.last_song_end_ms = end_ms
+    if g.menu.quickplay.in_song { g.menu.quickplay.last_song_end_ms = end_ms }
+    g.guitar_gain = 1000.0 * amp(std.f32.from_bits(gh3.draw.rd_u32(charts, rec + 16u64)) - 1.5 + FULL)
+    g.band_gain = 1000.0 * amp(std.f32.from_bits(gh3.draw.rd_u32(charts, rec + 20u64)) - 1.5 + FULL)
+}
+
+const BAD: [u32; 6] = [gh3.sfx.BAD_NOTE1, gh3.sfx.BAD_NOTE2, gh3.sfx.BAD_NOTE3, gh3.sfx.BAD_NOTE4, gh3.sfx.BAD_NOTE5, gh3.sfx.BAD_NOTE6]
+const BAD_LEVEL: [f32; 6] = [93.0, 56.0, 87.0, 87.0, 81.0, 77.0]
+
+fn coop_chart_part(chosen: u32, coop_notes: bool) -> u32 {
+    if coop_notes { if chosen == gh3.coopcareer.PART_RHYTHM { 3u32 } else { 2u32 } }
+    else { if chosen == gh3.coopcareer.PART_RHYTHM { 1u32 } else { 0u32 } }
+}
+
+/// Co-op song start: both players on their own difficulty and chart part.
+/// No Fail is bypassed in co-op career (CrowdDecrease 0x2c62f4..0x2c6330).
+fn begin_coop(mut g: gh3.Game, charts: [u8]) {
+    if g.menu.built {
+        g.settings = gh3.settings.read(g.menu.vm)
+        g.menu.cheats = gh3.qb.cheat_state(g.menu.vm)
+    }
+    g.boss = gh3.boss.Boss {}
+    if g.start_pos_ms > 0i32 { g.start_pos_ms = -gh3.stage_draw.intro_lead(gh3.stage_draw.INTRO_FAST) }
+    g.devil_finish = false
+    g.play.input_offset_ms = gh3.settings.input_offset(g.settings.lag_ms)
+    g.play2.input_offset_ms = g.play.input_offset_ms
+    let cn = gh3.songs.coop_notes(g.song)
+    let p1 = coop_chart_part(g.coop_p1_part, cn)
+    let p2 = coop_chart_part(g.coop_p2_part, cn)
+    gh3.play.start_part(mut g.play, charts, g.song, g.difficulty, p1)
+    gh3.play.start_part(mut g.play2, charts, g.song, g.difficulty2, p2)
+    let ch = g.menu.cheats
+    gh3.play.apply_cheats(mut g.play, ch.early_ms, ch.late_ms, false)
+    gh3.play.apply_cheats(mut g.play2, ch.early_ms, ch.late_ms, false)
+    g.play.coop = true
+    g.play2.coop = true
+    g.play.drain_per_measure = 16.6666f32
+    g.play2.drain_per_measure = 16.6666f32
+    g.play.whammy_add = 2.5f32
+    g.play2.whammy_add = 2.5f32
+    gh3.highway.reset(mut g.hw)
+    gh3.highway.reset(mut g.hw2)
+    gh3.hud.reset(mut g.hud)
+    g.first_note = 0u32
+    g.first_note2 = 0u32
+    g.countoff = 0u32
+    g.song_ms = g.start_pos_ms
+    g.last_ms = g.start_pos_ms
+    g.hit_ms = NO_HIT
+    g.tilt_held = false
+    g.tilt_held2 = false
+    let rec = 8u64 + g.song.to_u64() * 128u64
+    g.guitar_gain = 1000.0 * amp(std.f32.from_bits(gh3.draw.rd_u32(charts, rec + 16u64)) - 1.5 + FULL)
+    g.band_gain = 1000.0 * amp(std.f32.from_bits(gh3.draw.rd_u32(charts, rec + 20u64)) - 1.5 + FULL)
+}
+
+fn begin_coop_or_single(mut g: gh3.Game, charts: [u8]) {
+    if g.coop_song { begin_coop(mut g, charts) }
+    else { begin(mut g, charts) }
+}
+
+fn apply_events_for(mut g: gh3.Game, player: u32, streak_before: u32) {
+    let perf = g.menu.cheats.performance
+    let count = if player == 1u32 { g.play.event_count } else { g.play2.event_count }
+    for i in 0u64..count.to_u64() {
+        let e = if player == 1u32 { g.play.events[i] } else { g.play2.events[i] }
+        let star = if player == 1u32 { g.play.star_active } else { g.play2.star_active }
+        if e.kind == gh3.play.EV_HIT {
+            if player == 1u32 {
+                gh3.highway.hit(mut g.hw, e.lanes.to_u32(), star)
+                g.hit_ms = g.song_ms
+            } else {
+                gh3.highway.hit(mut g.hw2, e.lanes.to_u32(), star)
+            }
+        } else if e.kind == gh3.play.EV_MISS {
+            if player == 1u32 { gh3.highway.miss(mut g.hw) } else { gh3.highway.miss(mut g.hw2) }
+        } else if e.kind == gh3.play.EV_OVERSTRUM {
+            if player == 1u32 { gh3.highway.miss(mut g.hw) } else { gh3.highway.miss(mut g.hw2) }
+            let k = random(mut g, 6u32)
+            sound(mut g, BAD[k.to_u64()], BAD_LEVEL[k.to_u64()], WRONG)
+        } else if e.kind == gh3.play.EV_PHRASE {
+            sound(mut g, gh3.sfx.SP_AWARDED1, 130.0, STAR_BUS)
+        } else if e.kind == gh3.play.EV_STAR_READY {
+            if !perf {
+                sound(mut g, gh3.sfx.SP_AVAILABLE1, 55.0, STAR_BUS)
+                if player == 1u32 { gh3.hud.star_ready(mut g.hud) }
+            }
+        } else if e.kind == gh3.play.EV_STAR_ON {
+            sound(mut g, gh3.sfx.SP_DEPLOYED, 30.0, STAR_BUS)
+            sound(mut g, if random(mut g, 2u32) == 0u32 { gh3.sfx.SP_CHEER1 } else { gh3.sfx.SP_CHEER2 }, 75.0, CROWD_STAR)
+            if player == 1u32 { gh3.hud.star_on(mut g.hud) }
+        }
+    }
+    let now = if player == 1u32 { g.play.streak } else { g.play2.streak }
+    if now == 0u32 && streak_before >= 10u32 {
+        sound(mut g, gh3.sfx.UI_LOSE_MULTIPLIER,
+            if streak_before >= 30u32 { 75.0 } else if streak_before >= 20u32 { 57.0 } else { 38.0 }, FRONT_END)
+    }
+    if !perf && now > streak_before && now >= 50u32 && (now == 50u32 || now % 100u32 == 0u32) {
+        gh3.hud.message(mut g.hud, gh3.hud.MSG_STREAK, now)
+        sound(mut g, if now == 50u32 { gh3.sfx.UI_SFX_50_NOTE_STREAK } else { gh3.sfx.UI_SFX_100_NOTE_STREAK }, 90.0, FRONT_END)
+    }
+}
+
+fn record_coop_perf(mut g: gh3.Game) {
+    g.menu.coop.last_sp_phrases_hit = g.play.phrases_hit
+    g.menu.coop.last_sp_phrases_total = gh3.play.sp_phrases_total(g.play)
+    g.menu.coop.p2_sp_phrases_hit = g.play2.phrases_hit
+    g.menu.coop.p2_sp_phrases_total = gh3.play.sp_phrases_total(g.play2)
+    g.menu.coop.last_section_count = g.play.section_count
+    g.menu.coop.p2_section_count = g.play2.section_count
+    for i in 0u32..48u32 {
+        g.menu.coop.last_section_hits[i.to_u64()] = g.play.section_hits[i.to_u64()]
+        g.menu.coop.last_section_max[i.to_u64()] = g.play.section_max[i.to_u64()]
+        g.menu.coop.p2_section_hits[i.to_u64()] = g.play2.section_hits[i.to_u64()]
+        g.menu.coop.p2_section_max[i.to_u64()] = g.play2.section_max[i.to_u64()]
+    }
+}
+
+fn record_coop_failure(mut g: gh3.Game, now: i32) {
+    g.menu.coop.won = false
+    g.menu.coop.result = gh3.career.WinResult {}
+    record_coop_perf(mut g)
+    g.menu.coop.last_score = g.play.score
+    g.menu.coop.last_base_score = g.play.base_score
+    g.menu.coop.last_notes_hit = g.play.notes_hit
+    g.menu.coop.last_notes_total = g.play.notes_total
+    g.menu.coop.last_best_run = g.play.best_streak
+    g.menu.coop.last_health = g.play.health * 0.5 + 0.5
+    g.menu.coop.p2_score = g.play2.score
+    g.menu.coop.p2_base_score = g.play2.base_score
+    g.menu.coop.p2_notes_hit = g.play2.notes_hit
+    g.menu.coop.p2_notes_total = g.play2.notes_total
+    g.menu.coop.p2_best_run = g.play2.best_streak
+    g.menu.coop.p2_health = g.play2.health * 0.5 + 0.5
+    g.menu.coop.p1_stars = gh3.campaign.song_stars(g.play.score, g.play.base_score)
+    g.menu.coop.p2_stars = gh3.campaign.song_stars(g.play2.score, g.play2.base_score)
+    g.menu.coop.last_failed_ms = now
+}
+
+fn step_song_coop(mut g: gh3.Game, charts: [u8], song_ms: i32, dt: f32,
+                  input: u32, press: u32, whammy: u32, tilt: u32,
+                  input2: u32, press2: u32, whammy2: u32, tilt2: u32) {
+    let now = if song_ms > g.last_ms { song_ms } else { g.last_ms }
+    let step = (now - g.last_ms).to_f32()
+    let before_ms = g.last_ms
+    g.last_ms = now
+    g.song_ms = now
+    intro_cues(mut g, before_ms, now)
+    let held1 = gh3.settings.map_frets(input & 31u32, g.settings.lefty_p1)
+    let strum1 = (press & ((1u32 << 5u32) | (1u32 << 6u32))) != 0u32
+    let tilted1 = gh3.settings.star_tilt_down(tilt, input, g.settings.star_tilt_threshold)
+    let tilt_press1 = tilted1 && !g.tilt_held
+    g.tilt_held = tilted1
+    let star1 = (press & (1u32 << 7u32)) != 0u32 || tilt_press1
+    let bend1 = whammy.to_f32() / 1000.0
+    let held2 = gh3.settings.map_frets(input2 & 31u32, g.settings.lefty_p2)
+    let strum2 = (press2 & ((1u32 << 5u32) | (1u32 << 6u32))) != 0u32
+    let tilted2 = gh3.settings.star_tilt_down(tilt2, input2, g.settings.star_tilt_threshold)
+    let tilt_press2 = tilted2 && !g.tilt_held2
+    g.tilt_held2 = tilted2
+    let star2 = (press2 & (1u32 << 7u32)) != 0u32 || tilt_press2
+    let bend2 = whammy2.to_f32() / 1000.0
+    let bot = (input & BOT) != 0u32 || (input2 & BOT) != 0u32
+    if bot {
+        let b1 = gh3.play.bot_input(g.play, charts, now)
+        held1 = b1.held; strum1 = b1.strum; star1 = b1.star; bend1 = b1.whammy
+        let b2 = gh3.play.bot_input(g.play2, charts, now)
+        held2 = b2.held; strum2 = b2.strum; star2 = b2.star; bend2 = b2.whammy
+    }
+    g.whammy = (bend1 * 1000.0).to_u32()
+    while g.countoff < gh3.songs.countoff_count(g.song) && gh3.songs.countoff_time(g.song, g.countoff) <= now {
+        sound(mut g, gh3.songs.countoff_sfx(g.song, g.countoff),
+            gh3.songs.countoff_volume(g.song, g.countoff).to_f32(), COUNTOFFS)
+        g.countoff += 1u32
+    }
+    let before1 = g.play.streak
+    let before2 = g.play2.streak
+    gh3.play.step(mut g.play, charts, now, step, held1, strum1, bend1, star1)
+    gh3.play.step(mut g.play2, charts, now, step, held2, strum2, bend2, star2)
+    let gain1 = g.play.gain_out
+    let gain2 = g.play2.gain_out
+    if gain1 > 0.0f32 { gh3.play.add_mirrored_power(mut g.play2, gain1) }
+    if gain2 > 0.0f32 { gh3.play.add_mirrored_power(mut g.play, gain2) }
+    apply_events_for(mut g, 1u32, before1)
+    apply_events_for(mut g, 2u32, before2)
+    gh3.highway.update_ex(mut g.hw, dt, g.difficulty, bend1, g.play.star_active, g.menu.cheats.hyperspeed, true)
+    gh3.highway.update_ex(mut g.hw2, dt, g.difficulty2, bend2, g.play2.star_active, g.menu.cheats.hyperspeed, true)
+    // Co-op's shared HUD shows the average health, shared star power and the
+    // sum of both streaks (hud_gameplay.blood UpdateScoreFastPerFrame).
+    gh3.hud.update(mut g.hud, dt, (g.play.health + g.play2.health) * 0.5f32,
+        g.play.star_power, g.play.star_active, g.play.streak + g.play2.streak)
+    if gh3.play.coop_step_failed(g.play, g.play2) || g.play.failed || g.play2.failed {
+        gh3.play.fail_coop(mut g.play, g.play.cur)
+        gh3.play.fail_coop(mut g.play2, g.play2.cur)
+        record_coop_failure(mut g, now)
+        sound(mut g, gh3.sfx.CROWD_FAIL_SONG, 90.0, CROWD)
+        sound(mut g, gh3.sfx.GH3_SUDDEN_DEATH, 75.0, FULL)
+        enter(mut g, FAILED)
+    } else if gh3.play.finished(g.play, now) && gh3.play.finished(g.play2, now) {
+        let r = gh3.coopcareer.song_won(mut g.menu.vm, g.menu.coop.band,
+            g.menu.coop.difficulty, g.menu.coop.difficulty2,
+            g.menu.coop.tier, g.menu.coop.slot,
+            g.play.score, g.play.base_score, g.play.notes_hit, g.play.notes_total, g.coop_p1_part,
+            g.play2.score, g.play2.base_score)
+        g.menu.coop.result = r
+        g.menu.coop.won = true
+        g.menu.coop.last_score = g.play.score
+        g.menu.coop.last_base_score = g.play.base_score
+        g.menu.coop.last_notes_hit = g.play.notes_hit
+        g.menu.coop.last_notes_total = g.play.notes_total
+        g.menu.coop.last_best_run = g.play.best_streak
+        g.menu.coop.last_health = g.play.health * 0.5 + 0.5
+        g.menu.coop.p2_score = g.play2.score
+        g.menu.coop.p2_base_score = g.play2.base_score
+        g.menu.coop.p2_notes_hit = g.play2.notes_hit
+        g.menu.coop.p2_notes_total = g.play2.notes_total
+        g.menu.coop.p2_best_run = g.play2.best_streak
+        g.menu.coop.p2_health = g.play2.health * 0.5 + 0.5
+        g.menu.coop.p1_stars = gh3.campaign.song_stars(g.play.score, g.play.base_score)
+        g.menu.coop.p2_stars = gh3.campaign.song_stars(g.play2.score, g.play2.base_score)
+        record_coop_perf(mut g)
+        sound(mut g, gh3.sfx.YOU_ROCK, 100.0, FRONT_END)
+        enter(mut g, WON)
+    } else if (press & (1u32 << B_START)) != 0u32 {
+        g.menu.coop.pause_device = 0i32
+        enter(mut g, PAUSE)
+    } else if (press2 & (1u32 << B_START)) != 0u32 {
+        g.menu.coop.pause_device = 1i32
+        enter(mut g, PAUSE)
+    }
+}
+
+fn events(mut g: gh3.Game, streak_before: u32) {
+    let perf = g.menu.cheats.performance
+    for i in 0u64..g.play.event_count.to_u64() {
+        let e = g.play.events[i]
+        let star = g.play.star_active
+        if e.kind == gh3.play.EV_HIT {
+            gh3.highway.hit(mut g.hw, e.lanes.to_u32(), star)
+            g.hit_ms = g.song_ms
+        }
+        else if e.kind == gh3.play.EV_MISS { gh3.highway.miss(mut g.hw) }
+        else if e.kind == gh3.play.EV_OVERSTRUM {
+            gh3.highway.miss(mut g.hw)
+            let k = random(mut g, 6u32)
+            sound(mut g, BAD[k.to_u64()], BAD_LEVEL[k.to_u64()], WRONG)
+        }
+        else if e.kind == gh3.play.EV_PHRASE {
+            if !g.boss.active { sound(mut g, gh3.sfx.SP_AWARDED1, 130.0, STAR_BUS) }
+        }
+        else if e.kind == gh3.play.EV_STAR_READY {
+            // show_star_power_ready returns early in Performance Mode.
+            if !perf {
+                sound(mut g, gh3.sfx.SP_AVAILABLE1, 55.0, STAR_BUS)
+                gh3.hud.star_ready(mut g.hud)
+            }
+        }
+        else if e.kind == gh3.play.EV_STAR_ON {
+            sound(mut g, gh3.sfx.SP_DEPLOYED, 30.0, STAR_BUS)
+            sound(mut g, if random(mut g, 2u32) == 0u32 { gh3.sfx.SP_CHEER1 } else { gh3.sfx.SP_CHEER2 }, 75.0, CROWD_STAR)
+            gh3.hud.star_on(mut g.hud)
+        }
+    }
+    let now = g.play.streak
+    if now == 0u32 && streak_before >= 10u32 { sound(mut g, gh3.sfx.UI_LOSE_MULTIPLIER, if streak_before >= 30u32 { 75.0 } else if streak_before >= 20u32 { 57.0 } else { 38.0 }, FRONT_END) }
+    // hud_show_note_streak_combo returns early in Performance Mode.
+    if !perf && now > streak_before && now >= 50u32 && (now == 50u32 || now % 100u32 == 0u32) {
+        gh3.hud.message(mut g.hud, gh3.hud.MSG_STREAK, now)
+        sound(mut g, if now == 50u32 { gh3.sfx.UI_SFX_50_NOTE_STREAK } else { gh3.sfx.UI_SFX_100_NOTE_STREAK }, 90.0, FRONT_END)
+    }
+}
+
+fn boss_sound(mut g: gh3.Game, e: gh3.boss.Event) {
+    if e.kind == gh3.boss.EV_CARD {
+        sound(mut g, if e.a == 1u32 { gh3.sfx.SP_AWARDED2 } else { gh3.sfx.SP_AWARDED1 }, 110.0, STAR_BUS)
+    } else if e.kind == gh3.boss.EV_ATTACK {
+        let id = if e.b == gh3.boss.P_LIGHTNING { gh3.sfx.GH3_BATTLEMODE_LIGHTNING }
+            else if e.b == gh3.boss.P_DIFFICULTY_UP { gh3.sfx.GH3_BATTLE_DIFFICULTYRAMPUP }
+            else if e.b == gh3.boss.P_DOUBLE_NOTES { gh3.sfx.GH3_BATTLEMODE_DOUBLENOTEATTACK }
+            else if e.b == gh3.boss.P_LEFTY_NOTES { gh3.sfx.GH3_BATTLEMODE_LEFTYATTACK }
+            else if e.b == gh3.boss.P_BROKEN_STRING { gh3.sfx.GH3_BATTLEMODE_STRINGBREAKATTACK }
+            else if e.b == gh3.boss.P_WHAMMY_ATTACK { gh3.sfx.GH3_BATTLEMODE_WHAMMYATTACK }
+            else { gh3.sfx.GH3_BATTLEMODE_ATTACK_OVER }
+        sound(mut g, id, 95.0, FRONT_END)
+    } else if e.kind == gh3.boss.EV_REPAIR {
+        if e.b != 99u32 { sound(mut g, gh3.sfx.GH3_BATTLEMODE_STRINGTUNE_2, 80.0, FRONT_END) }
+    } else if e.kind == gh3.boss.EV_DEATH_START {
+        sound(mut g, gh3.sfx.GH3_SUDDEN_DEATH, 85.0, FULL)
+    } else if e.kind == gh3.boss.EV_BOSS_KO {
+        sound(mut g, gh3.sfx.GH3_BATTLEMODE_ATTACK_OVER, 100.0, FRONT_END)
+    }
+}
+
+fn boss_events(mut g: gh3.Game) {
+    for i in 0u64..g.boss.event_count.to_u64() {
+        boss_sound(mut g, g.boss.events[i])
+    }
+}
+
+fn finish_failed(mut g: gh3.Game) {
+    sound(mut g, gh3.sfx.CROWD_FAIL_SONG, 90.0, CROWD)
+    sound(mut g, gh3.sfx.GH3_SUDDEN_DEATH, 75.0, FULL)
+    if g.menu.career.in_song {
+        g.menu.career.won = false
+        g.menu.career.result = gh3.career.WinResult {}
+        g.menu.career.last_failed_ms = g.song_ms
+        save_career_performance(mut g)
+    } else if g.menu.quickplay.in_song && !g.coop_song {
+        gh3.quickplay.record_failure(mut g.menu.quickplay, g.play.score, g.play.base_score,
+            g.play.notes_hit, g.play.notes_total, g.play.best_streak,
+            g.play.health * 0.5 + 0.5, g.play.phrases_hit, gh3.play.sp_phrases_total(g.play),
+            g.play.section_count, g.play.section_hits, g.play.section_max, g.song_ms)
+    }
+    enter(mut g, FAILED)
+}
+
+fn finish_won(mut g: gh3.Game) {
+    sound(mut g, gh3.sfx.YOU_ROCK, 100.0, FRONT_END)
+    if g.menu.career.in_song {
+        let r = gh3.career.song_won(mut g.menu.vm, g.menu.career.band, g.menu.career.difficulty,
+            g.menu.career.tier, g.menu.career.slot, g.play.score, g.play.base_score,
+            g.play.notes_hit, g.play.notes_total)
+        g.menu.career.result = r
+        g.menu.career.won = true
+        save_career_performance(mut g)
+    } else if g.menu.quickplay.in_song && !g.coop_song {
+        gh3.quickplay.record_win(mut g.menu.vm, mut g.menu.quickplay,
+            g.play.score, g.play.base_score, g.play.notes_hit, g.play.notes_total,
+            g.play.best_streak, g.play.health * 0.5 + 0.5, g.play.phrases_hit,
+            gh3.play.sp_phrases_total(g.play), g.play.section_count,
+            g.play.section_hits, g.play.section_max)
+    }
+    enter(mut g, WON)
+}
+
+
+fn save_career_performance(mut g: gh3.Game) {
+    g.menu.career.last_score = g.play.score
+    g.menu.career.last_base_score = g.play.base_score
+    g.menu.career.last_notes_hit = g.play.notes_hit
+    g.menu.career.last_notes_total = g.play.notes_total
+    g.menu.career.last_best_run = g.play.best_streak
+    g.menu.career.last_health = g.play.health * 0.5 + 0.5
+    g.menu.career.last_sp_phrases_hit = g.play.phrases_hit
+    g.menu.career.last_sp_phrases_total = gh3.play.sp_phrases_total(g.play)
+    g.menu.career.last_section_count = g.play.section_count
+    for i in 0u64..48u64 {
+        g.menu.career.last_section_hits[i] = g.play.section_hits[i]
+        g.menu.career.last_section_max[i] = g.play.section_max[i]
+    }
+}
+
+fn step_song(mut g: gh3.Game, charts: [u8], song_ms: i32, dt: f32, input: u32, press: u32, whammy: u32, tilt: u32) {
+    // The rules run on the song clock, which never goes back.
+    let now = if song_ms > g.last_ms { song_ms } else { g.last_ms }
+    let step = (now - g.last_ms).to_f32()
+    let before_ms = g.last_ms
+    g.last_ms = now
+    g.song_ms = now
+    intro_cues(mut g, before_ms, now)
+    let held = gh3.settings.map_frets(input & 31u32, g.settings.lefty_p1)
+    let raw_held = held
+    let play_held = held
+    let strum = (press & ((1u32 << 5u32) | (1u32 << 6u32))) != 0u32
+    // Button edge or a fresh crossing of the calibrated tilt threshold
+    // (GuitarGetAnalogueInfo.righty vs star_power_position_device_0).
+    let tilted = gh3.settings.star_tilt_down(tilt, input, g.settings.star_tilt_threshold)
+    let tilt_press = tilted && !g.tilt_held
+    g.tilt_held = tilted
+    let star = (press & (1u32 << 7u32)) != 0u32 || tilt_press
+    let bend = whammy.to_f32() / 1000.0
+    let is_bot = (input & BOT) != 0u32
+    let strum_use = strum
+    if is_bot {
+        let b = gh3.play.bot_input(g.play, charts, now)
+        raw_held = b.held
+        play_held = b.held
+        strum_use = b.strum
+        star = b.star
+        bend = b.whammy
+        if g.boss.active {
+            g.bot_attack_cd_ms -= dt
+            if g.bot_attack_cd_ms < 0.0f32 { g.bot_attack_cd_ms = 0.0f32 }
+            // Use every card as soon as it is in hand: each attack's miss
+            // window drains the boss meter (holding cards only lets the boss
+            // heal and risks dying to the Death Drain with cards unplayed).
+            if g.bot_attack_cd_ms <= 0.0f32 && gh3.boss.can_trigger(g.boss, 0u32) {
+                star = true
+                g.bot_attack_cd_ms = 120.0f32
+            }
+            g.bot_burst = 0u32
+            let broken = g.boss.broken_mask[0u64]
+            if broken != 0u32 {
+                raw_held = play_held & (31u32 ^ broken)
+                if (now / 25i32) % 2i32 == 0i32 { raw_held = raw_held | broken }
+            }
+            if g.boss.whammy_attack[0u64] >= 1i32 {
+                bend = if (now / 50i32) % 2i32 == 0i32 { 0.6f32 } else { 0.0f32 }
+            }
+        }
+    }
+    g.whammy = (bend * 1000.0).to_u32()
+    while g.countoff < gh3.songs.countoff_count(g.song) && gh3.songs.countoff_time(g.song, g.countoff) <= now {
+        sound(mut g, gh3.songs.countoff_sfx(g.song, g.countoff), 
+            gh3.songs.countoff_volume(g.song, g.countoff).to_f32(), COUNTOFFS)
+        g.countoff += 1u32
+    }
+    if g.boss.active {
+        gh3.boss.update_before(mut g.boss, charts, now.to_f32(), step, raw_held, bend, star, is_bot, mut g.play)
+        play_held = if g.boss.active { gh3.boss.filter_held(g.boss, play_held) } else { play_held }
+    }
+    let before = g.play.streak
+    gh3.play.step(mut g.play, charts, now, step, play_held, strum_use, bend, star)
+    events(mut g, before)
+    if g.boss.active {
+        gh3.boss.update_after(mut g.boss, charts, now.to_f32(), mut g.play)
+        boss_events(mut g)
+    }
+    let travel = if g.boss.active { gh3.boss.travel_ms(g.difficulty, g.menu.cheats.hyperspeed) }
+        else { gh3.highway.travel_for(g.difficulty, g.menu.cheats.hyperspeed) }
+    gh3.highway.update_travel_ms(mut g.hw, dt, travel, bend, g.play.star_active)
+    if !g.boss.active {
+        gh3.hud.update(mut g.hud, dt, g.play.health, g.play.star_power, g.play.star_active, g.play.streak)
+    }
+    let finished = gh3.play.finished(g.play, now)
+    let lost = g.play.failed
+    let won = false
+    if g.boss.active {
+        if g.boss.boss_dead && !g.play.failed {
+            if g.boss.kind == gh3.boss.KIND_DEVIL && !g.devil_finish {
+                // GuitarEvent_SongWon: first devil win sets devil_finish, skips
+                // Progression_SongWon and restarts at marker 37 ("Now Finish Him!").
+                g.devil_finish = true
+                g.boss.devil_finish = true
+                sound(mut g, gh3.sfx.YOU_ROCK, 100.0, FRONT_END)
+                enter(mut g, DEVIL)
+                return
+            }
+            won = true
+        } else if !g.play.failed && finished {
+            if g.devil_finish { won = true }
+            else if g.play.health >= g.boss.p2_health { won = true }
+            else { lost = true }
+        }
+    } else if finished {
+        won = true
+    }
+    if lost {
+        finish_failed(mut g)
+    } else if won {
+        let was_devil_finish = g.devil_finish && g.boss.active && g.boss.kind == gh3.boss.KIND_DEVIL
+        g.devil_finish = false
+        g.start_pos_ms = -COUNT_IN_MS
+        if was_devil_finish {
+            g.rock_legend_ms = 3000.0f32
+            enter(mut g, LEGEND)
+            return
+        }
+        finish_won(mut g)
+    } else if (press & (1u32 << B_START)) != 0u32 {
+        enter(mut g, PAUSE)
+    }
+}
+
+/// Without stage.bin: a dark backdrop.
+fn draw_backdrop(mut g: gh3.Game) {
+    for y in 0u64..540u64 {
+        let c = (28u64 - y * 20u64 / 540u64).to_u32()
+        let v = 0xff000000u32 | ((c + 8u32) << 16u32) | (c << 8u32) | c
+        for x in 0u64..960u64 { g.fb[y * 960u64 + x] = v }
+    }
+}
+
+fn draw_song(mut g: gh3.Game, charts: [u8], art: [u8], stage: [u8], band: [u8], qb: [u8]) {
+    let sel1 = gh3.bandgame.selection(g.menu.vm, qb, 1u32)
+    let sel2 = if g.coop_song { gh3.bandgame.selection(g.menu.vm, qb, 2u32) } else { sel1 }
+    // Every transition but the fast one runs play_intro_anims.
+    if g.start_pos_ms < 0i32 && g.intro != gh3.stage_draw.INTRO_FAST {
+        sel1.intro_lead = -g.start_pos_ms
+        sel1.intro_pick = g.song
+        sel2.intro_lead = sel1.intro_lead
+        sel2.intro_pick = g.song + 1u32
+    }
+    let neck1 = gh3.bandgame.neck_image(sel1)
+    let neck2 = gh3.bandgame.neck_image(sel2)
+    let key = gh3.draw.rd_u32(charts, 8u64 + g.song.to_u64() * 128u64)
+    let want = gh3.stagework.Inputs {
+        song: g.song, level: g.level, key: key, ms: g.song_ms, health: g.play.health,
+        held: g.play.held, hit_ms: g.hit_ms, sel1: sel1, sel2: sel2, coop: g.coop_song,
+        intro: if g.start_pos_ms < 0i32 { g.intro } else { gh3.stage_draw.INTRO_NONE },
+    }
+    gh3.stagework.pack(want, mut g.stage_in)
+    g.stage_wanted = true
+    // A supplied picture is already in the frame.
+    if !g.stage_supplied {
+        if !gh3.stagework.draw(mut g.fb, mut g.depth, mut g.verts, stage, band, want, 0, 540) {
+            draw_backdrop(mut g)
+        }
+    }
+    // intro_hud_move: hud_start_time -400, hud_move_time 200.
+    let t = std.f32.clamp((g.song_ms + 400).to_f32() / 200.0, 0.0, 1.0)
+    // morph_2d_hud_elements skips the HUD slide in Performance Mode.
+    let slide = if g.menu.cheats.performance { 0.0f32 } else { 1.0 - t }
+    let now = g.song_ms.to_f32()
+    if g.coop_song {
+        g.first_note = gh3.highway.draw_view(mut g, charts, art, neck1, now, g.play, g.hw,
+            g.difficulty, g.song, true, -gh3.highway.X_OFFSET_P2, g.first_note)
+        g.first_note2 = gh3.highway.draw_view(mut g, charts, art, neck2, now, g.play2, g.hw2,
+            g.difficulty2, g.song, true, gh3.highway.X_OFFSET_P2, g.first_note2)
+    } else {
+        gh3.highway.draw(mut g, charts, art, neck1, now)
+    }
+    if g.boss.active {
+        gh3.boss_hud.draw_highway(mut g, charts, art, now)
+        gh3.boss_hud.draw(mut g, art, now)
+    } else {
+        gh3.hud.draw(mut g, art, slide)
+    }
+    if g.phase == DEVIL {
+        gh3.text.center(mut g.fb, art, "Now Finish Him!", 640.0, 300.0, 1.4, 0xffffffu32, 1.0)
+    }
+    // intro_song_info: fade in over 700 ms from song_title_start_time (-6500,
+    // fast -6700), hold until 3000 ms after it, fade out over 700 ms.
+    if g.start_pos_ms < 0i32 {
+        let fast = g.intro == gh3.stage_draw.INTRO_FAST || g.intro == gh3.stage_draw.INTRO_ENCORE
+        let first = if fast { g.start_pos_ms } else { -6500 }
+        let ms = (g.song_ms - first).to_f32()
+        if ms > 0.0 && ms < 3700.0 {
+            let a = std.f32.min(ms / 700.0, 1.0) * std.f32.min((3700.0 - ms) / 700.0, 1.0)
+            // The three elements of guitar_hud.qb at the intro's positions.
+            // text_a10 is not on the disc, so it draws in text_a4. Colours are
+            // the script's on the GS scale (128 is full).
+            gh3.text.caps(mut g.fb, art, gh3.text.BODY, [gh3.songs.title(g.song), ""], 255.0, 75.0, 1.23, 1.23, 0xffffffu32, a)
+            gh3.text.caps(mut g.fb, art, gh3.text.BODY, [gh3.songs.artist_text(g.song), ""], 255.0, 135.0, 1.0, 0.5, 0xffffffu32, a)
+            gh3.text.caps(mut g.fb, art, gh3.text.BODY, [gh3.songs.artist(g.song), gh3.songs.year(g.song)], 255.0, 150.0, 1.0, 1.0, 0x8bffffu32, a)
+        }
+    }
+    if g.rock_legend_ms > 0.0f32 {
+        let a = std.f32.min(g.rock_legend_ms / 500.0f32, 1.0f32)
+        gh3.text.center(mut g.fb, art, "YOU'RE A", 640.0, 260.0, 1.1, 0xf0f0f0u32, a)
+        gh3.text.center(mut g.fb, art, "ROCK LEGEND!", 640.0, 380.0, 1.9, 0xf0f0f0u32, a)
+    }
+}
+
+fn draw_choices(mut g: gh3.Game, art: [u8], head: str, a: str, b: str, y: f32) {
+    gh3.draw.rect(mut g.fb, 0.0, 0.0, 1280.0, 720.0, 0u32, 0.55)
+    gh3.text.center(mut g.fb, art, head, 640.0, y, 2.0, 0xffffffu32, 1.0)
+    gh3.text.center(mut g.fb, art, a, 640.0, 500.0, 1.1, if g.choice == 0u32 { 0x40e0ffu32 } else { 0x909090u32 }, 1.0)
+    gh3.text.center(mut g.fb, art, b, 640.0, 560.0, 1.1, if g.choice == 1u32 { 0x40e0ffu32 } else { 0x909090u32 }, 1.0)
+}
+
+fn draw_choices3(mut g: gh3.Game, art: [u8], head: str, a: str, b: str, c: str, y: f32) {
+    gh3.draw.rect(mut g.fb, 0.0, 0.0, 1280.0, 720.0, 0u32, 0.55)
+    gh3.text.center(mut g.fb, art, head, 640.0, y, 2.0, 0xffffffu32, 1.0)
+    gh3.text.center(mut g.fb, art, a, 640.0, 460.0, 1.1, if g.choice == 0u32 { 0x40e0ffu32 } else { 0x909090u32 }, 1.0)
+    gh3.text.center(mut g.fb, art, b, 640.0, 520.0, 1.1, if g.choice == 1u32 { 0x40e0ffu32 } else { 0x909090u32 }, 1.0)
+    gh3.text.center(mut g.fb, art, c, 640.0, 580.0, 1.1, if g.choice == 2u32 { 0x40e0ffu32 } else { 0x909090u32 }, 1.0)
+}
+
+fn draw_result(mut g: gh3.Game, art: [u8]) {
+    gh3.text.center_number(mut g.fb, art, if g.play.score < 0 { 0u32 } else { g.play.score.to_u32() }, " points", 640.0, 290.0, 1.2, 0xffffffu32, 1.0)
+    let pct = if g.play.notes_total == 0u32 { 0u32 } else { g.play.notes_hit * 100u32 / g.play.notes_total }
+    gh3.text.center_number(mut g.fb, art, pct, "% notes hit", 640.0, 350.0, 0.9, 0xd0d0d0u32, 1.0)
+    gh3.text.center_number(mut g.fb, art, g.play.best_streak, " note streak", 640.0, 400.0, 0.9, 0xd0d0d0u32, 1.0)
+    if g.phase == WON {
+        let n = gh3.play.stars(g.play)
+        for i in 0u32..n {
+            let s = gh3.draw.sprite(art, gh3.art.SETLIST_STAR_GOLD, 640.0 + (i.to_f32() - (n - 1u32).to_f32() * 0.5) * 70.0, 225.0)
+            s.w = 64.0
+            s.h = 64.0
+            gh3.draw.draw(mut g.fb, art, s)
+        }
+    }
+}
+
+/// The two choices of the pause and end screens. True: chosen this frame.
+fn choose(mut g: gh3.Game, press: u32) -> bool {
+    if (press & ((1u32 << B_UP) | (1u32 << B_DOWN))) != 0u32 {
+        g.choice = 1u32 - g.choice
+        sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END)
+    }
+    if (press & (1u32 << B_ACCEPT)) != 0u32 {
+        sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END)
+        return true
+    }
+    false
+}
+
+/// Three choices (Resume / Restart / Quit on career pause). True: chosen.
+fn choose_n(mut g: gh3.Game, press: u32, n: u32) -> bool {
+    if (press & ((1u32 << B_UP) | (1u32 << B_DOWN))) != 0u32 {
+        if (press & (1u32 << B_UP)) != 0u32 {
+            g.choice = if g.choice == 0u32 { n - 1u32 } else { g.choice - 1u32 }
+        } else {
+            g.choice = (g.choice + 1u32) % n
+        }
+        sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END)
+    }
+    if (press & (1u32 << B_ACCEPT)) != 0u32 {
+        sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END)
+        return true
+    }
+    false
+}
+
+/// After a fail the song sinks to -20 dB in 3 s, then stops.
+const FAIL_MS: f32 = 3000.0
+fn fall(g: gh3.Game) -> f32 { if g.phase == FAILED { amp(-20.0 * std.f32.min(g.phase_ms / FAIL_MS, 1.0)) } else { 1.0 } }
+
+// --- exports --------------------------------------------------------------
+
+@export("gh_size")
+pub fn gh_size() -> u32 {
+    std.mem.size_of<gh3.Game>().to_u32()
+}
+
+@export("gh_init")
+pub fn gh_init(mut g: gh3.Game) {
+    g.phase = MENU
+    g.phase_ms = 0.0
+    g.cursor = 0u32
+    g.scroll = line_y(0u32)
+    g.choice = 0u32
+    g.song = line_song(0u32)
+    g.level = 0u32
+    g.difficulty = 1u32
+    g.difficulty2 = 1u32
+    g.prev_input = 0xffffffffu32
+    g.prev_input2 = 0xffffffffu32
+    g.coop_song = false
+    g.coop_p1_part = 0u32
+    g.coop_p2_part = 0u32
+    g.first_note2 = 0u32
+    g.tilt_held2 = false
+    g.song_ms = -COUNT_IN_MS
+    g.last_ms = -COUNT_IN_MS
+    g.start_pos_ms = -COUNT_IN_MS
+    g.devil_finish = false
+    g.rock_legend_ms = 0.0f32
+    g.bot_attack_cd_ms = 0.0f32
+    g.bot_burst = 0u32
+    g.boss = gh3.boss.Boss {}
+    g.whammy = 0u32
+    g.tilt_held = false
+    g.snd = gh3.menuaudio.Queue {}
+    g.guitar_gain = 1000.0
+    g.band_gain = 1000.0
+    g.first_note = 0u32
+    g.countoff = 0u32
+    g.seed = 2463534242u32
+    g.hit_ms = NO_HIT
+    g.settings = gh3.settings.Settings {}
+    g.save_ui = gh3.save.Dialog {}
+    g.save_req = false
+    g.save_req_autosave = true
+    g.load_req = false
+    g.save_reload_sub = false
+    g.save_baseline = 0u64
+    g.save_baseline_set = false
+    g.save_silent = false
+    g.snd_main = 0u32
+    g.snd_options = 0u32
+    g.snd_sub = 0u32
+    g.loading = gh3.loading.State {}
+    gh3.highway.init(mut g.hw)
+    gh3.highway.init(mut g.hw2)
+    gh3.hud.reset(mut g.hud)
+    gh3.qb.menu_init(mut g.menu)
+}
+
+/// Test entry: start a song directly, past the menu.
+@export("gh_start")
+pub fn gh_start(mut g: gh3.Game, song: u32, difficulty: u32) {
+    g.song = song % gh3.songs.COUNT
+    g.difficulty = if difficulty > 3u32 { 3u32 } else { difficulty }
+    g.difficulty2 = g.difficulty
+    g.coop_song = false
+    g.menu.coop.in_song = false
+    start_song_request(mut g)
+}
+
+/// Test entry: start a co-op career song directly, past the menu/flow.
+@export("gh_start_coop")
+pub fn gh_start_coop(mut g: gh3.Game, song: u32, d1: u32, d2: u32, part1: u32, part2: u32) {
+    g.song = song % gh3.songs.COUNT
+    g.difficulty = if d1 > 3u32 { 3u32 } else { d1 }
+    g.difficulty2 = if d2 > 3u32 { 3u32 } else { d2 }
+    g.coop_p1_part = if part1 == 1u32 { 1u32 } else { 0u32 }
+    g.coop_p2_part = if part2 == 1u32 { 1u32 } else { 0u32 }
+    g.coop_song = true
+    g.menu.coop.band = 1u32
+    g.menu.coop.difficulty = g.difficulty
+    g.menu.coop.difficulty2 = g.difficulty2
+    g.menu.coop.tier = 0u32
+    g.menu.coop.slot = 0u32
+    g.menu.coop.in_song = false
+    g.menu.career.in_song = false
+    g.boss = gh3.boss.Boss {}
+    start_song_request(mut g)
+}
+
+/// Test/capture entry: set the selected venue (`gh3.stage_meta` index) for
+/// the next song, overriding the song-tier fallback. Normal play gets the
+/// venue from the career/co-op/quickplay scripts (`$current_level`).
+@export("gh_set_venue")
+pub fn gh_set_venue(mut g: gh3.Game, venue: u32) {
+    g.level = gh3.venue.level_of_venue(venue)
+}
+
+/// The inputs of the stage picture the last tick wanted, or 0 if it drew none.
+@export("gh_stage_inputs")
+pub fn gh_stage_inputs(g: gh3.Game, mut out: [u32]) -> u32 {
+    if !g.stage_wanted || out.len() < gh3.stagework.WORDS { return 0u32 }
+    for i in 0u64..gh3.stagework.WORDS { out[i] = g.stage_in[i] }
+    1u32
+}
+
+/// The host has copied a threaded stage picture into the frame for the next tick.
+@export("gh_stage_supplied")
+pub fn gh_stage_supplied(mut g: gh3.Game) {
+    g.stage_supplied = true
+}
+
+/// On a worker's own `Game`: draw rows y0..y1 of the stage into the same rows
+/// of its frame.
+@export("gh_stage_draw")
+pub fn gh_stage_draw(mut g: gh3.Game, inputs: [u32], stage: [u8], band: [u8], y0: u32, y1: u32) -> u32 {
+    if inputs.len() < gh3.stagework.WORDS || y0 >= y1 || y1 > 540u32 { return 0u32 }
+    let want = gh3.stagework.unpack(inputs)
+    let a = y0.to_u64() * 960u64
+    let b = y1.to_u64() * 960u64
+    let ok = gh3.stagework.draw(mut g.fb[a..b], mut g.depth[a..b], mut g.verts, stage, band, want,
+        y0.to_i32(), y1.to_i32())
+    if ok { 1u32 } else { 0u32 }
+}
+
+@export("gh_tick")
+pub fn gh_tick(mut g: gh3.Game, charts: [u8], art: [u8], stage: [u8], band: [u8], qb: [u8], song_ms: i32, dt_us: u32, input: u32, whammy: u32, tilt: u32, input2: u32, whammy2: u32, tilt2: u32) -> u32 {
+    g.stage_wanted = false
+    let press = input & (input ^ g.prev_input)
+    g.prev_input = input
+    let press2 = input2 & (input2 ^ g.prev_input2)
+    g.prev_input2 = input2
+    let _ = whammy2
+    let _ = tilt2
+    let dt = std.f32.min(dt_us.to_f32() / 1000.0, 100.0)
+    g.phase_ms = g.phase_ms + dt
+    if g.rock_legend_ms > 0.0f32 {
+        g.rock_legend_ms -= dt
+        if g.rock_legend_ms < 0.0f32 { g.rock_legend_ms = 0.0f32 }
+    }
+    // The PS2 memory-card dialog runs over any phase; while it is up it
+    // consumes input and the phase below receives nothing.
+    let dialog_blocked = gh3.save.ui_tick(mut g, qb, art, song_ms, dt, press)
+    if dialog_blocked {
+        press = 0u32
+        press2 = 0u32
+    }
+    if g.phase == MENU {
+        if g.menu.hint_ms > 0.0 {
+            g.menu.hint_ms -= dt
+            if g.menu.hint_ms <= 0.0 {
+                g.menu.hint_ms = 0.0
+                g.menu.hint_item = 0u32
+            }
+        }
+        let _ = gh3.qb.menu_ensure_built(mut g.menu, qb, art)
+        let _ = gh3.venue.seed_active_vm(mut g.menu)
+        let movie_before = movie_active(g)
+        if g.menu.built && g.save_reload_sub {
+            g.save_reload_sub = false
+            if g.menu.sub == gh3.qb.MENU_OPTION_SUB && g.menu.sub_built &&
+                g.menu.sub_kind == gh3.qb.SUB_DATA {
+                let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_DATA)
+            }
+        }
+        if g.menu.built {
+            g.menu.vm.input_bits = input
+            g.menu.vm.whammy_input = whammy
+            g.menu.vm.tilt_input = tilt
+            gh3.qb.update(mut g.menu.vm, qb, song_ms.to_f32(), dt / 1000.0)
+            if g.menu.vm.error != gh3.qb.OK {
+                g.menu.built = false
+            }
+            if (g.menu.sub == gh3.qb.MENU_OPTIONS || g.menu.sub == gh3.qb.MENU_OPTION_SUB) && g.menu.options_built {
+                g.menu.options_vm.input_bits = input
+                g.menu.options_vm.whammy_input = whammy
+                g.menu.options_vm.tilt_input = tilt
+                gh3.qb.update(mut g.menu.options_vm, qb, song_ms.to_f32(), dt / 1000.0)
+                if g.menu.options_vm.error != gh3.qb.OK {
+                    g.menu.options_built = false
+                    g.menu.sub_built = false
+                    g.menu.sub_kind = gh3.qb.SUB_NONE
+                    g.menu.sub = gh3.qb.MENU_MAIN
+                    g.menu.hint_item = 0u32
+                    g.menu.hint_ms = 0.0f32
+                }
+            }
+            if g.menu.sub == gh3.qb.MENU_OPTION_SUB && g.menu.sub_built {
+                g.menu.sub_vm.input_bits = input
+                g.menu.sub_vm.whammy_input = whammy
+                g.menu.sub_vm.tilt_input = tilt
+                gh3.qb.update(mut g.menu.sub_vm, qb, song_ms.to_f32(), dt / 1000.0)
+                if g.menu.sub_vm.error != gh3.qb.OK {
+                    g.menu.sub_built = false
+                    g.menu.sub_kind = gh3.qb.SUB_NONE
+                    g.menu.sub = gh3.qb.MENU_OPTIONS
+                    g.menu.hint_item = 0u32
+                    g.menu.hint_ms = 0.0f32
+                } else {
+                    gh3.qb.menu_sync_sub_tags(mut g.menu)
+                }
+            }
+            if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_CAREER && g.menu.sub_vm.error == gh3.qb.OK {
+                g.menu.sub_vm.input_bits = input
+                g.menu.sub_vm.whammy_input = whammy
+                g.menu.sub_vm.tilt_input = tilt
+                gh3.qb.career_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+                if g.menu.sub_vm.error != gh3.qb.OK {
+                    gh3.qb.career_flow_close(mut g.menu)
+                    gh3.career.close(mut g.menu.career)
+                    g.menu.sub = gh3.qb.MENU_MAIN
+                }
+            }
+            if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER && g.menu.sub_vm.error == gh3.qb.OK {
+                g.menu.sub_vm.input_bits = input
+                g.menu.sub_vm.whammy_input = whammy
+                gh3.qb.coop_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+            }
+            if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_QUICKPLAY && g.menu.sub_vm.error == gh3.qb.OK {
+                g.menu.sub_vm.input_bits = input
+                g.menu.sub_vm.whammy_input = whammy
+                g.menu.sub_vm.tilt_input = tilt
+                gh3.qb.quickplay_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+                if g.menu.sub_vm.error != gh3.qb.OK {
+                    gh3.qb.quickplay_flow_close(mut g.menu)
+                    gh3.quickplay.close(mut g.menu.quickplay)
+                    g.menu.sub = gh3.qb.MENU_MAIN
+                }
+            }
+            g.menu.cheats = gh3.qb.cheat_state(g.menu.vm)
+        }
+        if g.menu.built && !movie_before && !movie_active(g) {
+            if g.menu.sub == gh3.qb.MENU_MAIN {
+                let ev_before = g.menu.vm.sound_events
+                let before = g.menu.focus
+                let act = gh3.qb.menu_step_main(mut g.menu, qb, press)
+                let scripted = g.menu.vm.sound_events != ev_before
+                if g.menu.focus != before && !scripted {
+                    sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END)
+                    sound(mut g, gh3.sfx.UI_SCROLL_ADD2, 62.0, FRONT_END)
+                }
+                if act == gh3.qb.ACT_CAREER {
+                    if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                    let _ = gh3.qb.menu_enter_career_flow(mut g.menu, qb, art)
+                    g.song = gh3.career.tier_song(g.menu.career.tier, g.menu.career.slot)
+                } else if act == gh3.qb.ACT_COOP_CAREER {
+                    if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                    let _ = gh3.qb.menu_enter_coop_career_flow(mut g.menu, qb, art)
+                    g.song = gh3.coopcareer.tier_song(g.menu.coop.tier, g.menu.coop.slot)
+                } else if act == gh3.qb.ACT_QUICKPLAY {
+                    if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                    if gh3.qb.menu_enter_quickplay_flow(mut g.menu, qb, art) {
+                        g.song = gh3.qb.quickplay_flow_song(g.menu)
+                    }
+                } else if act == gh3.qb.ACT_OPTIONS {
+                    if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                    let _ = gh3.qb.menu_enter_options(mut g.menu, qb, art)
+                } else if act == gh3.qb.ACT_NOT_PORTED {
+                    if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                }
+            } else if g.menu.sub == gh3.qb.MENU_SONGS {
+                step_quickplay(mut g, press, dt)
+            } else if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_CAREER {
+                let code = gh3.qb.career_flow_step(mut g.menu, qb, art, press)
+                if g.menu.sub_vm.error != gh3.qb.OK {
+                    // A script error leaves the previous screen half-built
+                    // (only its footer): fall back to the main menu.
+                    gh3.qb.career_flow_close(mut g.menu)
+                    gh3.career.close(mut g.menu.career)
+                    enter(mut g, MENU)
+                } else {
+                    let before = g.menu.sub
+                    let _ = apply_career_step(mut g, qb, art, code)
+                    if g.phase == MENU {
+                        if g.menu.sub == gh3.qb.MENU_CAREER_SETLIST {
+                            g.song = gh3.qb.career_flow_song(g.menu)
+                        } else if before == gh3.qb.MENU_CAREER_DIFF && g.menu.sub == gh3.qb.MENU_CAREER_SETLIST {
+                            g.song = gh3.qb.career_flow_song(g.menu)
+                        }
+                    }
+                }
+            } else if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER {
+                let code = gh3.qb.coop_flow_step(mut g.menu, qb, art, press, press2)
+                let before = g.menu.sub
+                let _ = apply_coop_step(mut g, qb, art, code)
+                if g.phase == MENU {
+                    if g.menu.sub == gh3.qb.MENU_CAREER_SETLIST || before == gh3.qb.MENU_CAREER_DIFF {
+                        g.song = gh3.qb.coop_flow_song(g.menu)
+                    }
+                }
+            } else if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_QUICKPLAY {
+                let code = gh3.qb.quickplay_flow_step(mut g.menu, qb, art, press)
+                let _ = apply_quickplay_step(mut g, qb, art, code)
+                if g.phase == MENU {
+                    g.song = gh3.qb.quickplay_flow_song(g.menu)
+                }
+            } else if g.menu.sub == gh3.qb.MENU_OPTIONS && g.menu.options_built {
+                let ev_before = g.menu.options_vm.sound_events
+                let before = g.menu.option
+                let code = gh3.qb.menu_step_options(mut g.menu, qb, press)
+                let scripted = g.menu.options_vm.sound_events != ev_before
+                if code == gh3.qb.OPT_BACK {
+                    if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                    gh3.qb.menu_exit_options(mut g.menu)
+                } else if code == gh3.qb.OPT_ACCEPT {
+                    if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                    let kind = gh3.qb.option_sub_kind(g.menu.option)
+                    if kind == gh3.qb.SUB_STORE {
+                        // options_select_option_fs select_store goes to
+                        // options_choose_band_for_store_fs first.
+                        let _ = gh3.qb.store_picker_enter(mut g.menu, qb, art)
+                    } else if kind == gh3.qb.SUB_CHOOSE_BAND {
+                        let _ = gh3.qb.manage_band_enter(mut g.menu, qb, art)
+                    } else if kind != gh3.qb.SUB_NONE {
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, kind)
+                    }
+                } else if g.menu.option != before {
+                    if !scripted {
+                        sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END)
+                        sound(mut g, gh3.sfx.UI_SCROLL_ADD2, 62.0, FRONT_END)
+                    }
+                }
+            } else if g.menu.sub == gh3.qb.MENU_OPTION_SUB && g.menu.sub_built {
+                let ev_before = g.menu.sub_vm.sound_events
+                let handled = false
+                if g.menu.sub_kind == gh3.qb.SUB_DATA && accept_game(press) &&
+                    (press & (1u32 << B_BACK)) == 0u32 {
+                    let act = data_row_action(g)
+                    if act != 0u32 {
+                        g.menu.hint_item = 0u32
+                        g.menu.hint_ms = 0.0f32
+                        let _ = gh3.menuaudio.play_event(mut g.snd, gh3.qb.qbkey("ui_sfx_select"))
+                        if act == 1u32 { gh3.save.request_save(mut g, false) }
+                        else { gh3.save.request_load(mut g) }
+                        handled = true
+                    }
+                }
+                let code = if handled { gh3.qb.SUB_STEP_NONE }
+                    else { gh3.qb.menu_step_sub(mut g.menu, qb, press) }
+                let scripted = g.menu.sub_vm.sound_events != ev_before
+                if !handled {
+                    if code == gh3.qb.SUB_STEP_BACK {
+                        if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                        gh3.qb.menu_exit_sub(mut g.menu)
+                    } else if code == gh3.qb.SUB_STEP_BACK_CAREER {
+                        if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                        gh3.qb.menu_exit_sub(mut g.menu)
+                        let _ = gh3.qb.career_flow_open_hub(mut g.menu, qb, art)
+                        g.song = gh3.qb.career_flow_song(g.menu)
+                    } else if code == gh3.qb.SUB_STEP_OPEN_MANAGE {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_MANAGE_BAND)
+                    } else if code == gh3.qb.SUB_STEP_BACK_CHOOSE {
+                        if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_CHOOSE_BAND)
+                    } else if code == gh3.qb.SUB_STEP_OPEN_ENTER {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_ENTER_BAND_NAME)
+                    } else if code == gh3.qb.SUB_STEP_ENTER_TO_CHOOSE {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_CHOOSE_BAND)
+                    } else if code == gh3.qb.SUB_STEP_ENTER_TO_MANAGE {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_MANAGE_BAND)
+                    } else if code == gh3.qb.SUB_STEP_ENTER_TO_STORE {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_STORE)
+                    } else if code == gh3.qb.SUB_STEP_BACK_TO_CHOOSE {
+                        if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_CHOOSE_BAND)
+                    } else if code == gh3.qb.SUB_STEP_BACK_TO_MANAGE {
+                        if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_MANAGE_BAND)
+                    } else if code == gh3.qb.SUB_STEP_OPEN_DELETE {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_CONFIRM_DELETE)
+                    } else if code == gh3.qb.SUB_STEP_DELETE_TO_CHOOSE {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_CHOOSE_BAND)
+                    } else if code == gh3.qb.SUB_STEP_OPEN_STORE {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_STORE)
+                    } else if code == gh3.qb.SUB_STEP_BACK_STORE_PICKER {
+                        if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                        let _ = gh3.qb.store_picker_enter(mut g.menu, qb, art)
+                    } else if code == gh3.qb.SUB_STEP_OPEN_CREDITS {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_CREDITS)
+                    } else if code == gh3.qb.SUB_STEP_BACK_CREDITS {
+                        if !scripted { sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END) }
+                        let _ = gh3.qb.menu_enter_sub(mut g.menu, qb, art, gh3.qb.SUB_VIDEOS)
+                    } else if code == gh3.qb.SUB_STEP_ACCEPT {
+                        if !scripted { sound(mut g, gh3.sfx.UI_SOUND_01, 100.0, FRONT_END) }
+                    } else if code == gh3.qb.SUB_STEP_MOVE {
+                        if !scripted {
+                            sound(mut g, gh3.sfx.SCROLL, 100.0, FRONT_END)
+                            sound(mut g, gh3.sfx.UI_SCROLL_ADD2, 62.0, FRONT_END)
+                        }
+                    }
+                }
+            }
+        } else if !g.menu.built {
+            step_menu(mut g, press, dt)
+        }
+        let _ = gh3.venue.refresh_menu_level(mut g.menu)
+        if g.menu.built && g.menu.sub_built && g.menu.sub_vm.error == gh3.qb.OK &&
+            g.menu.sub == gh3.qb.MENU_OPTION_SUB {
+            gh3.qb.menu_sync_sub_tags(mut g.menu)
+        }
+        if g.menu.built {
+            g.snd_main = gh3.menuaudio.drain(mut g.snd, g.menu.vm, g.snd_main)
+            g.snd_options = gh3.menuaudio.drain(mut g.snd, g.menu.options_vm, g.snd_options)
+            g.snd_sub = gh3.menuaudio.drain(mut g.snd, g.menu.sub_vm, g.snd_sub)
+            g.settings = gh3.settings.read(g.menu.vm)
+            let h = gh3.save.tags_hash(g.menu.vm)
+            if !g.save_baseline_set {
+                g.save_baseline = h
+                g.save_baseline_set = true
+            } else if h != g.save_baseline {
+                g.save_baseline = h
+                // The original only shows its memcard dialog where the menu
+                // flow asks for one. Keep the host file current without it.
+                if g.settings.autosave { g.save_silent = true }
+            }
+        } else {
+            g.settings = gh3.settings.Settings {}
+        }
+    } else if g.phase == WAIT {
+        if (press & (1u32 << B_BACK)) != 0u32 {
+            gh3.loading.reset(mut g.loading)
+            if g.menu.coop.in_song {
+                g.menu.coop.in_song = false
+                g.coop_song = false
+                enter_coop_menu(mut g, qb, art)
+            } else if g.menu.career.in_song {
+                g.menu.career.in_song = false
+                enter_career_menu(mut g, qb, art)
+            } else if g.menu.quickplay.in_song {
+                enter_quickplay_menu(mut g, qb, art)
+            } else { enter(mut g, MENU) }
+        } else {
+            let coop = g.coop_song || g.menu.coop.in_song
+            let career = g.menu.career.in_song
+            if gh3.loading.wait_tick(mut g.loading, mut g.menu, qb, art, dt / 1000.0f32, g.song, g.difficulty, coop, career) {
+                // The original scripts' 0.3 s destroy fade runs as an overlay
+                // over the first frames of play.
+                g.phase = PLAY
+                g.phase_ms = 0.0
+                g.choice = 0u32
+                begin_coop_or_single(mut g, charts)
+            }
+        }
+    } else if g.phase == PLAY {
+        // Flow screens built from a result or pause read the host's current
+        // input bits (IsGuitarController, tutorial rows, calibration).
+        if g.loading.active {
+            gh3.loading.play_tick(mut g.loading, mut g.menu, qb, dt / 1000.0f32)
+        }
+        g.menu.vm.input_bits = input
+        g.menu.vm.whammy_input = whammy
+        g.menu.vm.tilt_input = tilt
+        if g.first_note == 0xffffffffu32 { begin_coop_or_single(mut g, charts) }
+        if g.coop_song {
+            step_song_coop(mut g, charts, song_ms, dt, input, press, whammy, tilt, input2, press2, whammy2, tilt2)
+        } else {
+            step_song(mut g, charts, song_ms, dt, input, press, whammy, tilt)
+        }
+        if g.phase == PAUSE && g.menu.career.in_song && !g.coop_song {
+            gh3.qb.career_flow_on_pause(mut g.menu, qb, art)
+        }
+        if g.phase == WON && g.phase_ms == 0.0 && g.menu.coop.in_song {
+            gh3.qb.coop_flow_on_won(mut g.menu, qb, art)
+        } else if g.phase == FAILED && g.phase_ms == 0.0 && g.menu.coop.in_song {
+            gh3.qb.coop_flow_on_failed(mut g.menu, qb, art)
+        } else if g.phase == WON && g.phase_ms == 0.0 && g.menu.career.in_song {
+            gh3.qb.career_flow_on_won(mut g.menu, qb, art)
+        } else if g.phase == FAILED && g.phase_ms == 0.0 && g.menu.career.in_song {
+            gh3.qb.career_flow_on_failed(mut g.menu, qb, art)
+        } else if g.phase == WON && g.phase_ms == 0.0 && g.menu.quickplay.in_song && !g.coop_song {
+            gh3.qb.quickplay_flow_on_won(mut g.menu, qb, art)
+        } else if g.phase == FAILED && g.phase_ms == 0.0 && g.menu.quickplay.in_song && !g.coop_song {
+            gh3.qb.quickplay_flow_on_failed(mut g.menu, qb, art)
+        }
+    } else if g.phase == DEVIL {
+        // GuitarEvent_SongWon waits 2.5 + 0.5 s before start_devil_finish.
+        if g.phase_ms >= 3000.0 {
+            g.start_pos_ms = g.boss.devil_start_ms.to_i32()
+            sound(mut g, gh3.sfx.GH3_DEVIL_DIE_SFX, 100.0, FRONT_END)
+            gh3.loading.request(mut g.loading)
+            enter(mut g, WAIT)
+        }
+    } else if g.phase == LEGEND {
+        if g.phase_ms >= 3000.0 {
+            g.rock_legend_ms = 0.0f32
+            finish_won(mut g)
+            if g.phase == WON && g.phase_ms == 0.0 && g.menu.career.in_song {
+                gh3.qb.career_flow_on_won(mut g.menu, qb, art)
+            }
+        }
+    } else if g.phase == PAUSE {
+        if g.menu.coop.in_song && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER &&
+            g.menu.sub_vm.error == gh3.qb.OK {
+            if !gh3.qb.coop_flow_is_pause_overlay(g.menu, qb) {
+                let _ = gh3.qb.coop_flow_pause(mut g.menu, qb, art, g.menu.coop.pause_device)
+            }
+            if g.menu.sub_vm.error == gh3.qb.OK && !movie_active(g) {
+                g.menu.sub_vm.input_bits = input
+                g.menu.sub_vm.whammy_input = whammy
+                g.menu.sub_vm.tilt_input = tilt
+                gh3.qb.coop_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+                if g.menu.sub_vm.error == gh3.qb.OK {
+                    let code = gh3.qb.coop_flow_step(mut g.menu, qb, art, press, press2)
+                    let _ = apply_coop_step(mut g, qb, art, code)
+                }
+            }
+            if g.phase == PAUSE && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER &&
+                gh3.qb.coop_flow_is_menu_state(g.menu, qb) {
+                coop_phase_to_menu(mut g)
+            }
+        } else if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_CAREER &&
+            gh3.qb.career_flow_is_pause_overlay(g.menu, qb) {
+            let over = true
+            if g.menu.sub_vm.error == gh3.qb.OK {
+                g.menu.sub_vm.input_bits = input
+                g.menu.sub_vm.whammy_input = whammy
+                g.menu.sub_vm.tilt_input = tilt
+                gh3.qb.career_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+                if g.menu.sub_vm.error == gh3.qb.OK && !movie_active(g) {
+                    let code = gh3.qb.career_flow_step(mut g.menu, qb, art, press)
+                    let _ = apply_career_step(mut g, qb, art, code)
+                } else { over = false }
+            }
+            if g.phase == PAUSE && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_CAREER &&
+                !gh3.qb.career_flow_is_pause_overlay(g.menu, qb) {
+                // Song-ended NEW SONG / warnings QUIT left the pause overlay
+                // (autosave shell, venue select or setlist): let the menu
+                // phase tick and draw the career screen from here.
+                career_phase_to_menu(mut g)
+            }
+        } else if (press & (1u32 << B_START)) != 0u32 {
+            enter(mut g, PLAY)
+        } else if g.menu.coop.in_song && !g.menu.sub_built && choose(mut g, press) {
+            let quit = g.choice == 1u32
+            if quit { gh3.qb.coop_flow_on_song_ended(mut g.menu, qb, art) } else { enter(mut g, PLAY) }
+        } else if !g.menu.career.in_song && !g.menu.coop.in_song && choose(mut g, press) {
+            let quit = g.choice == 1u32
+            enter(mut g, if quit { MENU } else { PLAY })
+        }
+    } else if g.menu.coop.in_song && ((g.phase == WON) || (g.phase == FAILED)) {
+        if g.menu.sub_built && g.menu.sub_vm.error == gh3.qb.OK {
+            g.menu.sub_vm.input_bits = input
+            g.menu.sub_vm.whammy_input = whammy
+            g.menu.sub_vm.tilt_input = tilt
+            gh3.qb.coop_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+            let code = gh3.qb.coop_flow_step(mut g.menu, qb, art, press, press2)
+            let _ = apply_coop_step(mut g, qb, art, code)
+            if (g.phase == WON || g.phase == FAILED) && g.menu.sub_built &&
+                g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER &&
+                gh3.qb.coop_flow_is_menu_state(g.menu, qb) {
+                coop_phase_to_menu(mut g)
+            }
+        }
+    } else if g.menu.career.in_song && ((g.phase == WON) || (g.phase == FAILED)) {
+        if g.menu.sub_built && g.menu.sub_vm.error == gh3.qb.OK {
+            g.menu.sub_vm.input_bits = input
+            g.menu.sub_vm.whammy_input = whammy
+            g.menu.sub_vm.tilt_input = tilt
+            gh3.qb.career_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+            if g.menu.sub_vm.error == gh3.qb.OK && !movie_active(g) {
+                let code = gh3.qb.career_flow_step(mut g.menu, qb, art, press)
+                let _ = apply_career_step(mut g, qb, art, code)
+            }
+            if (g.phase == WON || g.phase == FAILED) && g.menu.sub_built &&
+                g.menu.sub_kind == gh3.qb.SUB_CAREER &&
+                gh3.qb.career_flow_is_menu_state(g.menu, qb) {
+                career_phase_to_menu(mut g)
+            }
+        }
+    } else if g.menu.quickplay.in_song && !g.coop_song && ((g.phase == WON) || (g.phase == FAILED)) {
+        if g.menu.sub_built && g.menu.sub_vm.error == gh3.qb.OK {
+            g.menu.sub_vm.input_bits = input
+            g.menu.sub_vm.whammy_input = whammy
+            g.menu.sub_vm.tilt_input = tilt
+            gh3.qb.quickplay_flow_tick(mut g.menu, qb, song_ms.to_f32(), dt / 1000.0)
+            if g.menu.sub_vm.error == gh3.qb.OK && !movie_active(g) {
+                let code = gh3.qb.quickplay_flow_step(mut g.menu, qb, art, press)
+                let _ = apply_quickplay_step(mut g, qb, art, code)
+            }
+            if g.menu.sub_vm.error != gh3.qb.OK {
+                gh3.qb.quickplay_flow_close(mut g.menu)
+                gh3.quickplay.close(mut g.menu.quickplay)
+                enter(mut g, MENU)
+            }
+            if (g.phase == WON || g.phase == FAILED) && g.menu.sub_built &&
+                g.menu.sub_kind == gh3.qb.SUB_QUICKPLAY &&
+                gh3.qb.quickplay_flow_is_menu_state(g.menu, qb) {
+                quickplay_phase_to_menu(mut g)
+            }
+        }
+    } else if g.phase_ms > 600.0 && choose(mut g, press) {
+        let again = g.choice == 1u32
+        if again {
+            start_song_request(mut g)
+        } else {
+            enter(mut g, MENU)
+        }
+    }
+    // Carry the career reward VM's sound events to the host queue in result
+    // phases (phase 0 drains all three VMs below).
+    if g.phase != MENU && g.menu.sub_built &&
+        (g.menu.sub_kind == gh3.qb.SUB_CAREER || g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER) {
+        g.snd_sub = gh3.menuaudio.drain(mut g.snd, g.menu.sub_vm, g.snd_sub)
+    }
+    if (input & BLIND) != 0u32 { g.stage_supplied = false
+        return g.phase }
+    if g.phase == MENU {
+        if g.menu.built && g.menu.sub == gh3.qb.MENU_MAIN {
+            draw_script_menu(mut g, qb, art)
+        } else if g.menu.built && g.menu.sub_built &&
+            (g.menu.sub_kind == gh3.qb.SUB_CAREER || g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER ||
+             g.menu.sub_kind == gh3.qb.SUB_QUICKPLAY) {
+            gh3.draw.clear(mut g.fb, 0xff000000u32)
+            draw_career_flow(mut g, qb, art, band)
+        } else if g.menu.built && g.menu.sub == gh3.qb.MENU_OPTIONS && g.menu.options_built {
+            draw_script_options(mut g, qb, art)
+        } else if g.menu.built && g.menu.sub == gh3.qb.MENU_OPTION_SUB && g.menu.sub_built {
+            draw_script_sub(mut g, qb, art, band)
+        } else {
+            draw_menu(mut g, art)
+        }
+    } else if g.phase == WAIT {
+        let coop = g.coop_song || g.menu.coop.in_song
+        let career = g.menu.career.in_song
+        gh3.loading.ensure(mut g.loading, mut g.menu, qb, art, g.song, g.difficulty, coop, career)
+        if !gh3.loading.draw_full(mut g.fb, g.loading, g.menu, qb, art) {
+            // No qb blob (the plain song-list fallback): keep the old frame.
+            gh3.draw.clear(mut g.fb, 0xff000000u32)
+            let s = gh3.draw.sprite(art, gh3.art.LOADING_BACKGROUND, 640.0, 360.0)
+            s.w = 1280.0
+            s.h = 720.0
+            gh3.draw.draw(mut g.fb, art, s)
+            gh3.text.center(mut g.fb, art, gh3.songs.title(g.song), 640.0, 620.0, 1.2, 0xffffffu32, 1.0)
+        }
+    } else {
+        draw_song(mut g, charts, art, stage, band, qb)
+        if g.phase == PAUSE {
+            if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER &&
+                gh3.qb.coop_flow_is_pause_overlay(g.menu, qb) {
+                draw_career_flow(mut g, qb, art, band)
+            } else if g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_CAREER &&
+                gh3.qb.career_flow_is_pause_overlay(g.menu, qb) {
+                draw_career_flow(mut g, qb, art, band)
+            } else if g.menu.career.in_song {
+                // The career pause screen is the original career_pause_fs flow
+                // screen; if its VM failed to build there is no Blood fallback.
+            } else {
+                draw_choices(mut g, art, "Paused", "Resume", "Quit", 200.0)
+            }
+        } else if g.phase == FAILED {
+            if g.menu.coop.in_song && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER {
+                draw_career_flow(mut g, qb, art, band)
+            } else if g.menu.career.in_song && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_CAREER {
+                draw_career_flow(mut g, qb, art, band)
+            } else if g.menu.quickplay.in_song && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_QUICKPLAY {
+                draw_career_flow(mut g, qb, art, band)
+            } else if !g.menu.career.in_song && !g.menu.coop.in_song && !g.menu.quickplay.in_song {
+                draw_choices(mut g, art, "Song Failed", "Continue", "Retry", 170.0)
+                draw_result(mut g, art)
+            }
+        } else if g.phase == WON {
+            if g.menu.coop.in_song && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_COOP_CAREER {
+                draw_career_flow(mut g, qb, art, band)
+            } else if g.menu.career.in_song && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_CAREER {
+                draw_career_flow(mut g, qb, art, band)
+            } else if g.menu.quickplay.in_song && g.menu.sub_built && g.menu.sub_kind == gh3.qb.SUB_QUICKPLAY {
+                draw_career_flow(mut g, qb, art, band)
+            } else if !g.menu.career.in_song && !g.menu.coop.in_song && !g.menu.quickplay.in_song {
+                draw_choices(mut g, art, "You Rock!", "Continue", "Retry", 140.0)
+                draw_result(mut g, art)
+            }
+        }
+        if g.phase == PLAY && g.loading.active && g.loading.fade_ms > 0.0f32 {
+            let _ = gh3.loading.draw_overlay(mut g.fb, g.loading, g.menu, qb, art)
+        }
+    }
+    if g.save_ui.active {
+        let _ = gh3.save.draw(mut g.fb, g.save_ui, qb, art)
+    }
+    g.stage_supplied = false
+    g.phase
+}
+
+@export("gh_audio_ready")
+pub fn gh_audio_ready(mut g: gh3.Game) {
+    if g.phase == WAIT {
+        // The loading screen keeps its own script timing (5 gameframes then
+        // DisplayLoadingScreen, the 0.3 s destroy fade); WAIT transitions to
+        // PLAY from gh_tick once both the scripts and the audio are ready.
+        gh3.loading.mark_audio_ready(mut g.loading)
+    }
+}
+
+@export("gh_stat")
+pub fn gh_stat(g: gh3.Game, id: u32) -> i32 {
+    if id == 0u32 { g.phase.to_i32() }
+    else if id == 1u32 { g.song.to_i32() }
+    else if id == 2u32 { if g.phase == PLAY || (g.phase == FAILED && g.phase_ms < FAIL_MS) { 1 } else { 0 } }
+    else if id == 3u32 { g.play.score }
+    else if id == 4u32 { g.play.streak.to_i32() }
+    else if id == 5u32 { g.play.multiplier.to_i32() }
+    else if id == 6u32 { (g.play.health * 500.0).to_i32() }
+    else if id == 7u32 { (g.play.star_power * 10.0).to_i32() }
+    else if id == 8u32 { if g.play.star_active { 1 } else { 0 } }
+    else if id == 9u32 {
+        if g.play.guitar_muted && g.phase != FAILED { 0 }
+        else { (g.guitar_gain * g.settings.guitar_gain * fall(g)).to_i32() }
+    }
+    else if id == 10u32 || id == 11u32 { (g.band_gain * g.settings.band_gain * fall(g)).to_i32() }
+    else if id == 12u32 { if g.phase == FAILED { 1000 - (80.0 * std.f32.min(g.phase_ms / FAIL_MS, 1.0)).to_i32() } else { 1000 - g.whammy.to_i32() * 60 / 1000 } }
+    else if id == 13u32 { g.difficulty.to_i32() }
+    else if id == 14u32 { g.play.notes_hit.to_i32() }
+    else if id == 15u32 { g.play.notes_total.to_i32() }
+    else if id == 16u32 { if song_preview_active(g) { g.song.to_i32() + 1 } else { 0 } }
+    else if id == 17u32 { COUNT_IN_MS }
+    // Settings and one-shot state the hosts read every frame (docs/SETTINGSAUDIO.md).
+    else if id == 18u32 { if g.settings.stereo { 1 } else { 0 } }
+    else if id == 19u32 { if menu_music_active(g) { 1 } else { 0 } }
+    else if id == 20u32 { (g.settings.menu_music_gain * 1000.0f32).to_i32() }
+    else if id == 21u32 { if g.settings.widescreen { 1 } else { 0 } }
+    else if id == 22u32 { if g.settings.lefty_p1 { 1 } else { 0 } }
+    else if id == 23u32 { if g.settings.lefty_p2 { 1 } else { 0 } }
+    else if id == 24u32 { if g.settings.autosave { 1 } else { 0 } }
+    else if id == 25u32 { (g.settings.preview_gain * 1000.0f32).to_i32() }
+    // Judging clock offset currently in Play (song input_offset + -41 - lag).
+    else if id == 26u32 { g.play.input_offset_ms.to_i32() }
+    // Movie player: the fullscreen slot 0 clock the hosts decode and draw.
+    else if id == 27u32 { if active_movie(g).active { 1 } else { 0 } }
+    else if id == 28u32 { active_movie(g).index }
+    else if id == 29u32 { active_movie(g).ms.to_i32() }
+    else if id == 30u32 { if active_movie(g).paused { 1 } else { 0 } }
+    else if id == 31u32 { active_movie(g).serial.to_i32() }
+    // Co-op status (hosts and tests read the second player's state).
+    else if id == 32u32 { if g.coop_song && gh3.songs.coop_notes(g.song) { 1 } else { 0 } }
+    else if id == 33u32 { g.play2.score }
+    else if id == 34u32 { (g.play2.health * 500.0).to_i32() }
+    else if id == 35u32 { g.play2.notes_hit.to_i32() }
+    else if id == 36u32 { (g.play2.star_power * 10.0).to_i32() }
+    else if id == 37u32 { if g.play2.star_active { 1 } else { 0 } }
+    else if id == 38u32 { if g.coop_song { 1 } else { 0 } }
+    // Song clock start position, ms (negative count-in normally, marker 37 on the devil restart).
+    else if id == 41u32 { g.start_pos_ms }
+    // Boss battle inspection values (capture/tests; not needed by the audio sync).
+    else if id == 42u32 { if g.boss.active { 1 } else { 0 } }
+    else if id == 43u32 { g.boss.kind.to_i32() }
+    else if id == 44u32 { (g.boss.p2_health * 1000.0).to_i32() }
+    else if id == 45u32 { g.boss.card_count[0u64].to_i32() }
+    else if id == 46u32 { g.boss.card_count[1u64].to_i32() }
+    else if id == 47u32 { if g.boss.death_started { 1 } else { 0 } }
+    else if id == 48u32 { if g.boss.boss_dead { 1 } else { 0 } }
+    else if id == 49u32 { g.boss.rhythm_diff.to_i32() }
+    else { 0 }
+}
+
+@export("gh_sfx_count")
+pub fn gh_sfx_count(g: gh3.Game) -> u32 {
+    g.snd.n
+}
+
+@export("gh_sfx_id")
+pub fn gh_sfx_id(g: gh3.Game, i: u32) -> u32 {
+    if i < g.snd.n { g.snd.sfx[i.to_u64()] } else { 0u32 }
+}
+
+/// Loudness of a queued sound, 1000 = as recorded, times the User_Sfx
+/// volume option (settings.blood).
+@export("gh_sfx_gain")
+pub fn gh_sfx_gain(g: gh3.Game, i: u32) -> u32 {
+    if i < g.snd.n { (g.snd.gain[i.to_u64()].to_f32() * g.settings.sfx_gain).to_u32() } else { 0u32 }
+}
+
+@export("gh_sfx_drain")
+pub fn gh_sfx_drain(mut g: gh3.Game, n: u32) {
+    let take = if n > g.snd.n { g.snd.n } else { n }
+    for i in take..g.snd.n {
+        g.snd.sfx[(i - take).to_u64()] = g.snd.sfx[i.to_u64()]
+        g.snd.gain[(i - take).to_u64()] = g.snd.gain[i.to_u64()]
+    }
+    g.snd.n -= take
+}
+
+// --- saves and load requests (docs/PERSISTENCE.md) ------------------------
+
+fn has_tag(g: gh3.Game, section_text: str, key_text: str) -> bool {
+    let section = gh3.qb.qbkey(section_text)
+    let key = gh3.qb.qbkey(key_text)
+    for i in 0u32..g.menu.vm.tag_count {
+        let t = g.menu.vm.global_tags[i.to_u64()]
+        if t.section == section && t.key == key { return true }
+    }
+    false
+}
+
+@export("gh_save_size")
+pub fn gh_save_size(g: gh3.Game) -> u32 {
+    if !g.menu.built { return 0u32 }
+    gh3.save.encoded_size(g.menu.vm)
+}
+
+@export("gh_save_write")
+pub fn gh_save_write(g: gh3.Game, qb: [u8], mut out: [u8]) -> u32 {
+    if !g.menu.built { return 0u32 }
+    gh3.save.write(g.menu.vm, qb, mut out)
+}
+
+/// Apply a save file to the main VM's tag store. Returns OK, BAD_FORMAT,
+/// UNSUPPORTED, or NOT_READY until the main menu VM has been built (the host
+/// retries on NOT_READY at boot).
+@export("gh_save_restore")
+pub fn gh_save_restore(mut g: gh3.Game, qb: [u8], data: [u8]) -> u32 {
+    if !g.menu.built { return gh3.save.NOT_READY }
+    let rc = gh3.save.read_into(mut g.menu.vm, qb, data)
+    if rc != gh3.save.OK { return rc }
+    gh3.qb.menu_after_load(mut g.menu)
+    g.settings = gh3.settings.read(g.menu.vm)
+    g.save_baseline = gh3.save.tags_hash(g.menu.vm)
+    g.save_baseline_set = true
+    rc
+}
+
+/// 1 when the dialog state machine wants the host to serialize and write the
+/// save file (during SAVING..., until gh_save_ack).
+@export("gh_save_request")
+pub fn gh_save_request(g: gh3.Game) -> u32 {
+    if gh3.save.dialog_save_request(g.save_ui) || (g.save_silent && !g.save_ui.active) { 1 } else { 0 }
+}
+
+/// The host reports whether the write succeeded. The state machine records
+/// the result; the SAVING... screen stays up for its display time, then
+/// SAVE SUCCESSFUL or the ERROR/RETRY dialog is shown.
+@export("gh_save_ack")
+pub fn gh_save_ack(mut g: gh3.Game, ok: u32) {
+    g.save_silent = false
+    gh3.save.dialog_ack(mut g.save_ui, gh3.save.KIND_SAVE, ok != 0u32)
+    if g.menu.built {
+        g.save_baseline = gh3.save.tags_hash(g.menu.vm)
+        g.save_baseline_set = true
+    }
+}
+
+/// 1 when the dialog state machine wants the host to read and restore the
+/// save file (during LOADING..., until gh_load_ack).
+@export("gh_load_request")
+pub fn gh_load_request(g: gh3.Game) -> u32 {
+    if gh3.save.dialog_load_request(g.save_ui) { 1 } else { 0 }
+}
+
+/// The host reports the load result; success shows LOAD SUCCESSFUL and
+/// refreshes the open DATA screen after the dialog closes.
+@export("gh_load_ack")
+pub fn gh_load_ack(mut g: gh3.Game, ok: u32) {
+    gh3.save.dialog_ack(mut g.save_ui, gh3.save.KIND_LOAD, ok != 0u32)
+    if ok != 0u32 { g.save_reload_sub = true }
+}
+
+/// 1 when the user_options autosave tag is on (hosts save on quit if so).
+@export("gh_save_autosave")
+pub fn gh_save_autosave(g: gh3.Game) -> u32 {
+    if g.settings.autosave { 1 } else { 0 }
+}
+
+test "every list line is a playable song" {
+    for i in 0u32..line_count() { assert(line_song(i) < gh3.songs.COUNT) }
+}
+
+test "song previews play only on the song-list screens; menu music plays elsewhere" {
+    let songs = gh3.qb.MENU_SONGS
+    assert preview_screen(0u32, true, songs, 0u32, 0u32, false)
+    assert !preview_screen(0u32, true, gh3.qb.MENU_MAIN, 0u32, 0u32, false)
+    assert !preview_screen(0u32, true, gh3.qb.MENU_CAREER_DIFF, gh3.qb.SUB_CAREER, 0u32, false)
+    assert preview_screen(0u32, true, gh3.qb.MENU_CAREER_SETLIST, gh3.qb.SUB_CAREER, 0u32, false)
+    assert preview_screen(0u32, true, gh3.qb.MENU_CAREER_SETLIST, gh3.qb.SUB_COOP_CAREER, 0u32, false)
+    assert preview_screen(0u32, true, gh3.qb.MENU_QUICKPLAY_SETLIST, gh3.qb.SUB_QUICKPLAY, 0u32, false)
+    assert !preview_screen(0u32, true, gh3.qb.MENU_QUICKPLAY_SETLIST, gh3.qb.SUB_QUICKPLAY, 0u32, true)
+    assert preview_screen(0u32, true, gh3.qb.MENU_OPTION_SUB, gh3.qb.SUB_STORE, gh3.qb.STORE_SONGS, false)
+    assert !preview_screen(0u32, true, gh3.qb.MENU_OPTION_SUB, gh3.qb.SUB_STORE, gh3.qb.STORE_HUB, false)
+    assert !preview_screen(1u32, true, songs, 0u32, 0u32, false)
+    assert !preview_screen(0u32, false, songs, 0u32, 0u32, false)
+}

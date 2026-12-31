@@ -1,0 +1,238 @@
+namespace gh3.banddraw
+
+// An original test mannequin in the band.bin layout, for the tests and tools/band_preview.blood. Nothing here comes
+// from the game. It stands on y = 0, faces +z and holds a flat practice board that its hands reach for with IK.
+
+pub const ROOT: u32 = 0
+pub const CHEST: u32 = 1
+pub const HEAD: u32 = 2
+pub const BOARD: u32 = 3
+pub const GRIP_R: u32 = 4
+pub const GRIP_L: u32 = 5
+pub const UPPER_R: u32 = 6
+pub const FORE_R: u32 = 7
+pub const HAND_R: u32 = 8
+pub const FINGER_R: u32 = 9
+pub const UPPER_L: u32 = 10
+pub const FORE_L: u32 = 11
+pub const HAND_L: u32 = 12
+pub const LEG_R: u32 = 13
+pub const LEG_L: u32 = 14
+pub const DUMMY_BONES: u32 = 15
+
+/// The body clip and the difference clip.
+pub const DUMMY_SWAY: u32 = 0
+pub const DUMMY_TAP: u32 = 1
+
+fn push_u16(mut d: Vec<u8>, v: u32) {
+    d.push((v & 255u32).to_u8())
+    d.push(((v >> 8u32) & 255u32).to_u8())
+}
+
+fn push_f32(mut d: Vec<u8>, v: f32) { d.push_u32_le(std.f32.to_bits(v)) }
+
+fn patch(mut d: Vec<u8>, at: u64, v: u32) {
+    for i in 0u32..4u32 { d[at + i.to_u64()] = ((v >> (i * 8u32)) & 255u32).to_u8() }
+}
+
+fn here(d: Vec<u8>) -> u32 { d.len().to_u32() }
+
+fn zeros(mut d: Vec<u8>, count: u32) {
+    for _ in 0u32..count { d.push(0u8) }
+}
+
+fn bone(mut d: Vec<u8>, parent: u32, x: f32, y: f32, z: f32) {
+    d.push_u32_le(0u32)
+    d.push_u32_le(parent)
+    push_f32(mut d, x)
+    push_f32(mut d, y)
+    push_f32(mut d, z)
+    push_f32(mut d, 0.0)
+    push_f32(mut d, 0.0)
+    push_f32(mut d, 0.0)
+    push_f32(mut d, 1.0)
+}
+
+fn vertex(mut d: Vec<u8>, p: [f32; 3], u: f32, v: f32, colour: u32, a: u32, b: u32, weight_b: u32) {
+    for i in 0u64..3u64 { push_f32(mut d, p[i]) }
+    push_f32(mut d, u)
+    push_f32(mut d, v)
+    d.push_u32_le(colour & 0x00ffffffu32)
+    d.push(a.to_u8())
+    d.push(b.to_u8())
+    d.push(0u8)
+    d.push(0u8)
+    d.push((32u32 - weight_b).to_u8())
+    d.push(weight_b.to_u8())
+    d.push(0u8)
+    d.push(0u8)
+}
+
+/// A box from `lo` to `hi` in the neutral pose. Its end nearest `joint` on `axis` is shared half and half with
+/// bone `other`. Each face has its own shade so that the form shows without lighting.
+fn block(mut verts: Vec<u8>, mut tris: Vec<u8>, lo: [f32; 3], hi: [f32; 3], colour: [u32; 3], own: u32, other: u32, axis: u64, joint: f32) {
+    let shades: [u32; 6] = [70u32, 110u32, 60u32, 128u32, 80u32, 120u32]
+    for face in 0u32..6u32 {
+        let n = (face / 2u32).to_u64()
+        let side = face % 2u32
+        let first = (verts.len() / gh3.band.VERTEX_SIZE.to_u64()).to_u32()
+        let shade = shades[face.to_u64()]
+        let rgb = gh3.raster.rgba(colour[0u64] * shade / 128u32, colour[1u64] * shade / 128u32, colour[2u64] * shade / 128u32, 0u32)
+        for corner in 0u32..4u32 {
+            let s = (n + 1u64) % 3u64
+            let t = (n + 2u64) % 3u64
+            let cs = corner == 1u32 || corner == 2u32
+            let ct = corner >= 2u32
+            let p: [f32; 3] = [0.0; 3]
+            p[n] = if side == 1u32 { hi[n] } else { lo[n] }
+            p[s] = if cs { hi[s] } else { lo[s] }
+            p[t] = if ct { hi[t] } else { lo[t] }
+            let shared = other != own && std.f32.abs(p[axis] - joint) < 0.001
+            vertex(mut verts, p, if cs { 1.0 } else { 0.0 }, if ct { 1.0 } else { 0.0 }, rgb, own, other,
+                if shared { 16u32 } else { 0u32 })
+        }
+        let order: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        for i in 0u64..6u64 { push_u16(mut tris, first + order[i]) }
+    }
+}
+
+fn signed16(v: f32) -> u32 {
+    let n = v.to_i32()
+    (if n < 0i32 { n + 65536i32 } else { n }).to_u32()
+}
+
+fn rotation_key(mut d: Vec<u8>, frame: u32, x: f32, y: f32, z: f32) {
+    push_u16(mut d, frame)
+    push_u16(mut d, signed16(x * 32768.0))
+    push_u16(mut d, signed16(y * 32768.0))
+    push_u16(mut d, signed16(z * 32768.0))
+}
+
+/// Rotation keys about one axis at frames 0, 30 and 60: `angle`, -`angle`, `angle` radians.
+fn swing_keys(mut d: Vec<u8>, axis: u64, angle: f32) {
+    for k in 0u32..3u32 {
+        let h = std.f32.sin(angle * 0.5) * (if k == 1u32 { -1.0 } else { 1.0 })
+        rotation_key(mut d, k * 30u32, if axis == 0u64 { h } else { 0.0 }, if axis == 1u64 { h } else { 0.0 },
+            if axis == 2u64 { h } else { 0.0 })
+    }
+}
+
+/// A clip of one second with one rotation track. `record` is where its 32 bytes are.
+fn swing_clip(mut d: Vec<u8>, record: u64, flags: u32, bone_index: u32, axis: u64, angle: f32) {
+    let track = here(d)
+    zeros(mut d, gh3.band.TRACK_SIZE)
+    let keys = here(d)
+    swing_keys(mut d, axis, angle)
+    patch(mut d, record + 8u64, std.f32.to_bits(1.0))
+    patch(mut d, record + 12u64, flags)
+    patch(mut d, record + 16u64, 1u32)
+    patch(mut d, record + 20u64, track)
+    patch(mut d, track.to_u64(), bone_index)
+    patch(mut d, track.to_u64() + 4u64, 3u32)
+    patch(mut d, track.to_u64() + 8u64, keys)
+}
+
+fn chain_record(mut d: Vec<u8>, upper: u32, fore: u32, palm: u32, target: u32) {
+    push_u16(mut d, upper)
+    push_u16(mut d, fore)
+    push_u16(mut d, palm)
+    push_u16(mut d, target)
+    push_f32(mut d, 0.0)
+    push_f32(mut d, 1.0)
+    push_f32(mut d, 0.0)
+    push_f32(mut d, -0.97)
+    push_f32(mut d, 0.97)
+}
+
+/// The whole file.
+pub fn dummy() -> Vec<u8> {
+    let verts = Vec.new<u8>()
+    let tris = Vec.new<u8>()
+    let teal: [u32; 3] = [40u32, 120u32, 120u32]
+    let orange: [u32; 3] = [160u32, 90u32, 30u32]
+    let sand: [u32; 3] = [140u32, 120u32, 90u32]
+    let plum: [u32; 3] = [100u32, 50u32, 110u32]
+    block(mut verts, mut tris, [-0.18, 0.86, -0.1], [0.18, 1.4, 0.1], teal, CHEST, ROOT, 1u64, 0.86)
+    block(mut verts, mut tris, [-0.13, 1.46, -0.12], [0.13, 1.74, 0.12], sand, HEAD, HEAD, 1u64, 0.0)
+    block(mut verts, mut tris, [-0.04, 1.56, 0.12], [0.04, 1.62, 0.16], orange, HEAD, HEAD, 1u64, 0.0)
+    block(mut verts, mut tris, [-0.5, 1.3, -0.05], [-0.2, 1.4, 0.05], orange, UPPER_R, CHEST, 0u64, -0.2)
+    block(mut verts, mut tris, [-0.78, 1.31, -0.04], [-0.5, 1.39, 0.04], sand, FORE_R, UPPER_R, 0u64, -0.5)
+    block(mut verts, mut tris, [-0.88, 1.32, -0.05], [-0.78, 1.38, 0.05], plum, HAND_R, FORE_R, 0u64, -0.78)
+    block(mut verts, mut tris, [-0.96, 1.34, -0.02], [-0.88, 1.36, 0.02], orange, FINGER_R, FINGER_R, 0u64, 0.0)
+    block(mut verts, mut tris, [0.2, 1.3, -0.05], [0.5, 1.4, 0.05], orange, UPPER_L, CHEST, 0u64, 0.2)
+    block(mut verts, mut tris, [0.5, 1.31, -0.04], [0.78, 1.39, 0.04], sand, FORE_L, UPPER_L, 0u64, 0.5)
+    block(mut verts, mut tris, [0.78, 1.32, -0.05], [0.88, 1.38, 0.05], plum, HAND_L, FORE_L, 0u64, 0.78)
+    block(mut verts, mut tris, [-0.17, 0.0, -0.07], [-0.05, 0.86, 0.07], plum, LEG_R, ROOT, 1u64, 0.86)
+    block(mut verts, mut tris, [0.05, 0.0, -0.07], [0.17, 0.86, 0.07], plum, LEG_L, ROOT, 1u64, 0.86)
+    block(mut verts, mut tris, [-0.32, 0.94, 0.22], [0.42, 1.14, 0.26], sand, BOARD, BOARD, 1u64, 0.0)
+
+    let d = Vec.new<u8>()
+    zeros(mut d, gh3.band.HEADER_SIZE)
+    let bones = here(d)
+    bone(mut d, 0xffffffffu32, 0.0, 0.0, 0.0)
+    bone(mut d, 0u32, 0.0, 1.1, 0.0)
+    bone(mut d, 1u32, 0.0, 0.36, 0.0)
+    bone(mut d, 1u32, 0.0, -0.08, 0.24)
+    bone(mut d, 3u32, -0.22, -0.02, 0.07)
+    bone(mut d, 3u32, 0.32, 0.05, 0.02)
+    bone(mut d, 1u32, -0.2, 0.25, 0.0)
+    bone(mut d, 6u32, -0.3, 0.0, 0.0)
+    bone(mut d, 7u32, -0.28, 0.0, 0.0)
+    bone(mut d, 8u32, -0.1, 0.0, 0.0)
+    bone(mut d, 1u32, 0.2, 0.25, 0.0)
+    bone(mut d, 10u32, 0.3, 0.0, 0.0)
+    bone(mut d, 11u32, 0.28, 0.0, 0.0)
+    bone(mut d, 0u32, -0.11, 0.86, 0.0)
+    bone(mut d, 0u32, 0.11, 0.86, 0.0)
+
+    let meshes = here(d)
+    zeros(mut d, gh3.band.MESH_SIZE)
+    let vertices = here(d)
+    for i in 0u64..verts.len() { d.push(verts[i]) }
+    let triangles = here(d)
+    for i in 0u64..tris.len() { d.push(tris[i]) }
+    zeros(mut d, (4u32 - here(d) % 4u32) % 4u32)
+    patch(mut d, meshes.to_u64() + 4u64, vertices)
+    patch(mut d, meshes.to_u64() + 8u64, (verts.len() / gh3.band.VERTEX_SIZE.to_u64()).to_u32())
+    patch(mut d, meshes.to_u64() + 12u64, triangles)
+    patch(mut d, meshes.to_u64() + 16u64, (tris.len() / 6u64).to_u32())
+
+    let textures = here(d)
+    zeros(mut d, gh3.band.TEXTURE_SIZE)
+    let pixels = here(d)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let edge = x == 0u32 || y == 0u32 || x == 15u32 || y == 15u32
+            let dark = ((x / 4u32) + (y / 4u32)) % 2u32 == 1u32
+            let v = if edge { 80u32 } else if dark { 210u32 } else { 255u32 }
+            d.push_u32_le(gh3.raster.rgba(v, v, v, 255u32))
+        }
+    }
+    patch(mut d, textures.to_u64() + 4u64, 16u32 | (16u32 << 16u32))
+    patch(mut d, textures.to_u64() + 8u64, pixels)
+
+    let clips = here(d)
+    zeros(mut d, gh3.band.CLIP_SIZE * 2u32)
+    swing_clip(mut d, clips.to_u64(), 1u32, CHEST, 2u64, 0.12)
+    swing_clip(mut d, (clips + gh3.band.CLIP_SIZE).to_u64(), 3u32, FINGER_R, 2u64, 0.9)
+
+    let chains = here(d)
+    chain_record(mut d, UPPER_R, FORE_R, HAND_R, GRIP_R)
+    chain_record(mut d, UPPER_L, FORE_L, HAND_L, GRIP_L)
+
+    let size = here(d)
+    patch(mut d, 0u64, 0x42334847u32)
+    patch(mut d, 4u64, 1u32)
+    patch(mut d, 8u64, DUMMY_BONES)
+    patch(mut d, 12u64, 1u32)
+    patch(mut d, 16u64, 1u32)
+    patch(mut d, 20u64, 2u32)
+    patch(mut d, 24u64, 2u32)
+    patch(mut d, 28u64, bones)
+    patch(mut d, 32u64, meshes)
+    patch(mut d, 36u64, textures)
+    patch(mut d, 40u64, clips)
+    patch(mut d, 44u64, chains)
+    patch(mut d, 48u64, size)
+    d
+}

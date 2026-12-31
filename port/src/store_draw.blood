@@ -1,0 +1,878 @@
+namespace gh3.storedraw
+
+// The 3D store scene: z_soundcheck behind the store UI, the rotating guitar
+// on its waypoint and the character at the character waypoint, from the
+// store section of band.bin (tools/build_guitars.py, docs/STORE3D.md).
+//
+// The original builds the scene with setup_bg_viewport, PlayIGCCam and
+// CreateCompositeObject/RotateGuitar/store_show_character. Those scripts are
+// skipped here; this module reads the state those scripts leave in the store
+// VM (`target_store_camera_prop`, `store_goal_index`, `player1_status`) and
+// draws the same data.
+
+const STORE_MAGIC: u32 = 0x44334847u32 // "GH3D"
+const STORE_VERSION: u32 = 1u32
+const STORE_AT: u64 = 52u64
+const STORE_LEN: u64 = 56u64
+const STAGE_NEAR: f32 = 0.1f32
+const DEG: f32 = 3.14159265f32 / 180.0f32
+/// Script fov is scaled by 3/4 by RefreshFromStructure, as for stage camera keys.
+const FOV_SCALE: f32 = 0.75f32
+/// The store waits 0.5 s, then morphs the camera for 1 s (store_camera_script).
+const CAM_WAIT_MS: u32 = 500u32
+const CAM_MORPH_MS: u32 = 1000u32
+/// Store idle clips cross-fade over the script's blend_time 0.2 s.
+pub const CHAR_BLEND_MS: u32 = 200u32
+/// Flat ambient term of the guessed Lambert model (docs/STORE3D.md).
+pub const AMBIENT: f32 = 0.30f32
+pub const LIGHT_GUITAR_CENTER: u32 = 0u32
+pub const LIGHT_GUITAR_CENTER_BAND: u32 = 1u32
+pub const LIGHT_GUITAR_CENTER_GUITAR: u32 = 2u32
+
+pub const CAM_MAIN: u32 = 0u32
+pub const CAM_GUITAR: u32 = 1u32
+pub const CAM_SONG: u32 = 2u32
+pub const CAM_OUTFITS: u32 = 3u32
+
+/// Store camera props from menu_store.qb.q's $store_camera_props. The script
+/// gives x, y, z; w is the positive root of 1 - x^2 - y^2 - z^2.
+@derive(Copy)
+pub struct Prop {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub qx: f32,
+    pub qy: f32,
+    pub qz: f32,
+    pub qw: f32,
+    pub fov: f32,
+}
+
+pub fn camera_prop(id: u32) -> Prop {
+    if id == CAM_GUITAR {
+        Prop { x: 28.8652f32, y: 1.26863f32, z: 3.73618f32,
+               qx: -0.00025f32, qy: 0.998045f32, qz: 0.062374f32, qw: 0.0f32, fov: 90.0f32 }
+    } else if id == CAM_SONG {
+        Prop { x: 27.1474f32, y: 0.596627f32, z: 8.34775f32,
+               qx: -0.000703f32, qy: 0.874146f32, qz: 0.001266f32, qw: 0.0f32, fov: 72.0f32 }
+    } else if id == CAM_OUTFITS {
+        Prop { x: 29.3345f32, y: 0.157199f32, z: 7.96001f32,
+               qx: -0.00127f32, qy: -0.864339f32, qz: -0.002179f32, qw: 0.0f32, fov: 72.0f32 }
+    } else {
+        Prop { x: 27.3906f32, y: 0.374346f32, z: 10.1011f32,
+               qx: -0.002189f32, qy: 0.997191f32, qz: 0.032329f32, qw: 0.0f32, fov: 72.0f32 }
+    }
+}
+
+fn prop_w(p: Prop) -> f32 {
+    let s = 1.0 - p.qx * p.qx - p.qy * p.qy - p.qz * p.qz
+    if s > 0.0 { std.f32.sqrt(s) } else { 0.0 }
+}
+
+/// Single-precision x, y, z and w of a prop.
+fn prop_quat(p: Prop) -> [f32; 4] {
+    if p.qw != 0.0 { [p.qx, p.qy, p.qz, p.qw] } else { [p.qx, p.qy, p.qz, prop_w(p)] }
+}
+
+/// Smooth morph curve used by ccam_domorph motion = smooth (CStandardMorphTimer).
+fn smooth(t: f32) -> f32 {
+    let p = std.f32.clamp(t, 0.0, 1.0)
+    p * p * (3.0 - 2.0 * p)
+}
+
+/// Camera pose after `elapsed_ms` of a transition from `from` to `to`.
+pub fn camera_pose(from: u32, to: u32, elapsed_ms: u32) -> gh3.stage_draw.Pose {
+    let a = camera_prop(from)
+    let b = camera_prop(to)
+    let qa = prop_quat(a)
+    let qb = prop_quat(b)
+    let k = if elapsed_ms <= CAM_WAIT_MS { 0.0f32 }
+        else if elapsed_ms >= CAM_WAIT_MS + CAM_MORPH_MS { 1.0f32 }
+        else { smooth((elapsed_ms - CAM_WAIT_MS).to_f32() / CAM_MORPH_MS.to_f32()) }
+    let sign: f32 = if qa[0u64] * qb[0u64] + qa[1u64] * qb[1u64] + qa[2u64] * qb[2u64] + qa[3u64] * qb[3u64] < 0.0 { -1.0 } else { 1.0 }
+    let x = qa[0u64] + (qb[0u64] * sign - qa[0u64]) * k
+    let y = qa[1u64] + (qb[1u64] * sign - qa[1u64]) * k
+    let z = qa[2u64] + (qb[2u64] * sign - qa[2u64]) * k
+    let w = qa[3u64] + (qb[3u64] * sign - qa[3u64]) * k
+    let n = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    let inv = if n > 0.00001 { 1.0 / n } else { 0.0 }
+    gh3.stage_draw.Pose {
+        pos: [a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k],
+        quat: [x * inv, y * inv, z * inv, w * inv],
+        fov: (a.fov + (b.fov - a.fov) * k) * FOV_SCALE,
+    }
+}
+
+fn prop_key_to_id(key: u32) -> u32 {
+    if key == gh3.qb.qbkey("guitar_selection") { CAM_GUITAR }
+    else if key == gh3.qb.qbkey("song_selection") { CAM_SONG }
+    else if key == gh3.qb.qbkey("outfits_selection") { CAM_OUTFITS }
+    else { CAM_MAIN }
+}
+
+fn screen_camera(screen: u32) -> u32 {
+    if screen == gh3.qb.STORE_GUITARS || screen == gh3.qb.STORE_FINISHES { CAM_GUITAR }
+    else if screen == gh3.qb.STORE_SONGS || screen == gh3.qb.STORE_VIDEOS { CAM_SONG }
+    else if screen == gh3.qb.STORE_CHARACTERS || screen == gh3.qb.STORE_OUTFITS || screen == gh3.qb.STORE_STYLES { CAM_OUTFITS }
+    else { CAM_MAIN }
+}
+
+// --- store section reader -------------------------------------------------
+
+@derive(Copy)
+pub struct Store {
+    pub found: bool,
+    pub at: u64,
+    pub len: u64,
+    pub char_count: u32,
+    pub guitar_count: u32,
+    pub chars_at: u64,
+    pub guitars_at: u64,
+    pub stage_at: u64,
+    pub stage_len: u64,
+    pub light_count: u32,
+    pub lights_at: u64,
+}
+
+pub fn store(band: [u8]) -> Store {
+    let out = Store { found: false, at: 0u64, len: 0u64, char_count: 0u32, guitar_count: 0u32,
+                     chars_at: 0u64, guitars_at: 0u64, stage_at: 0u64, stage_len: 0u64,
+                     light_count: 0u32, lights_at: 0u64 }
+    if band.len() < 64u64 { return out }
+    let at = gh3.draw.rd_u32(band, STORE_AT).to_u64()
+    let len = gh3.draw.rd_u32(band, STORE_LEN).to_u64()
+    if at == 0u64 || len < gh3.store_meta.STORE_HEADER_SIZE.to_u64() || at + len > band.len() { return out }
+    if gh3.draw.rd_u32(band, at) != STORE_MAGIC || gh3.draw.rd_u32(band, at + 4u64) != STORE_VERSION { return out }
+    Store {
+        found: true, at: at, len: len,
+        char_count: gh3.draw.rd_u32(band, at + 8u64),
+        guitar_count: gh3.draw.rd_u32(band, at + 12u64),
+        chars_at: gh3.draw.rd_u32(band, at + 16u64).to_u64(),
+        guitars_at: gh3.draw.rd_u32(band, at + 20u64).to_u64(),
+        stage_at: gh3.draw.rd_u32(band, at + 24u64).to_u64(),
+        stage_len: gh3.draw.rd_u32(band, at + 28u64).to_u64(),
+        light_count: gh3.draw.rd_u32(band, at + 32u64),
+        lights_at: gh3.draw.rd_u32(band, at + 36u64).to_u64(),
+    }
+}
+
+@derive(Copy)
+pub struct LightRec {
+    pub found: bool,
+    pub group: u32,
+    pub dx: f32,
+    pub dy: f32,
+    pub dz: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub intensity: f32,
+}
+
+pub fn store_light(band: [u8], s: Store, i: u32) -> LightRec {
+    let none = LightRec { found: false, group: 0u32, dx: 0.0f32, dy: 1.0f32, dz: 0.0f32,
+                          r: 1.0f32, g: 1.0f32, b: 1.0f32, intensity: 0.0f32 }
+    if !s.found || i >= s.light_count { return none }
+    let o = s.lights_at + i.to_u64() * gh3.store_meta.STORE_LIGHT_SIZE.to_u64()
+    if o + gh3.store_meta.STORE_LIGHT_SIZE.to_u64() > band.len() { return none }
+    LightRec {
+        found: true,
+        group: gh3.draw.rd_u32(band, o),
+        dx: std.f32.from_bits(gh3.draw.rd_u32(band, o + 4u64)),
+        dy: std.f32.from_bits(gh3.draw.rd_u32(band, o + 8u64)),
+        dz: std.f32.from_bits(gh3.draw.rd_u32(band, o + 12u64)),
+        r: std.f32.from_bits(gh3.draw.rd_u32(band, o + 16u64)),
+        g: std.f32.from_bits(gh3.draw.rd_u32(band, o + 20u64)),
+        b: std.f32.from_bits(gh3.draw.rd_u32(band, o + 24u64)),
+        intensity: std.f32.from_bits(gh3.draw.rd_u32(band, o + 28u64)),
+    }
+}
+
+@derive(Copy)
+pub struct CharRec {
+    pub found: bool,
+    pub slot: u32,
+    pub key: u32,
+    pub profile: u32,
+    pub outfit: u32,
+    pub style: u32,
+    pub at: u64,
+    pub len: u64,
+    pub scale: f32,
+}
+
+pub fn char_rec(band: [u8], s: Store, i: u32) -> CharRec {
+    if !s.found || i >= s.char_count { return CharRec { found: false, slot: 0u32, key: 0u32, profile: 0u32, outfit: 0u32,
+                                                        style: 0u32, at: 0u64, len: 0u64, scale: 1.0f32 } }
+    let o = s.chars_at + i.to_u64() * gh3.store_meta.STORE_CHAR_SIZE.to_u64()
+    if o + gh3.store_meta.STORE_CHAR_SIZE.to_u64() > band.len() { return CharRec { found: false, slot: 0u32, key: 0u32, profile: 0u32, outfit: 0u32,
+                                                              style: 0u32, at: 0u64, len: 0u64, scale: 1.0f32 } }
+    CharRec {
+        found: true,
+        slot: i,
+        key: gh3.draw.rd_u32(band, o),
+        profile: gh3.draw.rd_u32(band, o + 4u64),
+        outfit: gh3.draw.rd_u32(band, o + 8u64),
+        style: gh3.draw.rd_u32(band, o + 12u64),
+        at: gh3.draw.rd_u32(band, o + 16u64).to_u64(),
+        len: gh3.draw.rd_u32(band, o + 20u64).to_u64(),
+        scale: std.f32.from_bits(gh3.draw.rd_u32(band, o + 32u64)),
+    }
+}
+
+/// A character variant: exact profile/outfit/style, else the first style of
+/// that outfit, else any packed variant of the profile.
+pub fn find_char(band: [u8], s: Store, profile: u32, outfit: u32, style: u32) -> CharRec {
+    if !s.found { return CharRec { found: false, slot: 0u32, key: 0u32, profile: 0u32, outfit: 0u32, style: 0u32, at: 0u64,
+                                   len: 0u64, scale: 1.0f32 } }
+    for pass in 0u32..3u32 {
+        for i in 0u32..s.char_count {
+            let r = char_rec(band, s, i)
+            if !r.found || r.profile != profile { continue }
+            if pass == 0u32 && r.outfit == outfit && r.style == style { return r }
+            if pass == 1u32 && r.outfit == outfit { return r }
+            if pass == 2u32 { return r }
+        }
+    }
+    CharRec { found: false, slot: 0u32, key: 0u32, profile: 0u32, outfit: 0u32, style: 0u32, at: 0u64, len: 0u64, scale: 1.0f32 }
+}
+
+@derive(Copy)
+pub struct GuitarRec {
+    pub found: bool,
+    pub index: u32,
+    pub desc: u32,
+    pub at: u64,
+    pub len: u64,
+    pub scale: f32,
+    pub dy: f32,
+}
+
+pub fn guitar_rec(band: [u8], s: Store, i: u32) -> GuitarRec {
+    if !s.found || i >= s.guitar_count { return GuitarRec { found: false, index: 0u32, desc: 0u32, at: 0u64,
+                                                            len: 0u64, scale: 1.25f32, dy: 0.0f32 } }
+    let o = s.guitars_at + i.to_u64() * gh3.store_meta.STORE_GUITAR_SIZE.to_u64()
+    if o + gh3.store_meta.STORE_GUITAR_SIZE.to_u64() > band.len() { return GuitarRec { found: false, index: 0u32, desc: 0u32, at: 0u64,
+                                                                   len: 0u64, scale: 1.25f32, dy: 0.0f32 } }
+    GuitarRec {
+        found: true,
+        index: gh3.draw.rd_u32(band, o),
+        desc: gh3.draw.rd_u32(band, o + 4u64),
+        at: gh3.draw.rd_u32(band, o + 8u64).to_u64(),
+        len: gh3.draw.rd_u32(band, o + 12u64).to_u64(),
+        scale: std.f32.from_bits(gh3.draw.rd_u32(band, o + 16u64)),
+        dy: std.f32.from_bits(gh3.draw.rd_u32(band, o + 20u64)),
+    }
+}
+
+/// The packed guitar whose musician_instrument index is `index`, else by desc key.
+pub fn find_guitar(band: [u8], s: Store, index: u32, desc: u32) -> GuitarRec {
+    if !s.found { return GuitarRec { found: false, index: 0u32, desc: 0u32, at: 0u64, len: 0u64, scale: 1.25f32, dy: 0.0f32 } }
+    for i in 0u32..s.guitar_count {
+        let r = guitar_rec(band, s, i)
+        if r.found && r.index == index { return r }
+    }
+    if desc != 0u32 {
+        for i in 0u32..s.guitar_count {
+            let r = guitar_rec(band, s, i)
+            if r.found && r.desc == desc { return r }
+        }
+    }
+    GuitarRec { found: false, index: 0u32, desc: 0u32, at: 0u64, len: 0u64, scale: 1.25f32, dy: 0.0f32 }
+}
+
+// --- state from the store VM ----------------------------------------------
+
+fn global_number(vm: gh3.qb.Vm, key: u32) -> f32 {
+    gh3.qb.number(gh3.qb.global_value(vm, key))
+}
+
+fn global_name(vm: gh3.qb.Vm, key: u32) -> u32 {
+    let v = gh3.qb.global_value(vm, key)
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+/// The camera prop the scripts asked for, or the screen's prop when no script state is present.
+pub fn target_camera(vm: gh3.qb.Vm, screen: u32) -> u32 {
+    let key = global_name(vm, gh3.qb.qbkey("target_store_camera_prop"))
+    if key != 0u32 { return prop_key_to_id(key) }
+    screen_camera(screen)
+}
+
+/// Update the 0.5 s wait + 1 s smooth camera transition in `vm`; returns the prop shown now.
+pub fn step_camera(mut vm: gh3.qb.Vm, screen: u32) -> u32 {
+    let target = target_camera(vm, screen)
+    if target != vm.store_cam_to {
+        vm.store_cam_from = vm.store_cam_to
+        vm.store_cam_to = target
+        vm.store_cam_ms = vm.game_ms
+    }
+    target
+}
+
+pub fn active_camera(vm: gh3.qb.Vm) -> gh3.stage_draw.Pose {
+    camera_pose(vm.store_cam_from, vm.store_cam_to, vm.game_ms - vm.store_cam_ms)
+}
+
+// --- matrices -------------------------------------------------------------
+
+fn std_rot_x(deg: f32) -> gh3.raster.Mat4 {
+    let a = deg * DEG
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    let m = gh3.raster.identity()
+    m.m[5u64] = c
+    m.m[6u64] = -s
+    m.m[9u64] = s
+    m.m[10u64] = c
+    m
+}
+
+fn std_rot_y(deg: f32) -> gh3.raster.Mat4 {
+    let a = deg * DEG
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    let m = gh3.raster.identity()
+    m.m[0u64] = c
+    m.m[2u64] = s
+    m.m[8u64] = -s
+    m.m[10u64] = c
+    m
+}
+
+fn std_rot_z(deg: f32) -> gh3.raster.Mat4 {
+    let a = deg * DEG
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    let m = gh3.raster.identity()
+    m.m[0u64] = c
+    m.m[1u64] = -s
+    m.m[4u64] = s
+    m.m[5u64] = c
+    m
+}
+
+fn scale_matrix(s: f32) -> gh3.raster.Mat4 {
+    let m = gh3.raster.identity()
+    m.m[0u64] = s
+    m.m[5u64] = s
+    m.m[10u64] = s
+    m
+}
+
+/// The character's model matrix: translate to the waypoint, yaw about +y, scale.
+/// Waypoint angles.y is the direction (sin, 0, cos) (CWaypointManager).
+pub fn character_matrix(x: f32, y: f32, z: f32, yaw: f32, scale: f32) -> gh3.raster.Mat4 {
+    let c = std.f32.cos(yaw) * scale
+    let s = std.f32.sin(yaw) * scale
+    let m = gh3.raster.identity()
+    m.m[0u64] = c
+    m.m[2u64] = s
+    m.m[3u64] = x
+    m.m[5u64] = scale
+    m.m[7u64] = y
+    m.m[8u64] = -s
+    m.m[10u64] = c
+    m.m[11u64] = z
+    m
+}
+
+/// RotateGuitar's transform: rotation in degrees (-75, +1 a frame) about the
+/// guitar's long axis, orbiting at radius 0.53 * scale/1.25 (script scale).
+/// Model = T(guitar_pos + (0,-0.14,0.2) + Ry(90-rot) * (0,0,0.53*s)) *
+///         Rz(-90) * Rx(rot) * S(object scale); the script's angles are clockwise.
+pub fn guitar_matrix(gx: f32, gy: f32, gz: f32, rotation: f32, scale: f32, dy: f32) -> gh3.raster.Mat4 {
+    let r = 0.53f32 * (scale / 1.25f32)
+    let a = (90.0f32 - rotation) * DEG
+    let ox = gx + r * std.f32.sin(a)
+    let oy = gy + dy - 0.14f32
+    let oz = gz + 0.2f32 + r * std.f32.cos(a)
+    let t = gh3.raster.translate(ox, oy, oz)
+    let rz = std_rot_z(90.0f32) // script z = -90
+    let rx = std_rot_x(-rotation) // script x = rotation
+    let sc = scale_matrix(scale)
+    gh3.raster.mul(t, gh3.raster.mul(rz, gh3.raster.mul(rx, sc)))
+}
+
+/// Rotation of the guitar at `elapsed_ms` since it was selected: -75 + frames (60 Hz).
+pub fn guitar_rotation(elapsed_ms: u32) -> f32 {
+    let frames = elapsed_ms * 60u32 / 1000u32
+    let a = -75.0f32 + frames.to_f32()
+    // RotateGuitar starts at -75 and subtracts 360 once when rotation > 360.
+    while a > 360.0f32 { a -= 360.0f32 }
+    a
+}
+
+// --- drawing --------------------------------------------------------------
+
+@derive(Copy)
+pub struct Drawn {
+    pub scene: bool,
+    pub prop: u32,
+    pub stage_triangles: u32,
+    pub guitar_triangles: u32,
+    pub char_triangles: u32,
+    pub guitar_index: i32,
+    pub char_index: i32,
+}
+
+fn static_moves(d: [u8]) -> Vec<gh3.band.Xf> {
+    let n = gh3.banddraw.bone_count(d)
+    let world = Vec.with_capacity<gh3.band.Xf>(n.to_u64())
+    for bone in 0u32..n {
+        let p = gh3.band.parent(d, bone)
+        let l = gh3.band.rest(d, bone)
+        let w = if p < 0i32 { l } else { gh3.band.compose(world[p.to_u64()], l) }
+        world.push(move w)
+    }
+    gh3.banddraw.moves(d, world)
+}
+
+fn waypoint_pos(stage: [u8], v: u32, key: u32) -> gh3.stage.Waypoint {
+    let ven = gh3.stage.venue(stage, v)
+    for i in 0u32..ven.waypoint_count {
+        let wp = gh3.stage.waypoint(stage, v, i)
+        if wp.found && wp.key == key { return wp }
+    }
+    gh3.stage.Waypoint {}
+}
+
+/// Draw the store's 3D background and its selected object over the full frame.
+/// `fb` and `z` are the game's framebuffer and depth buffer; `vm` is sub_vm;
+/// `screen` is MenuState.store_screen; `blob` is qb.bin (for player1_status fields).
+pub fn draw_scene(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex], band: [u8],
+                  mut vm: gh3.qb.Vm, blob: [u8], screen: u32) -> Drawn {
+    let out = Drawn { scene: false, prop: CAM_MAIN, stage_triangles: 0u32, guitar_triangles: 0u32,
+                      char_triangles: 0u32, guitar_index: -1i32, char_index: -1i32 }
+    let s = store(band)
+    if !s.found || s.stage_at + s.stage_len > band.len() {
+        gh3.draw.clear(mut fb, 0xff000000u32)
+        gh3.raster.clear_depth(mut z)
+        return out
+    }
+    let stage = band[s.stage_at..s.stage_at + s.stage_len]
+    if !gh3.stage.valid(stage) || gh3.stage.venue_count(stage) == 0u32 {
+        gh3.draw.clear(mut fb, 0xff000000u32)
+        gh3.raster.clear_depth(mut z)
+        return out
+    }
+    let prop = step_camera(mut vm, screen)
+    out.prop = prop
+    let pose = active_camera(vm)
+    let aspect = gh3.draw.W.to_f32() / gh3.draw.H.to_f32()
+
+    let skip = hidden_leaf(screen)
+    gh3.stage_draw.begin(mut fb, mut z)
+    out.stage_triangles += gh3.stage_draw.draw_pass_skip(mut fb, mut z, mut scratch, stage, 0u32, pose, false, skip)
+
+    let target = gh3.raster.target(gh3.draw.W, gh3.draw.H)
+    target.near = gh3.stage_draw.NEAR
+    let vp = gh3.raster.mul(gh3.stage_draw.projection(pose, aspect), gh3.stage_draw.view_matrix(pose))
+    let state = object_state()
+
+    if screen == gh3.qb.STORE_GUITARS || screen == gh3.qb.STORE_FINISHES {
+        let gv = gh3.qb.global_value(vm, gh3.qb.qbkey("store_goal_index"))
+        let desc = gh3.qb.global_field(vm, blob, gh3.qb.qbkey("player1_status"), gh3.qb.qbkey("instrument_id"))
+        let dk = if desc.kind == gh3.qb.NAME { desc.a } else { 0u32 }
+        let g = if gv.kind == gh3.qb.INT { find_guitar(band, s, gv.a, dk) } else { find_guitar(band, s, 0xffffffffu32, dk) }
+        out.guitar_index = g.index.cast_signed()
+        if g.found && g.at + g.len <= band.len() {
+            if vm.store_guitar != g.index.cast_signed() {
+                vm.store_guitar = g.index.cast_signed()
+                vm.store_guitar_ms = vm.game_ms
+            }
+            let elapsed = vm.game_ms - vm.store_guitar_ms
+            let rot = guitar_rotation(elapsed)
+            let wp = waypoint_pos(stage, 0u32, gh3.store_meta.WAYPOINT_Z_SOUNDCHECK_TRG_WAYPOINT_GUITAR_START)
+            if wp.found {
+                let slice = band[g.at..g.at + g.len]
+                let moves = static_moves(slice)
+                let m = gh3.raster.mul(vp, guitar_matrix(wp.x, wp.y, wp.z, rot, g.scale, g.dy))
+                let lights = Vec.with_capacity<gh3.banddraw.Light>(8u64)
+                if light_group_enabled(vm, LIGHT_GUITAR_CENTER) {
+                    for i in 0u32..s.light_count {
+                        let l = store_light(band, s, i)
+                        if l.found && l.group == LIGHT_GUITAR_CENTER {
+                            lights.push(move gh3.banddraw.Light { dx: l.dx, dy: l.dy, dz: l.dz,
+                                r: l.r, g: l.g, b: l.b, intensity: l.intensity })
+                        }
+                    }
+                }
+                out.guitar_triangles = gh3.banddraw.draw_lit_with(target, mut fb, mut z, state, slice, moves, m, m, lights, [AMBIENT, AMBIENT, AMBIENT])
+            }
+        }
+    } else if screen == gh3.qb.STORE_CHARACTERS || screen == gh3.qb.STORE_OUTFITS || screen == gh3.qb.STORE_STYLES {
+        let status = gh3.qb.qbkey("player1_status")
+        let idv = gh3.qb.global_field(vm, blob, status, gh3.qb.qbkey("character_id"))
+        let profile = if idv.kind == gh3.qb.NAME { idv.a } else { gh3.qb.qbkey("axel") }
+        let ov = gh3.qb.global_field(vm, blob, status, gh3.qb.qbkey("outfit"))
+        let sv = gh3.qb.global_field(vm, blob, status, gh3.qb.qbkey("style"))
+        let outfit = if ov.kind == gh3.qb.INT && ov.a != 0u32 { ov.a } else { 1u32 }
+        let style = if sv.kind == gh3.qb.INT && sv.a != 0u32 { sv.a } else { 1u32 }
+        let c = find_char(band, s, profile, outfit, style)
+        if c.found && c.at + c.len <= band.len() {
+            out.char_index = c.slot.cast_signed()
+            let slice = band[c.at..c.at + c.len]
+            if vm.store_char != c.slot.cast_signed() {
+                vm.store_char = c.slot.cast_signed()
+                vm.store_char_ms = vm.game_ms
+            }
+            let elapsed = vm.game_ms - vm.store_char_ms
+            let (clip, secs) = char_clip_at(slice, elapsed)
+            let layers = Vec.with_capacity<gh3.banddraw.Layer>(0u64)
+            let world = if elapsed < CHAR_BLEND_MS && elapsed > 0u32 && idle_clip_count(slice) > 1u32 {
+                let n = idle_clip_count(slice)
+                let prev = if clip == 0u32 { n - 1u32 } else { clip - 1u32 }
+                let pdur = gh3.band.duration(slice, prev)
+                let f = elapsed.to_f32() / CHAR_BLEND_MS.to_f32()
+                gh3.banddraw.pose_blend(slice, prev, pdur, clip, secs, f, layers, 0.0f32)
+            } else {
+                gh3.banddraw.pose(slice, clip, secs, layers, 0.0f32)
+            }
+            let moves = gh3.banddraw.moves(slice, world)
+            let wp = waypoint_pos(stage, 0u32, gh3.store_meta.WAYPOINT_Z_SOUNDCHECK_TRG_WAYPOINT_CHARACTER_START)
+            if wp.found {
+                let m = gh3.raster.mul(vp, character_matrix(wp.x, wp.y, wp.z, wp.angle_y, c.scale))
+                let lights = Vec.with_capacity<gh3.banddraw.Light>(8u64)
+                if light_group_enabled(vm, LIGHT_GUITAR_CENTER_BAND) {
+                    for i in 0u32..s.light_count {
+                        let l = store_light(band, s, i)
+                        if l.found && l.group == LIGHT_GUITAR_CENTER_BAND {
+                            lights.push(move gh3.banddraw.Light { dx: l.dx, dy: l.dy, dz: l.dz,
+                                r: l.r, g: l.g, b: l.b, intensity: l.intensity })
+                        }
+                    }
+                }
+                out.char_triangles = gh3.banddraw.draw_lit_with(target, mut fb, mut z, state, slice, moves, m, m, lights, [AMBIENT, AMBIENT, AMBIENT])
+            }
+        }
+    }
+
+    out.stage_triangles += gh3.stage_draw.draw_pass_skip(mut fb, mut z, mut scratch, stage, 0u32, pose, true, skip)
+    out.scene = true
+    out
+}
+
+fn clip_kind(d: [u8], i: u32) -> u32 {
+    gh3.draw.rd_u32(d, gh3.draw.rd_u32(d, 40u64).to_u64() + (i * 32u32).to_u64() + 4u64)
+}
+
+/// The idle clips come first; kinds 3..5 are the guitar-select clips.
+pub fn idle_clip_count(d: [u8]) -> u32 {
+    let n = gh3.draw.rd_u32(d, 20u64)
+    for i in 0u32..n { if clip_kind(d, i) >= 3u32 { return i } }
+    n
+}
+
+fn clip_of_kind(d: [u8], kind: u32) -> u32 {
+    for i in 0u32..gh3.draw.rd_u32(d, 20u64) { if clip_kind(d, i) == kind { return i } }
+    0xffffffffu32
+}
+
+/// The guitar menu's camera at `ms` since it opened (`entering`) or closed:
+/// (blend from the hub pose to the neck close-up, hub fov, background blur).
+/// guitar_select_camera_morph: fov 86 -> 90 in 1 s, then 0.75 s to the neck
+/// while GSdof fades in over 0.5 s. guitar_select_exit_camera_morph: 0.5 s
+/// held, then 0.5 s back.
+pub fn guitar_camera(entering: bool, ms: u32) -> (f32, f32, f32) {
+    let t = ms.to_f32()
+    if entering {
+        let fov = 86.0f32 + 4.0f32 * smooth(t / 1000.0f32)
+        (smooth((t - 1000.0f32) / 750.0f32), fov, std.f32.clamp((t - 1000.0f32) / 500.0f32, 0.0f32, 1.0f32))
+    } else {
+        let k = 1.0f32 - smooth((t - 500.0f32) / 500.0f32)
+        (k, 86.0f32, k)
+    }
+}
+
+/// Mix the frame towards a half-resolution box blur of itself.
+fn blur(mut fb: [u32], amount: f32) {
+    let w = gh3.draw.W.to_u32()
+    let h = gh3.draw.H.to_u32()
+    let hw = w / 2u32
+    let hh = h / 2u32
+    let small = Vec.filled<u32>((hw * hh).to_u64(), 0u32)
+    let pass = Vec.filled<u32>((hw * hh).to_u64(), 0u32)
+    for y in 0u32..hh {
+        for x in 0u32..hw { small[(y * hw + x).to_u64()] = fb[(y * 2u32 * w + x * 2u32).to_u64()] }
+    }
+    let r = 3u32
+    for dir in 0u32..2u32 {
+        for y in 0u32..hh {
+            for x in 0u32..hw {
+                let cr = 0u32
+                let cg = 0u32
+                let cb = 0u32
+                let n = 0u32
+                for i in 0u32..r * 2u32 + 1u32 {
+                    let sx = if dir == 0u32 { x + i } else { x + r }
+                    let sy = if dir == 0u32 { y + r } else { y + i }
+                    if sx >= r && sy >= r && sx - r < hw && sy - r < hh {
+                        let o = ((sy - r) * hw + sx - r).to_u64()
+                        let c = if dir == 0u32 { small[o] } else { pass[o] }
+                        cr += c & 255u32
+                        cg += (c >> 8u32) & 255u32
+                        cb += (c >> 16u32) & 255u32
+                        n += 1u32
+                    }
+                }
+                let out = gh3.raster.rgba(cr / n, cg / n, cb / n, 255u32)
+                if dir == 0u32 { pass[(y * hw + x).to_u64()] = out } else { small[(y * hw + x).to_u64()] = out }
+            }
+        }
+    }
+    let k = (std.f32.clamp(amount, 0.0f32, 1.0f32) * 256.0f32).to_u32()
+    for y in 0u32..hh * 2u32 {
+        for x in 0u32..hw * 2u32 {
+            let o = (y * w + x).to_u64()
+            let a = fb[o]
+            let b = small[((y / 2u32) * hw + x / 2u32).to_u64()]
+            let cr = ((a & 255u32) * (256u32 - k) + (b & 255u32) * k) >> 8u32
+            let cg = (((a >> 8u32) & 255u32) * (256u32 - k) + ((b >> 8u32) & 255u32) * k) >> 8u32
+            let cb = (((a >> 16u32) & 255u32) * (256u32 - k) + ((b >> 16u32) & 255u32) * k) >> 8u32
+            fb[o] = gh3.raster.rgba(cr, cg, cb, 255u32)
+        }
+    }
+}
+
+/// Darken the floor where the flattened meshes land, once per pixel.
+fn shadow(t: gh3.raster.Target, mut fb: [u32], z: [f32], d: [u8], moves: [gh3.band.Xf], m: gh3.raster.Mat4,
+          mut mask: [u32]) {
+    let depth = Vec.filled<f32>(z.len(), 0.0f32)
+    for i in 0u64..z.len() { depth[i] = z[i] }
+    let _ = gh3.banddraw.draw_with(t, mut mask, mut depth, gh3.raster.state(), d, moves, m)
+}
+
+fn darken(mut fb: [u32], mask: [u32]) {
+    for i in 0u64..mask.len() {
+        if mask[i] != 0u32 {
+            let c = fb[i]
+            fb[i] = gh3.raster.rgba((c & 255u32) * 5u32 / 8u32, ((c >> 8u32) & 255u32) * 5u32 / 8u32,
+                ((c >> 16u32) & 255u32) * 5u32 / 8u32, 255u32)
+        }
+    }
+}
+
+/// The backdrop of the career hub, character, outfit and guitar menus:
+/// setup_character_hub loads z_soundcheck, puts the guitarist at
+/// default_character_hub_pos.p1_pos and plays ch_view_cam; the guitar menu
+/// moves the camera to the neck (guitar_camera above) and the guitarist into
+/// stance_frontend_guitar at speed 2. The blur is a box blur of the backdrop,
+/// not a depth of field, and the shadow is projected onto the floor along the
+/// steepest store light rather than stencilled. The facing (yaw 0) is read off
+/// captures, not from the code.
+pub fn draw_hub(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex], band: [u8],
+                mut vm: gh3.qb.Vm, blob: [u8]) -> bool {
+    let s = store(band)
+    if !s.found || s.stage_at + s.stage_len > band.len() { return false }
+    let stage = band[s.stage_at..s.stage_at + s.stage_len]
+    if !gh3.stage.valid(stage) || gh3.stage.venue_count(stage) == 0u32 { return false }
+
+    // In the career VM the store camera fields are free: `store_cam_to` is 1
+    // in the guitar menu, `store_cam_from` 1 once it has been left.
+    // The scripts raise using_guitar_select_camera when the single-player
+    // guitar menu takes the camera and clear it as the exit morph starts.
+    let guitar_menu = global_number(vm, gh3.qb.qbkey("using_guitar_select_camera")) != 0.0f32
+    let want = if guitar_menu { 1u32 } else { 0u32 }
+    if vm.store_cam_to != want {
+        vm.store_cam_from = vm.store_cam_to
+        vm.store_cam_to = want
+        vm.store_cam_ms = vm.game_ms
+    }
+    let since = vm.game_ms - vm.store_cam_ms
+    let leaving = !guitar_menu && vm.store_cam_from == 1u32 && since < 1000u32
+    let (neck, fov, soft) = if guitar_menu || leaving { guitar_camera(guitar_menu, since) }
+        else { (0.0f32, 86.0f32, 0.0f32) }
+
+    let sel = gh3.bandgame.selection(vm, blob, 1u32)
+    let (profile, outfit, style) = selected_profile(vm, blob)
+    let c = find_char(band, s, profile, outfit, style)
+    let has = c.found && c.at + c.len <= band.len()
+    let slice = if has { band[c.at..c.at + c.len] } else { band[0u64..0u64] }
+
+    let world = Vec.with_capacity<gh3.band.Xf>(0u64)
+    if has {
+        if vm.store_char != c.slot.cast_signed() {
+            vm.store_char = c.slot.cast_signed()
+            vm.store_char_ms = vm.game_ms
+        }
+        let (idle, idle_secs) = char_clip_at(slice, vm.game_ms - vm.store_char_ms)
+        let into = clip_of_kind(slice, 3u32)
+        let hold = clip_of_kind(slice, 4u32)
+        let back = clip_of_kind(slice, 5u32)
+        let secs = since.to_f32() * 0.001f32
+        let clip = idle
+        let at = idle_secs
+        if guitar_menu && into != 0xffffffffu32 && hold != 0xffffffffu32 {
+            let dur = gh3.band.duration(slice, into)
+            if secs * 2.0f32 < dur {
+                clip = into
+                at = secs * 2.0f32
+            } else {
+                let len = std.f32.max(gh3.band.duration(slice, hold), 0.001f32)
+                let x = (secs - dur * 0.5f32) / len
+                clip = hold
+                at = (x - std.f32.floor(x)) * len
+            }
+        } else if vm.store_cam_from == 1u32 && back != 0xffffffffu32 && secs * 2.0f32 < gh3.band.duration(slice, back) {
+            clip = back
+            at = secs * 2.0f32
+        }
+        let layers = Vec.with_capacity<gh3.banddraw.Layer>(0u64)
+        for x in gh3.banddraw.pose(slice, clip, at, layers, 0.0f32) { world.push(x) }
+    }
+
+    let hub_w = std.f32.sqrt(1.0f32 - 0.028075f32 * 0.028075f32 - 0.999026f32 * 0.999026f32 - 0.020287f32 * 0.020287f32)
+    let pos: [f32; 3] = [2.50311f32, 1.03856f32, 2.86941f32]
+    let quat: [f32; 4] = [0.028075f32, -0.999026f32, 0.020287f32, hub_w]
+    let view_fov = fov
+    let bone = if has { gh3.band.bone_named(slice, gh3.qb.qbkey("bone_guitar_neck")) } else { -1i32 }
+    if neck > 0.0f32 && bone >= 0i32 {
+        // ccam lockto = Guitarist, locktobone = BONE_GUITAR_NECK.
+        let b = world[bone.to_u32().to_u64()]
+        let off = gh3.stage_draw.qrot(b.qx, b.qy, b.qz, b.qw, 0.05f32, 0.9f32, -0.4f32)
+        let cw = std.f32.sqrt(std.f32.max(1.0f32 - 0.48735f32 * 0.48735f32 - 0.463712f32 * 0.463712f32 - 0.514474f32 * 0.514474f32, 0.0f32))
+        let q = gh3.stage_draw.qmul(b.qx, b.qy, b.qz, b.qw, 0.48735f32, 0.463712f32, -0.514474f32, cw)
+        let to: [f32; 3] = [3.0f32 + b.x * c.scale + off[0u64], b.y * c.scale + off[1u64], b.z * c.scale + off[2u64]]
+        for i in 0u64..3u64 { pos[i] = pos[i] + (to[i] - pos[i]) * neck }
+        let dot = quat[0u64] * q[0u64] + quat[1u64] * q[1u64] + quat[2u64] * q[2u64] + quat[3u64] * q[3u64]
+        let sign: f32 = if dot < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let len = 0.0f32
+        for i in 0u64..4u64 {
+            quat[i] = quat[i] + (q[i] * sign - quat[i]) * neck
+            len += quat[i] * quat[i]
+        }
+        for i in 0u64..4u64 { quat[i] = quat[i] / std.f32.sqrt(len) }
+        view_fov = fov + (86.0f32 - fov) * neck
+    }
+    let pose = gh3.stage_draw.Pose { pos: pos, quat: quat, fov: view_fov * FOV_SCALE }
+
+    let aspect = gh3.draw.W.to_f32() / gh3.draw.H.to_f32()
+    gh3.stage_draw.begin(mut fb, mut z)
+    let _ = gh3.stage_draw.draw_pass_skip(mut fb, mut z, mut scratch, stage, 0u32, pose, false, 0u32)
+    let _ = gh3.stage_draw.draw_pass_skip(mut fb, mut z, mut scratch, stage, 0u32, pose, true, 0u32)
+    if soft > 0.0f32 { blur(mut fb, soft) }
+    if !has { return true }
+
+    let target = gh3.raster.target(gh3.draw.W, gh3.draw.H)
+    target.near = gh3.stage_draw.NEAR
+    let vp = gh3.raster.mul(gh3.stage_draw.projection(pose, aspect), gh3.stage_draw.view_matrix(pose))
+    let model = character_matrix(3.0f32, 0.0f32, 0.0f32, 0.0f32, c.scale)
+    let moves = gh3.banddraw.moves(slice, world)
+    let lights = Vec.with_capacity<gh3.banddraw.Light>(8u64)
+    for i in 0u32..s.light_count {
+        let l = store_light(band, s, i)
+        if l.found && l.group == LIGHT_GUITAR_CENTER_BAND {
+            lights.push(move gh3.banddraw.Light { dx: l.dx, dy: l.dy, dz: l.dz,
+                r: l.r, g: l.g, b: l.b, intensity: l.intensity })
+        }
+    }
+
+    // The instrument's meshes follow the guitarist's bone_guitar_body. While
+    // the guitar menus scroll, Store_Update_Player_Status writes only
+    // player_status.instrument_id; the character's tags follow on choosing.
+    let live = gh3.qb.global_field(vm, blob, gh3.qb.qbkey("player1_status"), gh3.qb.qbkey("instrument_id"))
+    let inst = if live.kind == gh3.qb.NAME && live.a != gh3.qb.qbkey("none") { live.a } else { sel.instrument }
+    let g = find_guitar(band, s, 0xffffffffu32, inst)
+    let body = gh3.band.bone_named(slice, gh3.qb.qbkey("bone_guitar_body"))
+    let has_guitar = g.found && g.at + g.len <= band.len() && body >= 0i32 && gh3.band.valid(band[g.at..g.at + g.len])
+    let guitar = if has_guitar { band[g.at..g.at + g.len] } else { band[0u64..0u64] }
+    let gmoves = Vec.with_capacity<gh3.band.Xf>(0u64)
+    if has_guitar {
+        for _ in 0u32..gh3.banddraw.bone_count(guitar) { gmoves.push(moves[body.to_u32().to_u64()]) }
+    }
+
+    // Planar shadow: p - toward_light * (p.y / toward_light.y), just above the floor boards (which lie a little above y = 0).
+    // The script aims the shadow from the top spot (SpotC_Top): the store
+    // section keeps no light names, so take the steepest one.
+    let (sx, sy, sz) = (0.0f32, 0.2f32, 0.0f32)
+    for i in 0u64..lights.len() {
+        if lights[i].dy > sy {
+            sx = lights[i].dx
+            sy = lights[i].dy
+            sz = lights[i].dz
+        }
+    }
+    if sy > 0.2f32 {
+        let flat = gh3.raster.identity()
+        flat.m[1u64] = -sx / sy
+        flat.m[5u64] = 0.0f32
+        flat.m[7u64] = 0.05f32
+        flat.m[9u64] = -sz / sy
+        let sm = gh3.raster.mul(vp, gh3.raster.mul(flat, model))
+        let mask = Vec.filled<u32>(fb.len(), 0u32)
+        shadow(target, mut fb, z, slice, moves, sm, mut mask)
+        if has_guitar { shadow(target, mut fb, z, guitar, gmoves, sm, mut mask) }
+        darken(mut fb, mask)
+    }
+
+    let _ = gh3.banddraw.draw_lit_with(target, mut fb, mut z, object_state(), slice, moves, gh3.raster.mul(vp, model), gh3.raster.mul(vp, model), lights, [AMBIENT, AMBIENT, AMBIENT])
+    if has_guitar {
+        let _ = gh3.banddraw.draw_lit_with(target, mut fb, mut z, object_state(), guitar, gmoves, gh3.raster.mul(vp, model), gh3.raster.mul(vp, model), lights, [AMBIENT, AMBIENT, AMBIENT])
+    }
+    true
+}
+
+/// State for the store's character/guitar meshes: affine colour as the PS2 GS, bilinear texture filtering.
+pub fn object_state() -> gh3.raster.State {
+    let s = gh3.raster.state()
+    s.flags = s.flags | gh3.raster.AFFINE_COLOUR | gh3.raster.BILINEAR | gh3.raster.ALPHA_TEST | gh3.raster.TCC
+    // Decals are cut out of their textures; which test the original sets is
+    // not read, so half of opaque is a guess.
+    s.aref = 64u32
+    s
+}
+
+/// The store scripts' `kill {name = Z_SoundCheck_G_RMM_Kill_me}` in
+/// create_store_characters_menu/outfits/styles hides this static leaf (the
+/// white mannequin); the other screens keep it.
+pub fn hidden_leaf(screen: u32) -> u32 {
+    if screen == gh3.qb.STORE_CHARACTERS || screen == gh3.qb.STORE_OUTFITS || screen == gh3.qb.STORE_STYLES {
+        gh3.qb.qbkey("Z_SoundCheck_G_RMM_Kill_me")
+    } else { 0u32 }
+}
+
+pub fn light_group_enabled(vm: gh3.qb.Vm, group: u32) -> bool {
+    if group >= 32u32 { return false }
+    (vm.store_lights & (1u32 << group)) != 0u32
+}
+
+/// Clip k of the frontend idle list plays in order, cycling over the blob's clip durations. Returns
+/// (clip index, seconds into it); the caller blends the first 0.2 s from the previous clip's last frame.
+pub fn char_clip_at(d: [u8], elapsed_ms: u32) -> (u32, f32) {
+    let n = idle_clip_count(d)
+    if n == 0u32 { return (0u32, 0.0f32) }
+    let total = 0.0f32
+    for i in 0u32..n { total += gh3.band.duration(d, i) }
+    if total <= 0.0001f32 { return (0u32, 0.0f32) }
+    let t = elapsed_ms.to_f32() * 0.001f32
+    let x = t / total
+    let t = (x - std.f32.floor(x)) * total
+    let acc = 0.0f32
+    for i in 0u32..n {
+        let dur = gh3.band.duration(d, i)
+        if t < acc + dur || i + 1u32 == n { return (i, t - acc) }
+        acc += dur
+    }
+    (0u32, 0.0f32)
+}
+
+/// State for tests: which guitar index is currently chosen from store_goal_index.
+pub fn selected_guitar(vm: gh3.qb.Vm, blob: [u8]) -> u32 {
+    let g = gh3.qb.global_value(vm, gh3.qb.qbkey("store_goal_index"))
+    if g.kind == gh3.qb.INT { return g.a }
+    let d = gh3.qb.global_field(vm, blob, gh3.qb.qbkey("player1_status"), gh3.qb.qbkey("instrument_id"))
+    if d.kind == gh3.qb.NAME { return d.a }
+    0xffffffffu32
+}
+
+pub fn selected_profile(vm: gh3.qb.Vm, blob: [u8]) -> (u32, u32, u32) {
+    let status = gh3.qb.qbkey("player1_status")
+    let idv = gh3.qb.global_field(vm, blob, status, gh3.qb.qbkey("character_id"))
+    let profile = if idv.kind == gh3.qb.NAME { idv.a } else { gh3.qb.qbkey("axel") }
+    let ov = gh3.qb.global_field(vm, blob, status, gh3.qb.qbkey("outfit"))
+    let sv = gh3.qb.global_field(vm, blob, status, gh3.qb.qbkey("style"))
+    let outfit = if ov.kind == gh3.qb.INT && ov.a != 0u32 { ov.a } else { 1u32 }
+    let style = if sv.kind == gh3.qb.INT && sv.a != 0u32 { sv.a } else { 1u32 }
+    (profile, outfit, style)
+}

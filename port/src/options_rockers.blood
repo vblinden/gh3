@@ -1,0 +1,108 @@
+namespace gh3.qb
+
+// TOP ROCKERS in options. The disc's options_menu_flow.qb.q goes
+//   options_select_option_fs --select_top_rockers--> options_top_rockers_difficulty_select_fs
+//   (-> create_select_difficulty_menu) --continue--> options_toprockers_setlist_fs
+//   (-> create_setlist_menu) --continue--> options_toprockers_fs
+//   (-> create_top_rockers_menu for_options = 1) --continue--> back to the setlist.
+// The flow's func options_prepare_for_top_rockers changes game_mode to
+// p1_quickplay first. The two selection screens are not run here: entering TOP
+// ROCKERS runs the final real screen, create_top_rockers_menu with
+// for_options = 1, for the script's current song and difficulty (the blob's
+// defaults: welcometothejungle / easy). Back here leaves the screen for
+// options instead of walking back to the unported setlist.
+// docs/OPTIONS.md describes the screen, data and gaps.
+
+/// Seed the current song's top-score tags for all four difficulties with the
+/// real new-save data: names, stars and zero fields from the disc global
+/// `default_songtagswithdifficulty` (guitar_globaltags.qb.q) and scores from
+/// campaign_meta.DEFAULT_TOP_SCORES (guitar_globaltags.qb.q default_topscores_*).
+fn rockers_seed_tags(mut vm: Vm, blob: [u8]) -> bool {
+    let song = gh3.qb.global_value(vm, gh3.qb.qbkey("current_song"))
+    if song.kind != NAME { return false }
+    let props = gh3.qb.global_member(mut vm, blob, gh3.qb.qbkey("gh3_songlist_props"), song.a)
+    if props.kind != STRUCT { return false }
+    let prefix = gh3.qb.value_member(mut vm, blob, props, gh3.qb.qbkey("name"))
+    if prefix.kind != STRING && prefix.kind != RSTRING { return false }
+    let base_fields: [str; 15] = [
+        "name1", "name2", "name3", "name4", "name5",
+        "stars1", "stars2", "stars3", "stars4", "stars5",
+        "bestscore", "beststars", "achievement_gold_star", "failedtimes", "percent100",
+    ]
+    let diffs: [str; 4] = ["easy", "medium", "hard", "expert"]
+    let defaults = gh3.qb.qbkey("default_songtagswithdifficulty")
+    for d in 0u32..4u32 {
+        let section = rockers_section(vm, blob, prefix, diffs[d.to_u64()])
+        for k in 0u32..15u32 {
+            let v = gh3.qb.global_member(mut vm, blob, defaults, gh3.qb.qbkey(base_fields[k.to_u64()]))
+            if !rockers_set_tag(mut vm, section, gh3.qb.qbkey(base_fields[k.to_u64()]), v) { return false }
+        }
+        for i in 0u32..5u32 {
+            let key = gh3.qb.qbkey(rockers_score_name(i + 1u32))
+            let score = gh3.campaign.DEFAULT_TOP_SCORES[(d * 5u32 + i).to_u64()]
+            if !rockers_set_tag(mut vm, section, key, gh3.qb.int(score.to_i32())) { return false }
+        }
+    }
+    true
+}
+
+fn rockers_score_name(index: u32) -> str {
+    if index == 1u32 { "score1" }
+    else if index == 2u32 { "score2" }
+    else if index == 3u32 { "score3" }
+    else if index == 4u32 { "score4" }
+    else { "score5" }
+}
+
+fn rockers_section(vm: Vm, blob: [u8], prefix: Value, diff: str) -> u32 {
+    let c = gh3.qb.crc_value(0xffffffffu32, vm, blob, prefix)
+    let u: [u8] = "_"
+    let c2 = gh3.qb.extend_crc(c, u)
+    let d: [u8] = diff
+    gh3.qb.extend_crc(c2, d)
+}
+
+fn rockers_set_tag(mut vm: Vm, section: u32, key: u32, v: Value) -> bool {
+    for i in 0u32..vm.tag_count {
+        let t = vm.global_tags[i.to_u64()]
+        if t.section == section && t.key == key {
+            vm.global_tags[i.to_u64()].value = v
+            return true
+        }
+    }
+    if vm.tag_count == 1280u32 {
+        fail_with(mut vm, ERR_FULL, key)
+        return false
+    }
+    vm.global_tags[vm.tag_count.to_u64()] = GlobalTag { section: section, key: key, value: v }
+    vm.tag_count += 1u32
+    true
+}
+
+/// Build create_top_rockers_menu {for_options = 1} in sub_vm, the way the
+/// options flow enters options_toprockers_fs. First minimise state, copy user
+/// option tags and seed the song's default top-score tags.
+pub fn rockers_enter(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    if !s.built || s.vm.error != OK { return false }
+    s.sub_built = false
+    gh3.qb.init(mut s.sub_vm, blob)
+    if s.sub_vm.error != OK { return false }
+    copy_tag_store(mut s.sub_vm, s.vm)
+    gh3.menuscript.add_textures(mut s.sub_vm, art)
+    gh3.qb.add_element(mut s.sub_vm, gh3.qb.qbkey("root_window"))
+    // options_prepare_for_top_rockers { change {game_mode = p1_quickplay} }
+    let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("game_mode"),
+        gh3.qb.name(gh3.qb.qbkey("p1_quickplay")))
+    if !rockers_seed_tags(mut s.sub_vm, blob) { return false }
+    gh3.qb.arg(mut s.sub_vm, gh3.qb.qbkey("for_options"), gh3.qb.int(1i32))
+    gh3.qb.spawn(mut s.sub_vm, blob, gh3.qb.qbkey("create_top_rockers_menu"))
+    if s.sub_vm.error != OK { return false }
+    s.sub_kind = SUB_ROCKERS
+    s.sub_built = true
+    s.sub = MENU_OPTION_SUB
+    s.sub_focus = 0u32
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    copy_tag_store(mut s.vm, s.sub_vm)
+    true
+}

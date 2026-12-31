@@ -1,0 +1,102 @@
+namespace gh3.hudscript
+
+// tools/hud_preview.sh builds this with the game's sources. It runs the disc's
+// `setup_hud` and slide-in, prints where each sprite and text ends up (screen
+// units, 1280x720) and writes hud.bmp: the boxes only, or with a file `textured`
+// beside it the elements themselves.
+
+fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { std.sys.IoError { .. } => {} }
+}
+
+fn bmp(fb: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(54u64 + fb.len() * 4u64)
+    out.push(66u8)
+    out.push(77u8)
+    out.push_u32_le(54u32 + 960u32 * 540u32 * 4u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(54u32)
+    out.push_u32_le(40u32)
+    out.push_u32_le(960u32)
+    out.push_u32_le(540u32)
+    out.push_u32_le(1u32 | (32u32 << 16u32))
+    for _ in 0u32..6u32 { out.push_u32_le(0u32) }
+    // Bottom row first, blue in the low byte.
+    for row in 0u32..540u32 {
+        let start = (539u32 - row) * 960u32
+        for x in 0u32..960u32 {
+            let c = fb[(start + x).to_u64()]
+            out.push_u32_le((c & 0xff00ff00u32) | ((c & 255u32) << 16u32) | ((c >> 16u32) & 255u32))
+        }
+    }
+    out
+}
+
+fn report(vm: gh3.qb.Vm, blob: [u8], art: [u8]) needs { std.sys.Stdio } {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind != gh3.qb.KIND_SPRITE && e.kind != gh3.qb.KIND_TEXT { continue }
+        let p = gh3.qb.placed(vm, e.id)
+        let a = opacity(e.rgba, p.alpha)
+        let shown = !p.hidden && a > 0.0
+        let what = if e.kind == gh3.qb.KIND_SPRITE { image(art, e.texture) } else { 0u32 }
+        let w = if e.kind == gh3.qb.KIND_SPRITE { e.dims_x * p.sx }
+            else if font_of(e.font) != NO_FONT && e.text_len > 0u32 {
+                text_width(font_of(e.font), gh3.qb.text_of(vm, blob, e), e.font_spacing) * p.sx
+            } else { 0.0f32 }
+        let h = if e.kind == gh3.qb.KIND_SPRITE { e.dims_y * p.sy }
+            else if font_of(e.font) != NO_FONT { line_height(font_of(e.font)) * p.sy }
+            else { 0.0f32 }
+        let kind = e.kind
+        let id = e.id
+        let x = p.x
+        let y = p.y
+        let ux = p.ul_x
+        let uy = p.ul_y
+        let z = e.z_priority
+        let sx = p.sx
+        let rot = p.rot / 0.0174533
+        say("E $kind $id $what $x $y $ux $uy $w $h $sx $rot $z $a $shown")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let blob = std.sys.Fs.read("assets/qb.bin") catch { std.sys.IoError { .. } => { return 1u8 } }
+        let art = std.sys.Fs.read("assets/art.bin") catch { std.sys.IoError { .. } => { return 1u8 } }
+        let textured = std.sys.Fs.read("textured") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        let gameplay = std.sys.Fs.read("gameplay") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        let vm = gh3.qb.Vm {}
+        let finished = build(mut vm, blob, art)
+        slide_in(mut vm, blob, 1.0)
+        for i in 1u32..121u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, 1.0 / 60.0) }
+        if gameplay.len() > 0u64 {
+            // The example game state: score 4304, 27-note run (multiplier 3),
+            // health 0.8 of 2 and 50 star power.
+            let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey("playing_song_for_real"), gh3.qb.int(0i32))
+            let _ = set_player_field(mut vm, blob, 0u32, gh3.qb.qbkey("score"), gh3.qb.float(4304.0f32))
+            let _ = set_player_field(mut vm, blob, 0u32, gh3.qb.qbkey("current_run"), gh3.qb.float(27.0f32))
+            let _ = set_player_field(mut vm, blob, 0u32, gh3.qb.qbkey("current_health"), gh3.qb.float(0.8f32))
+            let _ = set_player_field(mut vm, blob, 0u32, gh3.qb.qbkey("star_power_amount"), gh3.qb.float(50.0f32))
+            let _ = set_player_field(mut vm, blob, 0u32, gh3.qb.qbkey("star_power_used"), gh3.qb.float(0.0f32))
+            start_score_update(mut vm, blob, 0u32)
+            for i in 121u32..361u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, 1.0 / 60.0) }
+        }
+        let error = vm.error
+        let elements = gh3.qb.element_count(vm)
+        let missed = vm.missed_morphs
+        say("finished $finished error $error elements $elements missed morphs $missed")
+        report(vm, blob, art)
+        let fbvec = std.Vec.filled(518400u64, 0xff000000u32)
+        let fb = std.Vec.view_of_mut(mut fbvec)
+        let done = draw(mut fb, vm, blob, art, textured.len() == 0u64)
+        let sprites = done.sprites
+        let texts = done.texts
+        let unseen = done.unseen
+        let no_texture = done.no_texture
+        let no_font = done.no_font
+        say("sprites $sprites texts $texts unseen $unseen no texture $no_texture no font $no_font")
+        std.sys.Fs.write("hud.bmp", bmp(fb)) catch { std.sys.IoError { .. } => { return 1u8 } }
+        0u8
+    }
+}

@@ -1,0 +1,318 @@
+namespace gh3.draw
+
+// Software drawing into the 960x540 framebuffer. All coordinates are the
+// original's 1280x720 screen units; images come from art.bin (CONTRACT.md).
+
+pub const W: i32 = 960
+pub const H: i32 = 540
+/// Highway fade: nothing above FADE_Y, opaque FADE_H units lower.
+pub const FADE_Y: f32 = 305.0
+pub const FADE_H: f32 = 30.0
+
+/// One sprite: position, size in units, justification -1..1 (0 = centre),
+/// rotation in radians, texture rectangle in texels, colour and blend.
+pub struct Sprite {
+    pub img: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub jx: f32,
+    pub jy: f32,
+    pub rot: f32,
+    pub u0: i32,
+    pub v0: i32,
+    pub u1: i32,
+    pub v1: i32,
+    pub tint: u32,
+    pub alpha: f32,
+    pub add: bool,
+    pub fade: bool,
+    /// Mirrored left to right.
+    pub mirror: bool,
+    /// Scissor rectangle in 1280x720 units (a CWindowElement's box clips its
+    /// children).
+    pub clip: bool = false,
+    pub clip_x0: f32 = 0.0f32,
+    pub clip_y0: f32 = 0.0f32,
+    pub clip_x1: f32 = 0.0f32,
+    pub clip_y1: f32 = 0.0f32,
+    /// Depth test against a 1/w depth buffer (the store's z3d sprites):
+    /// skip pixels where z[i] >= depth_value.
+    pub depth_test: bool = false,
+    pub depth_value: f32 = 0.0f32,
+}
+
+pub fn rd_u16(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32)
+}
+
+pub fn rd_u32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+pub fn rd_i32(d: [u8], o: u64) -> i32 {
+    rd_u32(d, o).to_i32()
+}
+
+pub fn img_w(art: [u8], i: u32) -> i32 { rd_u16(art, 12u64 + i.to_u64() * 16u64).to_i32() }
+pub fn img_h(art: [u8], i: u32) -> i32 { rd_u16(art, 14u64 + i.to_u64() * 16u64).to_i32() }
+pub fn img_at(art: [u8], i: u32) -> u64 { rd_u32(art, 16u64 + i.to_u64() * 16u64).to_u64() }
+
+/// Is image `i` present in this art.bin?
+pub fn has(art: [u8], i: u32) -> bool {
+    if art.len() < 8u64 { return false }
+    i < rd_u32(art, 4u64)
+}
+
+/// A whole image at its natural size (texels = units), centred.
+pub fn sprite(art: [u8], img: u32, x: f32, y: f32) -> Sprite {
+    let w = if has(art, img) { img_w(art, img) } else { 0 }
+    let h = if has(art, img) { img_h(art, img) } else { 0 }
+    Sprite {
+        img: img, x: x, y: y, w: w.to_f32(), h: h.to_f32(), jx: 0.0, jy: 0.0, rot: 0.0,
+        u0: 0, v0: 0, u1: w, v1: h, tint: 0xffffffu32, alpha: 1.0, add: false, fade: false, mirror: false,
+    }
+}
+
+pub fn clear(mut fb: [u32], c: u32) {
+    for i in 0..518400u64 { fb[i] = c }
+}
+
+@inline(always)
+pub fn mix(dst: u32, r: u32, gr: u32, b: u32, a: u32) -> u32 {
+    let ia = 256u32 - a
+    let dr = ((dst & 255u32) * ia + r * a) >> 8u32
+    let dg = (((dst >> 8u32) & 255u32) * ia + gr * a) >> 8u32
+    let db = (((dst >> 16u32) & 255u32) * ia + b * a) >> 8u32
+    0xff000000u32 | (db << 16u32) | (dg << 8u32) | dr
+}
+
+@inline(always)
+pub fn plus(dst: u32, r: u32, gr: u32, b: u32, a: u32) -> u32 {
+    let dr = (dst & 255u32) + ((r * a) >> 8u32)
+    let dg = ((dst >> 8u32) & 255u32) + ((gr * a) >> 8u32)
+    let db = ((dst >> 16u32) & 255u32) + ((b * a) >> 8u32)
+    let cr = if dr > 255u32 { 255u32 } else { dr }
+    let cg = if dg > 255u32 { 255u32 } else { dg }
+    let cb = if db > 255u32 { 255u32 } else { db }
+    0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+}
+
+/// Row opacity 0..256 of the highway fade at framebuffer row `py`.
+pub fn row_fade(py: i32) -> u32 {
+    let y = (py.to_f32() + 0.5) * 4.0 / 3.0
+    let a = (y - FADE_Y) / FADE_H
+    if a <= 0.0 { 0u32 } else if a >= 1.0 { 256u32 } else { (a * 256.0).to_u32() }
+}
+
+/// Filled rectangle in units.
+pub fn rect(mut fb: [u32], x: f32, y: f32, w: f32, h: f32, c: u32, alpha: f32) {
+    let x0 = std.f32.max(x * 0.75, 0.0).to_i32()
+    let y0 = std.f32.max(y * 0.75, 0.0).to_i32()
+    let x1 = std.f32.min(std.f32.max((x + w) * 0.75, 0.0), 960.0).to_i32()
+    let y1 = std.f32.min(std.f32.max((y + h) * 0.75, 0.0), 540.0).to_i32()
+    let a = (std.f32.clamp(alpha, 0.0, 1.0) * 256.0).to_u32()
+    for py in y0..y1 {
+        let row = (py * 960).to_u64()
+        for px in x0..x1 {
+            let i = row + px.to_u64()
+            fb[i] = mix(fb[i], c & 255u32, (c >> 8u32) & 255u32, (c >> 16u32) & 255u32, a)
+        }
+    }
+}
+
+/// Steps k in 0..n (first, end) for which 0 <= at + k * by < span, or a
+/// little more: the caller still checks each pixel.
+fn inside(at: i32, by: i32, span: i32, n: i32) -> (i32, i32) {
+    if by == 0 { return if at < 0 || at >= span { (0, 0) } else { (0, n) } }
+    let a = (if by > 0 { -at } else { span - at }) / by
+    let b = (if by > 0 { span - at } else { -at }) / by
+    let lo = if a - 1 < 0 { 0 } else { a - 1 }
+    let hi = if b + 2 > n { n } else { b + 2 }
+    if lo >= hi { (0, 0) } else { (lo, hi) }
+}
+
+/// Draw a sprite without a depth buffer.
+pub fn draw(mut fb: [u32], art: [u8], s: Sprite) {
+    draw_depth(mut fb, [], art, s)
+}
+
+/// Draw a sprite, filtered. Transparent texels do not bleed their colour.
+/// With `s.depth_test`, `z` is the 1/w depth buffer of the 3D scene behind it.
+pub fn draw_depth(mut fb: [u32], z: [f32], art: [u8], s: Sprite) {
+    if !has(art, s.img) || s.alpha <= 0.002 || s.w < 0.5 || s.h < 0.5 { return }
+    let tw = img_w(art, s.img)
+    let base = img_at(art, s.img)
+    let cs = std.f32.cos(s.rot)
+    let sn = std.f32.sin(s.rot)
+    // Corner offsets from the pivot, before rotation.
+    let left = -(s.jx + 1.0) * 0.5 * s.w
+    let top = -(s.jy + 1.0) * 0.5 * s.h
+    let minx: f32 = 1.0e9
+    let maxx: f32 = -1.0e9
+    let miny: f32 = 1.0e9
+    let maxy: f32 = -1.0e9
+    for c in 0u32..4u32 {
+        let ox = if (c & 1u32) == 0u32 { left } else { left + s.w }
+        let oy = if (c & 2u32) == 0u32 { top } else { top + s.h }
+        let x = (s.x + ox * cs - oy * sn) * 0.75
+        let y = (s.y + ox * sn + oy * cs) * 0.75
+        minx = std.f32.min(minx, x)
+        maxx = std.f32.max(maxx, x)
+        miny = std.f32.min(miny, y)
+        maxy = std.f32.max(maxy, y)
+    }
+    if maxx <= 0.0 || maxy <= 0.0 || minx >= 960.0 || miny >= 540.0 { return }
+    let bx0 = std.f32.max(minx, 0.0)
+    let by0 = std.f32.max(miny, 0.0)
+    let bx1 = std.f32.min(maxx + 1.0, 960.0)
+    let by1 = std.f32.min(maxy + 1.0, 540.0)
+    if s.clip {
+        bx0 = std.f32.max(bx0, s.clip_x0 * 0.75)
+        by0 = std.f32.max(by0, s.clip_y0 * 0.75)
+        bx1 = std.f32.min(bx1, s.clip_x1 * 0.75)
+        by1 = std.f32.min(by1, s.clip_y1 * 0.75)
+        if bx1 <= bx0 || by1 <= by0 { return }
+    }
+    let x0 = bx0.to_i32()
+    let y0 = by0.to_i32()
+    let x1 = bx1.to_i32()
+    let y1 = by1.to_i32()
+    let ku = (s.u1 - s.u0).to_f32() / s.w
+    let kv = (s.v1 - s.v0).to_f32() / s.h
+    // Texels per framebuffer pixel, 16.16.
+    let dux = (cs * ku * 4.0 / 3.0 * 65536.0).to_i32()
+    let dvx = (-sn * kv * 4.0 / 3.0 * 65536.0).to_i32()
+    let uspan = (s.u1 - s.u0) * 65536
+    let vspan = (s.v1 - s.v0) * 65536
+    let ga = (std.f32.min(s.alpha, 1.0) * 256.0).to_u32()
+    let tr = (s.tint & 255u32) + 1u32
+    let tg = ((s.tint >> 8u32) & 255u32) + 1u32
+    let tb = ((s.tint >> 16u32) & 255u32) + 1u32
+    let umax = s.u1 - s.u0 - 1
+    let vmax = s.v1 - s.v0 - 1
+    for py in y0..y1 {
+        let ra = if s.fade { (ga * row_fade(py)) >> 8u32 } else { ga }
+        if ra == 0u32 { continue }
+        let sx = (x0.to_f32() + 0.5) * 4.0 / 3.0 - s.x
+        let sy = (py.to_f32() + 0.5) * 4.0 / 3.0 - s.y
+        let fu = (((sx * cs + sy * sn) - left) * ku * 65536.0).to_i32()
+        let fv = (((sy * cs - sx * sn) - top) * kv * 65536.0).to_i32()
+        let row = (py * 960).to_u64()
+        // Only the pixels inside the picture: steep sprites have wide boxes.
+        let (ua0, ua1) = inside(fu, dux, uspan, x1 - x0)
+        let (va0, va1) = inside(fv, dvx, vspan, x1 - x0)
+        let from = if ua0 > va0 { ua0 } else { va0 }
+        let to = if ua1 < va1 { ua1 } else { va1 }
+        if from >= to { continue }
+        fu += dux * from
+        fv += dvx * from
+        for px in x0 + from..x0 + to {
+            let cu = if s.mirror { uspan - 1 - fu } else { fu }
+            let cv = fv
+            fu += dux
+            fv += dvx
+            if cu < 0 || cv < 0 || cu >= uspan || cv >= vspan { continue }
+            let hu = cu - 32768
+            let hv = cv - 32768
+            let iu = hu >> 16
+            let iv = hv >> 16
+            let wu = ((hu >> 8) & 255).to_u32()
+            let wv = ((hv >> 8) & 255).to_u32()
+            let ua = s.u0 + if iu < 0 { 0 } else { iu }
+            let ub = s.u0 + if iu + 1 > umax { umax } else { iu + 1 }
+            let va = (s.v0 + if iv < 0 { 0 } else { iv }) * tw
+            let vb = (s.v0 + if iv + 1 > vmax { vmax } else { iv + 1 }) * tw
+            let p00 = base + ((va + ua) * 4).to_u64()
+            let p01 = base + ((va + ub) * 4).to_u64()
+            let p10 = base + ((vb + ua) * 4).to_u64()
+            let p11 = base + ((vb + ub) * 4).to_u64()
+            let k00 = (256u32 - wu) * (256u32 - wv) * art[p00 + 3u64].to_u32()
+            let k01 = wu * (256u32 - wv) * art[p01 + 3u64].to_u32()
+            let k10 = (256u32 - wu) * wv * art[p10 + 3u64].to_u32()
+            let k11 = wu * wv * art[p11 + 3u64].to_u32()
+            let ks = (k00 + k01 + k10 + k11) >> 16u32
+            if ks == 0u32 { continue }
+            let q00 = k00 >> 16u32
+            let q01 = k01 >> 16u32
+            let q10 = k10 >> 16u32
+            let q11 = k11 >> 16u32
+            let q = q00 + q01 + q10 + q11
+            if q == 0u32 { continue }
+            let r = (art[p00].to_u32() * q00 + art[p01].to_u32() * q01 + art[p10].to_u32() * q10 + art[p11].to_u32() * q11) / q
+            let gr = (art[p00 + 1u64].to_u32() * q00 + art[p01 + 1u64].to_u32() * q01 + art[p10 + 1u64].to_u32() * q10 + art[p11 + 1u64].to_u32() * q11) / q
+            let b = (art[p00 + 2u64].to_u32() * q00 + art[p01 + 2u64].to_u32() * q01 + art[p10 + 2u64].to_u32() * q10 + art[p11 + 2u64].to_u32() * q11) / q
+            let a = ((ks + (ks >> 7u32)) * ra) >> 8u32
+            let i = row + px.to_u64()
+            if s.depth_test && z.len() == 518400u64 && z[i] >= s.depth_value { continue }
+            let mr = (r * tr) >> 8u32
+            let mg = (gr * tg) >> 8u32
+            let mb = (b * tb) >> 8u32
+            fb[i] = if s.add { plus(fb[i], mr, mg, mb, a) } else { mix(fb[i], mr, mg, mb, a) }
+        }
+    }
+}
+
+/// Frame `f` of a sheet of `cols` x `rows` frames: sets the texture rectangle.
+pub fn frame(art: [u8], s: Sprite, cols: i32, rows: i32, f: i32) -> Sprite {
+    let o = s
+    if !has(art, s.img) { return o }
+    let fw = img_w(art, s.img) / cols
+    let fh = img_h(art, s.img) / rows
+    let k = f % (cols * rows)
+    o.u0 = (k % cols) * fw
+    o.v0 = (k / cols) * fh
+    o.u1 = o.u0 + fw
+    o.v1 = o.v0 + fh
+    o
+}
+
+test "pixel ranges cover everything inside" {
+    for at in -40i32..40i32 {
+        for by in -7i32..8i32 {
+            let (lo, hi) = inside(at, by, 30, 25)
+            for k in 0i32..25i32 {
+                let v = at + k * by
+                if v >= 0 && v < 30 { assert(k >= lo && k < hi) }
+            }
+        }
+    }
+}
+
+test "a z3d sprite is hidden by a nearer depth-buffer sample" {
+    let art = Vec.new<u8>()
+    art.push_u32_le(0u32)              // magic
+    art.push_u32_le(1u32)              // one image
+    art.push_u32_le(0u32)              // placeholder header word
+    art.push_u32_le(1u32 | (1u32 << 16u32))  // 1x1
+    art.push_u32_le(24u32)             // pixels
+    art.push_u32_le(0u32)
+    art.push_u32_le(0xffffffffu32)
+    let fb = Vec.filled<u32>(518400u64, 0u32)
+    let z = Vec.filled<f32>(518400u64, 0.0f32)
+    let s = gh3.draw.sprite(art, 0u32, 640.0f32, 360.0f32)
+    s.w = 4.0f32
+    s.h = 4.0f32
+    s.depth_test = true
+    s.depth_value = 0.5f32
+    let i = 270u64 * 960u64 + 480u64
+    gh3.draw.draw_depth(mut fb, z, art, s)
+    assert fb[i] == 0xffffffffu32
+    // A 3D sample at depth 0.6 (distance 1/0.6) is nearer than the sprite's 0.5.
+    fb[i] = 0u32
+    z[i] = 0.6f32
+    gh3.draw.draw_depth(mut fb, z, art, s)
+    assert fb[i] == 0u32
+    // A farther sample (0.4) leaves the sprite visible.
+    z[i] = 0.4f32
+    gh3.draw.draw_depth(mut fb, z, art, s)
+    assert fb[i] == 0xffffffffu32
+    // A sprite without the hint ignores the depth buffer.
+    s.depth_test = false
+    s.depth_value = 0.5f32
+    z[i] = 1.0f32
+    fb[i] = 0u32
+    gh3.draw.draw_depth(mut fb, z, art, s)
+    assert fb[i] == 0xffffffffu32
+}

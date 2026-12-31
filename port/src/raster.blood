@@ -1,0 +1,2459 @@
+namespace gh3.raster
+
+// Software 3D pipeline: transform, clip, rasterize into caller-provided colour
+// and depth slices. No heap allocation. Conventions and formulas: docs/RASTER.md.
+
+/// Largest target width or height.
+pub const MAX_SIZE: i32 = 4096
+
+// Blend modes, the low four bits of State.flags: tools/build_stage.py BLEND.
+pub const SOURCE: u32 = 0
+pub const ALPHA: u32 = 1
+pub const ADD: u32 = 2
+pub const SUBTRACT: u32 = 3
+pub const DEST_ALPHA_ADD: u32 = 4
+pub const DEST_FIX: u32 = 5
+pub const LERP_FIX: u32 = 6
+
+// State.flags. Up to TCC these are the leaf flags of tools/build_stage.py.
+pub const CLAMP_U: u32 = 16
+pub const CLAMP_V: u32 = 32
+pub const ALPHA_TEST: u32 = 64
+pub const NO_ZTEST: u32 = 128
+/// Ignored here: the caller picks `billboard`.
+pub const BILLBOARD: u32 = 256
+/// Take alpha from the texture as well as the vertex.
+pub const TCC: u32 = 512
+pub const BILINEAR: u32 = 4096
+pub const NO_ZWRITE: u32 = 8192
+/// Interpolate colour linearly on screen, as the PS2 GS does.
+pub const AFFINE_COLOUR: u32 = 16384
+
+// State.cull. Front faces are counter-clockwise as seen on screen.
+pub const CULL_NONE: u32 = 0
+pub const CULL_BACK: u32 = 1
+pub const CULL_FRONT: u32 = 2
+
+/// 1.0 in every channel of a vertex colour or tint.
+pub const WHITE: u32 = 0x80808080
+
+/// Clip x and y to this many times w, so screen coordinates stay small.
+const GUARD: f32 = 2.0
+
+/// Where to draw. The colour and depth slices hold rows y0..y1 of an image
+/// `width` pixels wide; vx, vy, vw, vh is the viewport in image pixels.
+@derive(Copy)
+pub struct Target {
+    pub width: i32,
+    pub height: i32,
+    pub y0: i32,
+    pub y1: i32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vw: f32,
+    pub vh: f32,
+    /// Smallest w kept (the near plane); must be above 0.
+    pub near: f32,
+}
+
+@derive(Copy)
+pub struct State {
+    pub flags: u32,
+    /// Alpha test: keep pixels with alpha >= aref (128 = 1.0).
+    pub aref: u32,
+    /// Constant of DEST_FIX and LERP_FIX (128 = 1.0).
+    pub fix: u32,
+    pub cull: u32,
+    /// Multiplies every vertex colour; WHITE leaves it alone.
+    pub tint: u32,
+}
+
+/// A texture inside a byte slice: RGBA texels, or one index byte per texel and
+/// 256 RGBA palette entries. Alpha 255 is opaque. w == 0 means untextured.
+@derive(Copy)
+pub struct Texture {
+    pub w: u32,
+    pub h: u32,
+    pub at: u64,
+    pub palette: u64,
+    pub indexed: bool,
+}
+
+/// A model-space vertex. rgba has red in the low byte.
+@derive(Copy)
+pub struct Vertex {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub u: f32,
+    pub v: f32,
+    pub rgba: u32,
+}
+
+/// A clip-space vertex: visible when -w <= x, y <= w and w >= near.
+@repr(C) @derive(Copy)
+pub struct ClipVertex {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub u: f32,
+    pub v: f32,
+    pub rgba: u32,
+}
+
+/// Row-major, applied to column vectors.
+@derive(Copy)
+pub struct Mat4 {
+    pub m: [f32; 16],
+}
+
+pub fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    (r & 255u32) | ((g & 255u32) << 8u32) | ((b & 255u32) << 16u32) | ((a & 255u32) << 24u32)
+}
+
+pub fn target(width: i32, height: i32) -> Target {
+    Target {
+        width: width, height: height, y0: 0, y1: height,
+        vx: 0.0, vy: 0.0, vw: width.to_f32(), vh: height.to_f32(), near: 0.1,
+    }
+}
+
+pub fn state() -> State {
+    State { flags: TCC, aref: 0, fix: 128, cull: CULL_NONE, tint: WHITE }
+}
+
+/// State from the flags and reference word of a stage leaf.
+pub fn leaf_state(flags: u32, reference: u32) -> State {
+    State { flags: flags, aref: reference & 255u32, fix: (reference >> 8u32) & 255u32, cull: CULL_NONE, tint: WHITE }
+}
+
+pub fn untextured() -> Texture {
+    Texture { w: 0, h: 0, at: 0, palette: 0, indexed: false }
+}
+
+pub fn texture_rgba(w: u32, h: u32, at: u64) -> Texture {
+    Texture { w: w, h: h, at: at, palette: 0, indexed: false }
+}
+
+pub fn texture_indexed(w: u32, h: u32, at: u64, palette: u64) -> Texture {
+    Texture { w: w, h: h, at: at, palette: palette, indexed: true }
+}
+
+pub fn clear(mut fb: [u32], colour: u32) {
+    for i in 0..fb.len() { fb[i] = colour }
+}
+
+/// Depth holds 1/w: larger is nearer and 0 is infinitely far.
+pub fn clear_depth(mut z: [f32]) {
+    for i in 0..z.len() { z[i] = 0.0 }
+}
+
+pub fn identity() -> Mat4 {
+    let m: [f32; 16] = [0.0; 16]
+    m[0u64] = 1.0
+    m[5u64] = 1.0
+    m[10u64] = 1.0
+    m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+pub fn translate(x: f32, y: f32, z: f32) -> Mat4 {
+    let o = identity()
+    o.m[3u64] = x
+    o.m[7u64] = y
+    o.m[11u64] = z
+    o
+}
+
+/// The product a * b: b is applied first.
+pub fn mul(a: Mat4, b: Mat4) -> Mat4 {
+    let m: [f32; 16] = [0.0; 16]
+    for r in 0u64..4u64 {
+        for c in 0u64..4u64 {
+            m[r * 4u64 + c] = a.m[r * 4u64] * b.m[c] + a.m[r * 4u64 + 1u64] * b.m[4u64 + c] + a.m[r * 4u64 + 2u64] * b.m[8u64 + c] + a.m[r * 4u64 + 3u64] * b.m[12u64 + c]
+        }
+    }
+    Mat4 { m: m }
+}
+
+/// Right-handed view space looking down -z; w is the distance along the view.
+/// `fov_y` is the whole vertical angle in radians, `aspect` width over height.
+pub fn perspective(fov_y: f32, aspect: f32, near: f32) -> Mat4 {
+    let f = 1.0 / std.f32.tan(fov_y * 0.5)
+    let m: [f32; 16] = [0.0; 16]
+    m[0u64] = f / aspect
+    m[5u64] = f
+    m[10u64] = -1.0
+    m[11u64] = -2.0 * near
+    m[14u64] = -1.0
+    Mat4 { m: m }
+}
+
+@inline
+fn row(m: Mat4, r: u64, x: f32, y: f32, z: f32) -> f32 {
+    m.m[r * 4u64] * x + m.m[r * 4u64 + 1u64] * y + m.m[r * 4u64 + 2u64] * z + m.m[r * 4u64 + 3u64]
+}
+
+pub fn transform(m: Mat4, v: Vertex) -> ClipVertex {
+    ClipVertex {
+        x: row(m, 0, v.x, v.y, v.z), y: row(m, 1, v.x, v.y, v.z), w: row(m, 3, v.x, v.y, v.z),
+        u: v.u, v: v.v, rgba: v.rgba,
+    }
+}
+
+/// Transform `verts` into the start of `out`, which must be at least as long.
+pub fn transform_all(m: Mat4, verts: [Vertex], mut out: [ClipVertex]) {
+    for i in 0..verts.len() { out[i] = transform(m, verts[i]) }
+}
+
+/// Draw the triangles named by each three of `indices`. Returns how many
+/// reached the screen area (not culled, clipped away or empty).
+pub fn indexed(t: Target, mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], verts: [ClipVertex], indices: [u16]) -> u32 {
+    let drawn = 0u32
+    for k in 0u64..indices.len() / 3u64 {
+        let a = verts[indices[k * 3u64].to_u64()]
+        let b = verts[indices[k * 3u64 + 1u64].to_u64()]
+        let c = verts[indices[k * 3u64 + 2u64].to_u64()]
+        if triangle(t, mut fb, mut z, s, tex, data, a, b, c) { drawn += 1u32 }
+    }
+    drawn
+}
+
+/// A camera-facing quad. The x and y of each corner are offsets to the right
+/// and up of the pivot in view space; z is ignored. Triangles 0-1-2 and 1-3-2.
+pub fn billboard(t: Target, mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], view: Mat4, projection: Mat4, pivot: [f32; 3], corners: [Vertex; 4]) -> u32 {
+    let px = row(view, 0, pivot[0u64], pivot[1u64], pivot[2u64])
+    let py = row(view, 1, pivot[0u64], pivot[1u64], pivot[2u64])
+    let pz = row(view, 2, pivot[0u64], pivot[1u64], pivot[2u64])
+    let blank = ClipVertex { x: 0.0, y: 0.0, w: 0.0, u: 0.0, v: 0.0, rgba: 0 }
+    let out: [ClipVertex; 4] = [blank; 4]
+    for i in 0u64..4u64 {
+        let c = corners[i]
+        out[i] = transform(projection, Vertex { x: px + c.x, y: py + c.y, z: pz, u: c.u, v: c.v, rgba: c.rgba })
+    }
+    let flat = s
+    flat.cull = CULL_NONE
+    let drawn = 0u32
+    if triangle(t, mut fb, mut z, flat, tex, data, out[0u64], out[1u64], out[2u64]) { drawn += 1u32 }
+    if triangle(t, mut fb, mut z, flat, tex, data, out[1u64], out[3u64], out[2u64]) { drawn += 1u32 }
+    drawn
+}
+
+/// A camera-facing disc at `pivot`: `colour` in the middle fading to nothing
+/// (alpha 0) at `radius`.
+pub fn glow(t: Target, mut fb: [u32], mut z: [f32], s: State, data: [u8], view: Mat4, projection: Mat4,
+            pivot: [f32; 3], radius: f32, colour: u32) -> u32 {
+    let px = row(view, 0, pivot[0u64], pivot[1u64], pivot[2u64])
+    let py = row(view, 1, pivot[0u64], pivot[1u64], pivot[2u64])
+    let pz = row(view, 2, pivot[0u64], pivot[1u64], pivot[2u64])
+    let centre = transform(projection, Vertex { x: px, y: py, z: pz, u: 0.0, v: 0.0, rgba: colour })
+    let edge = colour & 0x00ffffffu32
+    let blank = ClipVertex { x: 0.0, y: 0.0, w: 0.0, u: 0.0, v: 0.0, rgba: 0 }
+    let ring: [ClipVertex; 8] = [blank; 8]
+    for k in 0u64..8u64 {
+        let a = k.to_u32().to_f32() * std.f32.PI / 4.0f32
+        ring[k] = transform(projection, Vertex { x: px + radius * std.f32.cos(a), y: py + radius * std.f32.sin(a),
+            z: pz, u: 0.0, v: 0.0, rgba: edge })
+    }
+    let flat = s
+    flat.cull = CULL_NONE
+    let tex = untextured()
+    let drawn = 0u32
+    for k in 0u64..8u64 {
+        if triangle(t, mut fb, mut z, flat, tex, data, centre, ring[k], ring[(k + 1u64) % 8u64]) { drawn += 1u32 }
+    }
+    drawn
+}
+
+// ---- clipping ----
+
+/// x, y, w, u, v, red, green, blue, alpha.
+@derive(Copy)
+struct Point {
+    q: [f32; 9],
+}
+
+@inline
+fn channel(c: u32, tint: u32, shift: u32) -> f32 {
+    let v = (((c >> shift) & 255u32) * ((tint >> shift) & 255u32)) >> 7u32
+    if v > 255u32 { 255.0 } else { v.to_f32() }
+}
+
+fn point(v: ClipVertex, tint: u32) -> Point {
+    Point { q: [v.x, v.y, v.w, v.u, v.v, channel(v.rgba, tint, 0), channel(v.rgba, tint, 8), channel(v.rgba, tint, 16), channel(v.rgba, tint, 24)] }
+}
+
+fn finite(p: Point) -> bool {
+    std.f32.is_finite(p.q[0u64]) && std.f32.is_finite(p.q[1u64]) && std.f32.is_finite(p.q[2u64]) && std.f32.is_finite(p.q[3u64]) && std.f32.is_finite(p.q[4u64])
+}
+
+/// Signed distance inside clip plane `plane`: near, left, right, bottom, top.
+@inline
+fn distance(p: Point, plane: u32, near: f32) -> f32 {
+    let w = p.q[2u64]
+    if plane == 0u32 { w - near }
+    else if plane == 1u32 { GUARD * w + p.q[0u64] }
+    else if plane == 2u32 { GUARD * w - p.q[0u64] }
+    else if plane == 3u32 { GUARD * w + p.q[1u64] }
+    else { GUARD * w - p.q[1u64] }
+}
+
+/// One bit per plane the point is outside of.
+fn outcode(p: Point, near: f32) -> u32 {
+    let code = 0u32
+    for plane in 0u32..5u32 {
+        if distance(p, plane, near) < 0.0 { code = code | (1u32 << plane) }
+    }
+    code
+}
+
+/// Clip and draw one clip-space triangle. True if it was not culled, has an
+/// area and its box reaches the drawing area (it may still cover no pixel).
+pub fn triangle(t: Target, mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], a: ClipVertex, b: ClipVertex, c: ClipVertex) -> bool {
+    let pa = point(a, s.tint)
+    let pb = point(b, s.tint)
+    let pc = point(c, s.tint)
+    if !finite(pa) || !finite(pb) || !finite(pc) { return false }
+    let oa = outcode(pa, t.near)
+    let ob = outcode(pb, t.near)
+    let oc = outcode(pc, t.near)
+    if (oa & ob & oc) != 0u32 { return false }
+    if (oa | ob | oc) == 0u32 {
+        return raster(t, mut fb, mut z, s, tex, data, pa, pb, pc)
+    }
+    // Sutherland-Hodgman: each plane adds at most one corner to the three.
+    let poly: [Point; 9] = [pa; 9]
+    poly[1u64] = pb
+    poly[2u64] = pc
+    let n = 3u64
+    let next: [Point; 9] = [pa; 9]
+    for plane in 0u32..5u32 {
+        if ((oa | ob | oc) & (1u32 << plane)) == 0u32 { continue }
+        let m = 0u64
+        for i in 0u64..n {
+            let p = poly[i]
+            let q = poly[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+            let dp = distance(p, plane, t.near)
+            let dq = distance(q, plane, t.near)
+            if dp >= 0.0 {
+                next[m] = p
+                m += 1u64
+            }
+            if (dp >= 0.0) != (dq >= 0.0) {
+                // Always from the inside end, so neighbours get the same point.
+                next[m] = if dp >= 0.0 { between(p, q, dp / (dp - dq)) } else { between(q, p, dq / (dq - dp)) }
+                m += 1u64
+            }
+        }
+        n = m
+        if n < 3u64 { return false }
+        for i in 0u64..n { poly[i] = next[i] }
+    }
+    let any = false
+    for i in 1u64..n - 1u64 {
+        if raster(t, mut fb, mut z, s, tex, data, poly[0u64], poly[i], poly[i + 1u64]) { any = true }
+    }
+    any
+}
+
+fn between(a: Point, b: Point, k: f32) -> Point {
+    let o = a
+    for i in 0u64..9u64 { o.q[i] = a.q[i] + (b.q[i] - a.q[i]) * k }
+    o
+}
+
+// ---- rasterization ----
+
+/// A projected corner: position in 1/16 pixels and the values that are linear
+/// on screen: 1/w, u/w, v/w, then colour over w (or colour, if affine).
+@derive(Copy)
+struct Corner {
+    x: i64,
+    y: i64,
+    q: [f32; 7],
+}
+
+fn project(t: Target, p: Point, affine: bool) -> Corner {
+    let iw = 1.0 / p.q[2u64]
+    let sx = t.vx + (p.q[0u64] * iw * 0.5 + 0.5) * t.vw
+    let sy = t.vy + (0.5 - p.q[1u64] * iw * 0.5) * t.vh
+    let k = if affine { 1.0 } else { iw }
+    Corner {
+        x: std.f32.floor(sx * 16.0 + 0.5).to_i64(),
+        y: std.f32.floor(sy * 16.0 + 0.5).to_i64(),
+        q: [iw, p.q[3u64] * iw, p.q[4u64] * iw, p.q[5u64] * k, p.q[6u64] * k, p.q[7u64] * k, p.q[8u64] * k],
+    }
+}
+
+/// Values of one edge: inside is e >= 0 at pixel centres.
+@derive(Copy)
+struct Edge {
+    /// At the centre of pixel (0, 0), with the fill rule's bias.
+    at: i64,
+    step_x: i64,
+    step_y: i64,
+}
+
+/// The edge a -> b of a triangle that runs clockwise on screen. A pixel centre
+/// exactly on it belongs to the triangle only for top and left edges.
+fn edge(a: Corner, b: Corner) -> Edge {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let top_left = dy < 0i64 || (dy == 0i64 && dx > 0i64)
+    let bias: i64 = if top_left { 0 } else { -1 }
+    Edge { at: dx * (8i64 - a.y) - dy * (8i64 - a.x) + bias, step_x: -dy * 16i64, step_y: dx * 16i64 }
+}
+
+/// Narrow lo..hi to the k for which e + k * step >= 0.
+@inline(always)
+fn span(e: i64, step: i64, lo: i64, hi: i64) -> (i64, i64) {
+    if step > 0i64 {
+        if e >= 0i64 { return (lo, hi) }
+        let k = (step - 1i64 - e) / step
+        (if k > lo { k } else { lo }, hi)
+    } else if step < 0i64 {
+        if e < 0i64 { return (lo, lo) }
+        let k = e / -step + 1i64
+        (lo, if k < hi { k } else { hi })
+    } else {
+        if e < 0i64 { (lo, lo) } else { (lo, hi) }
+    }
+}
+fn min3(a: i64, b: i64, c: i64) -> i64 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+fn max3(a: i64, b: i64, c: i64) -> i64 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+fn raster(t: Target, mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], pa: Point, pb: Point, pc: Point) -> bool {
+    let affine = (s.flags & AFFINE_COLOUR) != 0u32
+    let a = project(t, pa, affine)
+    let b = project(t, pb, affine)
+    let c = project(t, pc, affine)
+    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    if area == 0i64 { return false }
+    // With y down, a positive area is clockwise as seen: a back face.
+    if area > 0i64 {
+        if s.cull == CULL_BACK { return false }
+        if fast_fill(t, mut fb, mut z, s, tex, data, a, b, c, area) { return true }
+        if fast_clamp(t, mut fb, mut z, s, tex, data, a, b, c, area) { return true }
+        fill(t, mut fb, mut z, s, tex, data, a, b, c, area)
+    } else {
+        if s.cull == CULL_FRONT { return false }
+        if fast_fill(t, mut fb, mut z, s, tex, data, a, c, b, -area) { return true }
+        if fast_clamp(t, mut fb, mut z, s, tex, data, a, c, b, -area) { return true }
+        fill(t, mut fb, mut z, s, tex, data, a, c, b, -area)
+    }
+}
+
+// ---- fast paths ----
+
+/// Common opaque textured triangles (all stage leaves and the band): affine
+/// vertex colour, nearest texture, depth test and write, SOURCE blend. The
+/// generic `fill` stays exact for everything else. Arithmetic wraps here: valid
+/// screen coordinates and power-of-two texture sizes cannot overflow.
+@derive(Copy)
+struct FastTex {
+    indexed: bool,
+    wm: u32,
+    hm: u32,
+    wf: f32,
+    hf: f32,
+    twf: u32,
+    tmin: u32,
+}
+
+@inline(always)
+@overflow(wrap)
+fn sample_fast(pixels: [u8], pal: [u8], tx: FastTex, px: u32, py: u32) -> u32 {
+    let ti = py * tx.twf + px
+    if tx.indexed {
+        std.bytes.load_u32_le(pal, pixels[ti.to_u64()].to_u64() * 4u64)
+    } else {
+        std.bytes.load_u32_le(pixels, ti.to_u64() * 4u64)
+    }
+}
+
+@inline(always)
+fn fetch_fast(pixels: [u8], pal: [u8], tx: FastTex, u: f32, v: f32) -> u32 {
+    let px = (std.f32.floor(u * tx.wf)).to_i32().to_u32() & tx.wm
+    let py = (std.f32.floor(v * tx.hf)).to_i32().to_u32() & tx.hm
+    sample_fast(pixels, pal, tx, px, py)
+}
+
+// Vector setup shared by the four-pixel loops. Each helper spells its own
+// vectors so the compiler keeps them in registers; the lane loop then tests
+// depth/alpha and gathers texels one pixel at a time. Every lane performs the
+// same IEEE operations in the same order as the scalar tail, so pixels match.
+@inline(always)
+@overflow(wrap)
+fn row_src_white_clean(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 3], dx: [f32; 3], k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        fbs[jj] = 0xff000000u32 | (texel & 0x00ffffffu32)
+                        zs[jj] = depth
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let iw = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * iw
+            let v = (st[2u64] + dx[2u64] * fk) * iw
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            fbs[j] = 0xff000000u32 | (texel & 0x00ffffffu32)
+            zs[j] = depth
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_src_white_atest(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 3], dx: [f32; 3], k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        if (texel >> 24u32) >= tx.tmin {
+                            fbs[jj] = 0xff000000u32 | (texel & 0x00ffffffu32)
+                            zs[jj] = depth
+                        }
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let iw = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * iw
+            let v = (st[2u64] + dx[2u64] * fk) * iw
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            if (texel >> 24u32) >= tx.tmin {
+                fbs[j] = 0xff000000u32 | (texel & 0x00ffffffu32)
+                zs[j] = depth
+            }
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_src_flat_clean(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 3], dx: [f32; 3], fr: u32, fg: u32, fb0: u32, k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        let cr = ((texel & 255u32) * fr) >> 7u32
+                        let cg = (((texel >> 8u32) & 255u32) * fg) >> 7u32
+                        let cb = (((texel >> 16u32) & 255u32) * fb0) >> 7u32
+                        fbs[jj] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                        zs[jj] = depth
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            let cr = ((texel & 255u32) * fr) >> 7u32
+            let cg = (((texel >> 8u32) & 255u32) * fg) >> 7u32
+            let cb = (((texel >> 16u32) & 255u32) * fb0) >> 7u32
+            fbs[j] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+            zs[j] = depth
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_src_flat_atest(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 3], dx: [f32; 3], fr: u32, fg: u32, fb0: u32, k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        if (texel >> 24u32) >= tx.tmin {
+                            let cr = ((texel & 255u32) * fr) >> 7u32
+                            let cg = (((texel >> 8u32) & 255u32) * fg) >> 7u32
+                            let cb = (((texel >> 16u32) & 255u32) * fb0) >> 7u32
+                            fbs[jj] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                            zs[jj] = depth
+                        }
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            if (texel >> 24u32) >= tx.tmin {
+                let cr = ((texel & 255u32) * fr) >> 7u32
+                let cg = (((texel >> 8u32) & 255u32) * fg) >> 7u32
+                let cb = (((texel >> 16u32) & 255u32) * fb0) >> 7u32
+                fbs[j] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                zs[j] = depth
+            }
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_src_grad_clean(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 6], dx: [f32; 6], k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let dx3 = std.simd.f32x4.splat(dx[3u64])
+        let dx4 = std.simd.f32x4.splat(dx[4u64])
+        let dx5 = std.simd.f32x4.splat(dx[5u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let st3 = std.simd.f32x4.splat(st[3u64])
+        let st4 = std.simd.f32x4.splat(st[4u64])
+        let st5 = std.simd.f32x4.splat(st[5u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+                let half = std.simd.f32x4.splat(0.5)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let r4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx3, fk4), st3), half)
+                let g4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx4, fk4), st4), half)
+                let b4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx5, fk4), st5), half)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                let ra = std.simd.f32x4.to_array(r4)
+                let ga = std.simd.f32x4.to_array(g4)
+                let ba = std.simd.f32x4.to_array(b4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        let cr = ((texel & 255u32) * ra[l].to_i32().to_u32()) >> 7u32
+                        let cg = (((texel >> 8u32) & 255u32) * ga[l].to_i32().to_u32()) >> 7u32
+                        let cb = (((texel >> 16u32) & 255u32) * ba[l].to_i32().to_u32()) >> 7u32
+                        fbs[jj] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                        zs[jj] = depth
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            let r = (st[3u64] + dx[3u64] * fk + 0.5).to_i32().to_u32()
+            let g = (st[4u64] + dx[4u64] * fk + 0.5).to_i32().to_u32()
+            let bl = (st[5u64] + dx[5u64] * fk + 0.5).to_i32().to_u32()
+            let cr = ((texel & 255u32) * r) >> 7u32
+            let cg = (((texel >> 8u32) & 255u32) * g) >> 7u32
+            let cb = (((texel >> 16u32) & 255u32) * bl) >> 7u32
+            fbs[j] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+            zs[j] = depth
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_src_grad_atest(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 6], dx: [f32; 6], k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let dx3 = std.simd.f32x4.splat(dx[3u64])
+        let dx4 = std.simd.f32x4.splat(dx[4u64])
+        let dx5 = std.simd.f32x4.splat(dx[5u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let st3 = std.simd.f32x4.splat(st[3u64])
+        let st4 = std.simd.f32x4.splat(st[4u64])
+        let st5 = std.simd.f32x4.splat(st[5u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+                let half = std.simd.f32x4.splat(0.5)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let r4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx3, fk4), st3), half)
+                let g4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx4, fk4), st4), half)
+                let b4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx5, fk4), st5), half)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                let ra = std.simd.f32x4.to_array(r4)
+                let ga = std.simd.f32x4.to_array(g4)
+                let ba = std.simd.f32x4.to_array(b4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        if (texel >> 24u32) >= tx.tmin {
+                            let cr = ((texel & 255u32) * ra[l].to_i32().to_u32()) >> 7u32
+                            let cg = (((texel >> 8u32) & 255u32) * ga[l].to_i32().to_u32()) >> 7u32
+                            let cb = (((texel >> 16u32) & 255u32) * ba[l].to_i32().to_u32()) >> 7u32
+                            fbs[jj] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                            zs[jj] = depth
+                        }
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            if (texel >> 24u32) >= tx.tmin {
+                let r = (st[3u64] + dx[3u64] * fk + 0.5).to_i32().to_u32()
+                let g = (st[4u64] + dx[4u64] * fk + 0.5).to_i32().to_u32()
+                let bl = (st[5u64] + dx[5u64] * fk + 0.5).to_i32().to_u32()
+                let cr = ((texel & 255u32) * r) >> 7u32
+                let cg = (((texel >> 8u32) & 255u32) * g) >> 7u32
+                let cb = (((texel >> 16u32) & 255u32) * bl) >> 7u32
+                fbs[j] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                zs[j] = depth
+            }
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_alpha_flat(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 3], dx: [f32; 3], fr: u32, fg: u32, fb0: u32, k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        let ta = texel >> 24u32
+                        if ta >= tx.tmin {
+                            let ai = ((ta + 1u32) >> 1u32).to_i32()
+                            let cr = (((texel & 255u32) * fr) >> 7u32).to_i32()
+                            let cg = ((((texel >> 8u32) & 255u32) * fg) >> 7u32).to_i32()
+                            let cb = ((((texel >> 16u32) & 255u32) * fb0) >> 7u32).to_i32()
+                            let dst = fbs[jj]
+                            let dr = (dst & 255u32).to_i32()
+                            let dg = ((dst >> 8u32) & 255u32).to_i32()
+                            let db = ((dst >> 16u32) & 255u32).to_i32()
+                            let or = (((cr - dr) * ai) >> 7i32) + dr
+                            let og = (((cg - dg) * ai) >> 7i32) + dg
+                            let ob = (((cb - db) * ai) >> 7i32) + db
+                            fbs[jj] = 0xff000000u32 | ((ob.to_u32() & 255u32) << 16u32) | ((og.to_u32() & 255u32) << 8u32) | (or.to_u32() & 255u32)
+                        }
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            let ta = texel >> 24u32
+            if ta >= tx.tmin {
+                let ai = ((ta + 1u32) >> 1u32).to_i32()
+                let cr = (((texel & 255u32) * fr) >> 7u32).to_i32()
+                let cg = ((((texel >> 8u32) & 255u32) * fg) >> 7u32).to_i32()
+                let cb = ((((texel >> 16u32) & 255u32) * fb0) >> 7u32).to_i32()
+                let dst = fbs[j]
+                let dr = (dst & 255u32).to_i32()
+                let dg = ((dst >> 8u32) & 255u32).to_i32()
+                let db = ((dst >> 16u32) & 255u32).to_i32()
+                let or = (((cr - dr) * ai) >> 7i32) + dr
+                let og = (((cg - dg) * ai) >> 7i32) + dg
+                let ob = (((cb - db) * ai) >> 7i32) + db
+                fbs[j] = 0xff000000u32 | ((ob.to_u32() & 255u32) << 16u32) | ((og.to_u32() & 255u32) << 8u32) | (or.to_u32() & 255u32)
+            }
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn row_alpha_grad(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 6], dx: [f32; 6], k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let dx3 = std.simd.f32x4.splat(dx[3u64])
+        let dx4 = std.simd.f32x4.splat(dx[4u64])
+        let dx5 = std.simd.f32x4.splat(dx[5u64])
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let st3 = std.simd.f32x4.splat(st[3u64])
+        let st4 = std.simd.f32x4.splat(st[4u64])
+        let st5 = std.simd.f32x4.splat(st[5u64])
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+                let half = std.simd.f32x4.splat(0.5)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let r4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx3, fk4), st3), half)
+                let g4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx4, fk4), st4), half)
+                let b4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx5, fk4), st5), half)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                let ra = std.simd.f32x4.to_array(r4)
+                let ga = std.simd.f32x4.to_array(g4)
+                let ba = std.simd.f32x4.to_array(b4)
+                for l in 0u64..4u64 {
+                    let jj = j + l
+                    let depth = da[l]
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        let ta = texel >> 24u32
+                        if ta >= tx.tmin {
+                            let ai = ((ta + 1u32) >> 1u32).to_i32()
+                            let cr = (((texel & 255u32) * ra[l].to_i32().to_u32()) >> 7u32).to_i32()
+                            let cg = ((((texel >> 8u32) & 255u32) * ga[l].to_i32().to_u32()) >> 7u32).to_i32()
+                            let cb = ((((texel >> 16u32) & 255u32) * ba[l].to_i32().to_u32()) >> 7u32).to_i32()
+                            let dst = fbs[jj]
+                            let dr = (dst & 255u32).to_i32()
+                            let dg = ((dst >> 8u32) & 255u32).to_i32()
+                            let db = ((dst >> 16u32) & 255u32).to_i32()
+                            let or = (((cr - dr) * ai) >> 7i32) + dr
+                            let og = (((cg - dg) * ai) >> 7i32) + dg
+                            let ob = (((cb - db) * ai) >> 7i32) + db
+                            fbs[jj] = 0xff000000u32 | ((ob.to_u32() & 255u32) << 16u32) | ((og.to_u32() & 255u32) << 8u32) | (or.to_u32() & 255u32)
+                        }
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            let ta = texel >> 24u32
+            if ta >= tx.tmin {
+                let ai = ((ta + 1u32) >> 1u32).to_i32()
+                let r = (st[3u64] + dx[3u64] * fk + 0.5).to_i32().to_u32()
+                let g = (st[4u64] + dx[4u64] * fk + 0.5).to_i32().to_u32()
+                let bl = (st[5u64] + dx[5u64] * fk + 0.5).to_i32().to_u32()
+                let cr = (((texel & 255u32) * r) >> 7u32).to_i32()
+                let cg = ((((texel >> 8u32) & 255u32) * g) >> 7u32).to_i32()
+                let cb = ((((texel >> 16u32) & 255u32) * bl) >> 7u32).to_i32()
+                let dst = fbs[j]
+                let dr = (dst & 255u32).to_i32()
+                let dg = ((dst >> 8u32) & 255u32).to_i32()
+                let db = ((dst >> 16u32) & 255u32).to_i32()
+                let or = (((cr - dr) * ai) >> 7i32) + dr
+                let og = (((cg - dg) * ai) >> 7i32) + dg
+                let ob = (((cb - db) * ai) >> 7i32) + db
+                fbs[j] = 0xff000000u32 | ((ob.to_u32() & 255u32) << 16u32) | ((og.to_u32() & 255u32) << 8u32) | (or.to_u32() & 255u32)
+            }
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}@inline(always)
+@overflow(wrap)
+fn row_alpha_grad_va(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 6], dx: [f32; 6], st6: f32, dx6: f32, aref: u32, k0: i64) {
+    let n = fbs.len()
+    let j = 0u64
+    let fk = k0.to_f32()
+    if n >= 16u64 {
+        let dx0 = std.simd.f32x4.splat(dx[0u64])
+        let dx1 = std.simd.f32x4.splat(dx[1u64])
+        let dx2 = std.simd.f32x4.splat(dx[2u64])
+        let dx3 = std.simd.f32x4.splat(dx[3u64])
+        let dx4 = std.simd.f32x4.splat(dx[4u64])
+        let dx5 = std.simd.f32x4.splat(dx[5u64])
+        let dx6v = std.simd.f32x4.splat(dx6)
+        let st0 = std.simd.f32x4.splat(st[0u64])
+        let st1 = std.simd.f32x4.splat(st[1u64])
+        let st2 = std.simd.f32x4.splat(st[2u64])
+        let st3 = std.simd.f32x4.splat(st[3u64])
+        let st4 = std.simd.f32x4.splat(st[4u64])
+        let st5 = std.simd.f32x4.splat(st[5u64])
+        let st6v = std.simd.f32x4.splat(st6)
+        let ones = std.simd.f32x4.splat(1.0)
+        let step4 = std.simd.f32x4.splat(4.0)
+        let half = std.simd.f32x4.splat(0.5)
+        let fk4 = std.simd.f32x4.add(std.simd.f32x4.splat(fk), std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]))
+        while j + 4u64 <= n {
+            let d4 = std.simd.f32x4.add(std.simd.f32x4.mul(dx0, fk4), st0)
+            let z4 = std.simd.f32x4.load_slice(zs, j)
+            let mask = std.simd.boolx4.bitmask(d4 >= z4)
+            if mask != 0u32 {
+                let w4 = std.simd.f32x4.div(ones, d4)
+                let u4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx1, fk4), st1), w4)
+                let v4 = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(dx2, fk4), st2), w4)
+                let r4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx3, fk4), st3), half)
+                let g4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx4, fk4), st4), half)
+                let b4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx5, fk4), st5), half)
+                let a4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(dx6v, fk4), st6v), half)
+                let da = std.simd.f32x4.to_array(d4)
+                let ua = std.simd.f32x4.to_array(u4)
+                let va = std.simd.f32x4.to_array(v4)
+                let ra = std.simd.f32x4.to_array(r4)
+                let ga = std.simd.f32x4.to_array(g4)
+                let ba = std.simd.f32x4.to_array(b4)
+                let aa = std.simd.f32x4.to_array(a4)
+                for l in 0u64..4u64 {
+                    if ((mask >> l.to_u32()) & 1u32) != 0u32 {
+                        let jj = j + l
+                        let depth = da[l]
+                        let px = (std.f32.floor(ua[l] * tx.wf)).to_i32().to_u32() & tx.wm
+                        let py = (std.f32.floor(va[l] * tx.hf)).to_i32().to_u32() & tx.hm
+                        let texel = sample_fast(pixels, pal, tx, px, py)
+                        let ta = texel >> 24u32
+                        let ai = ((((ta + 1u32) >> 1u32) * aa[l].to_i32().to_u32()) >> 7u32).to_i32()
+                        if ai >= aref.to_i32() {
+                            let cr = (((texel & 255u32) * ra[l].to_i32().to_u32()) >> 7u32).to_i32()
+                            let cg = ((((texel >> 8u32) & 255u32) * ga[l].to_i32().to_u32()) >> 7u32).to_i32()
+                            let cb = ((((texel >> 16u32) & 255u32) * ba[l].to_i32().to_u32()) >> 7u32).to_i32()
+                            let dst = fbs[jj]
+                            let dr = (dst & 255u32).to_i32()
+                            let dg = ((dst >> 8u32) & 255u32).to_i32()
+                            let db = ((dst >> 16u32) & 255u32).to_i32()
+                            let or = (((cr - dr) * ai) >> 7i32) + dr
+                            let og = (((cg - dg) * ai) >> 7i32) + dg
+                            let ob = (((cb - db) * ai) >> 7i32) + db
+                            fbs[jj] = 0xff000000u32 | ((ob.to_u32() & 255u32) << 16u32) | ((og.to_u32() & 255u32) << 8u32) | (or.to_u32() & 255u32)
+                        }
+                    }
+                }
+            }
+            j += 4u64
+            fk4 = std.simd.f32x4.add(fk4, step4)
+            fk += 4.0
+        }
+    }
+    while j < n {
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth >= zs[j] {
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let texel = fetch_fast(pixels, pal, tx, u, v)
+            let ta = texel >> 24u32
+            let av = (st6 + dx6 * fk + 0.5).to_i32().to_u32()
+            let ai = ((((ta + 1u32) >> 1u32) * av) >> 7u32).to_i32()
+            if ai >= aref.to_i32() {
+                let r = (st[3u64] + dx[3u64] * fk + 0.5).to_i32().to_u32()
+                let g = (st[4u64] + dx[4u64] * fk + 0.5).to_i32().to_u32()
+                let bl = (st[5u64] + dx[5u64] * fk + 0.5).to_i32().to_u32()
+                let cr = (((texel & 255u32) * r) >> 7u32).to_i32()
+                let cg = ((((texel >> 8u32) & 255u32) * g) >> 7u32).to_i32()
+                let cb = ((((texel >> 16u32) & 255u32) * bl) >> 7u32).to_i32()
+                let dst = fbs[j]
+                let dr = (dst & 255u32).to_i32()
+                let dg = ((dst >> 8u32) & 255u32).to_i32()
+                let db = ((dst >> 16u32) & 255u32).to_i32()
+                let or = (((cr - dr) * ai) >> 7i32) + dr
+                let og = (((cg - dg) * ai) >> 7i32) + dg
+                let ob = (((cb - db) * ai) >> 7i32) + db
+                fbs[j] = 0xff000000u32 | ((ob.to_u32() & 255u32) << 16u32) | ((og.to_u32() & 255u32) << 8u32) | (or.to_u32() & 255u32)
+            }
+        }
+        j += 1u64
+        fk += 1.0
+    }
+}
+
+// Clamp-mode fast path: the same common stage shapes as `fast_fill`, but with
+// texture clamp sampling. Kept separate (scalar, one branch per axis) so the
+// repeat path stays lean; clamped leaves are few but can cover the screen.
+@inline(never)
+@overflow(wrap)
+fn fast_clamp(t: Target, mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], a: Corner, b: Corner, c: Corner, area: i64) -> bool {
+    if (s.flags & (CLAMP_U | CLAMP_V)) == 0u32 { return false }
+    if (s.flags & (BILINEAR | NO_ZTEST | AFFINE_COLOUR)) != AFFINE_COLOUR { return false }
+    if (s.flags & BILINEAR) != 0u32 { return false }
+    let mode = s.flags & 15u32
+    let atest = (s.flags & ALPHA_TEST) != 0u32
+    let alpha_mode = mode == ALPHA && (s.flags & NO_ZWRITE) != 0u32 && atest
+    if mode != SOURCE && !alpha_mode { return false }
+    if !alpha_mode && (s.flags & NO_ZWRITE) != 0u32 { return false }
+    if tex.w == 0u32 || tex.h == 0u32 { return false }
+    if (tex.w & (tex.w - 1u32)) != 0u32 || (tex.h & (tex.h - 1u32)) != 0u32 { return false }
+    let tcc = (s.flags & TCC) != 0u32
+    let aa = byte(a.q[6u64])
+    let ba = byte(b.q[6u64])
+    let ca = byte(c.q[6u64])
+    let clean = std.num.max(std.num.max(byte(a.q[3u64]), byte(b.q[3u64])), byte(c.q[3u64])) <= 128u32
+        && std.num.max(std.num.max(byte(a.q[4u64]), byte(b.q[4u64])), byte(c.q[4u64])) <= 128u32
+        && std.num.max(std.num.max(byte(a.q[5u64]), byte(b.q[5u64])), byte(c.q[5u64])) <= 128u32
+    if (atest || alpha_mode) && !tcc { return false }
+    if mode == SOURCE && atest && !(aa == 128u32 && ba == 128u32 && ca == 128u32) { return false }
+    if alpha_mode && !(clean && std.num.max(std.num.max(aa, ba), ca) <= 128u32) { return false }
+    if mode == SOURCE && !clean && !atest { return false }
+
+    let left = std.f32.max(std.f32.floor(t.vx), 0.0).to_i64()
+    let right = std.f32.min(std.f32.floor(t.vx + t.vw + 0.5), t.width.to_f32()).to_i64()
+    let top = std.f32.max(std.f32.floor(t.vy), t.y0.to_f32()).to_i64()
+    let bottom = std.f32.min(std.f32.floor(t.vy + t.vh + 0.5), t.y1.to_f32()).to_i64()
+    let bx0 = (min3(a.x, b.x, c.x) + 7i64) >> 4i64
+    let bx1 = ((max3(a.x, b.x, c.x) - 8i64) >> 4i64) + 1i64
+    let by0 = (min3(a.y, b.y, c.y) + 7i64) >> 4i64
+    let by1 = ((max3(a.y, b.y, c.y) - 8i64) >> 4i64) + 1i64
+    let x0 = if bx0 > left { bx0 } else { left }
+    let x1 = if bx1 < right { bx1 } else { right }
+    let y0 = if by0 > top { by0 } else { top }
+    let y1 = if by1 < bottom { by1 } else { bottom }
+    if x0 >= x1 || y0 >= y1 { return false }
+    let e0 = edge(a, b)
+    let e1 = edge(b, c)
+    let e2 = edge(c, a)
+    let ax = a.x.to_f32() / 16.0
+    let ay = a.y.to_f32() / 16.0
+    let bx = b.x.to_f32() / 16.0 - ax
+    let byy = b.y.to_f32() / 16.0 - ay
+    let cx = c.x.to_f32() / 16.0 - ax
+    let cy = c.y.to_f32() / 16.0 - ay
+    let inverse = 256.0 / area.to_f32()
+    let dx: [f32; 7] = [0.0; 7]
+    let dy: [f32; 7] = [0.0; 7]
+    for i in 0u64..7u64 {
+        let qb = b.q[i] - a.q[i]
+        let qc = c.q[i] - a.q[i]
+        dx[i] = (qb * cy - qc * byy) * inverse
+        dy[i] = (qc * bx - qb * cx) * inverse
+    }
+    let fr = byte(a.q[3u64])
+    let fg = byte(a.q[4u64])
+    let fb0 = byte(a.q[5u64])
+    let rflat = fr == byte(b.q[3u64]) && fr == byte(c.q[3u64])
+    let gflat = fg == byte(b.q[4u64]) && fg == byte(c.q[4u64])
+    let bflat = fb0 == byte(b.q[5u64]) && fb0 == byte(c.q[5u64])
+    let flat = rflat && gflat && bflat
+    let white = flat && fr == 128u32 && fg == 128u32 && fb0 == 128u32
+    let indexed = tex.indexed
+    let cu = (s.flags & CLAMP_U) != 0u32
+    let cv = (s.flags & CLAMP_V) != 0u32
+    let wm = tex.w - 1u32
+    let hm = tex.h - 1u32
+    let maxx = wm.to_i32()
+    let maxy = hm.to_i32()
+    let wf = tex.w.to_f32()
+    let hf = tex.h.to_f32()
+    let twf = tex.w
+    let pat = tex.at
+    let texels = tex.w.to_u64() * tex.h.to_u64()
+    let pixels: [u8] = if indexed { data[pat..pat + texels] } else { data[pat..pat + texels * 4u64] }
+    let pal: [u8] = if indexed { data[tex.palette..tex.palette + 1024u64] } else { data[0u64..0u64] }
+    let tmin = if atest && mode == SOURCE { if s.aref == 0u32 { 0u32 } else { 2u32 * s.aref - 1u32 } } else { 0u32 }
+    let width = t.width.to_i64()
+    let ybase = t.y0.to_i64()
+    let aref = s.aref.to_i32()
+    for py in y0..y1 {
+        let n = x1 - x0
+        let (lo0, hi0) = span(e0.at + e0.step_x * x0 + e0.step_y * py, e0.step_x, 0, n)
+        let (lo1, hi1) = span(e1.at + e1.step_x * x0 + e1.step_y * py, e1.step_x, lo0, hi0)
+        let (lo, hi) = span(e2.at + e2.step_x * x0 + e2.step_y * py, e2.step_x, lo1, hi1)
+        if lo >= hi { continue }
+        let ox = x0.to_f32() + 0.5 - ax
+        let oy = py.to_f32() + 0.5 - ay
+        let st: [f32; 7] = [0.0; 7]
+        for i in 0u64..7u64 { st[i] = a.q[i] + dx[i] * ox + dy[i] * oy }
+        let from = ((py - ybase) * width + x0 + lo).to_u64()
+        let to = ((py - ybase) * width + x0 + hi).to_u64()
+        let count = (hi - lo).to_u64()
+        for j in 0u64..count {
+            let fk = (lo + j.to_i64()).to_f32()
+            let depth = st[0u64] + dx[0u64] * fk
+            if depth < z[from + j] { continue }
+            let w = 1.0 / depth
+            let u = (st[1u64] + dx[1u64] * fk) * w
+            let v = (st[2u64] + dx[2u64] * fk) * w
+            let iu = (std.f32.floor(u * wf)).to_i32()
+            let iv = (std.f32.floor(v * hf)).to_i32()
+            let px = if cu { (if iu < 0i32 { 0i32 } else if iu > maxx { maxx } else { iu }).to_u32() } else { iu.to_u32() & wm }
+            let pyd = if cv { (if iv < 0i32 { 0i32 } else if iv > maxy { maxy } else { iv }).to_u32() } else { iv.to_u32() & hm }
+            let ti = pyd * twf + px
+            let texel = if indexed {
+                std.bytes.load_u32_le(pal, pixels[ti.to_u64()].to_u64() * 4u64)
+            } else {
+                std.bytes.load_u32_le(pixels, ti.to_u64() * 4u64)
+            }
+            let ta = texel >> 24u32
+            if mode == SOURCE {
+                if ta < tmin { continue }
+                let r = if white || flat { if white { 128u32 } else { fr } } else { (st[3u64] + dx[3u64] * fk + 0.5).to_i32().to_u32() }
+                let g = if white || flat { if white { 128u32 } else { fg } } else { (st[4u64] + dx[4u64] * fk + 0.5).to_i32().to_u32() }
+                let bl = if white || flat { if white { 128u32 } else { fb0 } } else { (st[5u64] + dx[5u64] * fk + 0.5).to_i32().to_u32() }
+                if white {
+                    fb[from + j] = 0xff000000u32 | (texel & 0x00ffffffu32)
+                } else {
+                    let mr = ((texel & 255u32) * r) >> 7u32
+                    let mg = (((texel >> 8u32) & 255u32) * g) >> 7u32
+                    let mb = (((texel >> 16u32) & 255u32) * bl) >> 7u32
+                    let cr = if mr > 255u32 { 255u32 } else { mr }
+                    let cg = if mg > 255u32 { 255u32 } else { mg }
+                    let cb = if mb > 255u32 { 255u32 } else { mb }
+                    fb[from + j] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+                }
+                z[from + j] = depth
+            } else {
+                let av = (st[6u64] + dx[6u64] * fk + 0.5).to_i32().to_u32()
+                let ai = ((((ta + 1u32) >> 1u32) * av) >> 7u32).to_i32()
+                if ai >= aref {
+                    let r = if flat { fr } else { (st[3u64] + dx[3u64] * fk + 0.5).to_i32().to_u32() }
+                    let g = if flat { fg } else { (st[4u64] + dx[4u64] * fk + 0.5).to_i32().to_u32() }
+                    let bl = if flat { fb0 } else { (st[5u64] + dx[5u64] * fk + 0.5).to_i32().to_u32() }
+                    let cr = (((texel & 255u32) * r) >> 7u32).to_i32()
+                    let cg = ((((texel >> 8u32) & 255u32) * g) >> 7u32).to_i32()
+                    let cb = ((((texel >> 16u32) & 255u32) * bl) >> 7u32).to_i32()
+                    let dst = fb[from + j]
+                    let dr = (dst & 255u32).to_i32()
+                    let dg = ((dst >> 8u32) & 255u32).to_i32()
+                    let db = ((dst >> 16u32) & 255u32).to_i32()
+                    let or = (((cr - dr) * ai) >> 7i32) + dr
+                    let og = (((cg - dg) * ai) >> 7i32) + dg
+                    let ob = (((cb - db) * ai) >> 7i32) + db
+                    fb[from + j] = 0xff000000u32 | ((ob.to_u32() & 255u32) << 16u32) | ((og.to_u32() & 255u32) << 8u32) | (or.to_u32() & 255u32)
+                }
+            }
+        }
+    }
+    true
+}
+
+// Fallback for the fast-path shape with clamped bright vertex colours.
+@inline(never)
+@overflow(wrap)
+fn row_source_clamped(mut fbs: [u32], mut zs: [f32], pixels: [u8], pal: [u8], tx: FastTex, st: [f32; 6], dx: [f32; 6], flat: bool, fr: u32, fg: u32, fb0: u32, k0: i64) {
+    for j in 0u64..fbs.len() {
+        let fk = (k0 + j.to_i64()).to_f32()
+        let depth = st[0u64] + dx[0u64] * fk
+        if depth < zs[j] { continue }
+        let w = 1.0 / depth
+        let u = (st[1u64] + dx[1u64] * fk) * w
+        let v = (st[2u64] + dx[2u64] * fk) * w
+        let texel = fetch_fast(pixels, pal, tx, u, v)
+        if (texel >> 24u32) < tx.tmin { continue }
+        let r = if flat { fr } else { (st[3u64] + dx[3u64] * fk + 0.5).to_i32().to_u32() }
+        let g = if flat { fg } else { (st[4u64] + dx[4u64] * fk + 0.5).to_i32().to_u32() }
+        let bl = if flat { fb0 } else { (st[5u64] + dx[5u64] * fk + 0.5).to_i32().to_u32() }
+        let mr = ((texel & 255u32) * r) >> 7u32
+        let mg = (((texel >> 8u32) & 255u32) * g) >> 7u32
+        let mb = (((texel >> 16u32) & 255u32) * bl) >> 7u32
+        let cr = if mr > 255u32 { 255u32 } else { mr }
+        let cg = if mg > 255u32 { 255u32 } else { mg }
+        let cb = if mb > 255u32 { 255u32 } else { mb }
+        fbs[j] = 0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+        zs[j] = depth
+    }
+}
+
+@overflow(wrap)
+fn fast_fill(t: Target, mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], a: Corner, b: Corner, c: Corner, area: i64) -> bool {
+    let mode = s.flags & 15u32
+    let atest = (s.flags & ALPHA_TEST) != 0u32
+    let alpha_mode = mode == ALPHA && (s.flags & NO_ZWRITE) != 0u32 && atest
+    if mode != SOURCE && !alpha_mode { return false }
+    if (s.flags & AFFINE_COLOUR) == 0u32 { return false }
+    if (s.flags & (BILINEAR | NO_ZTEST | CLAMP_U | CLAMP_V)) != 0u32 { return false }
+    if !alpha_mode && (s.flags & NO_ZWRITE) != 0u32 { return false }
+    if tex.w == 0u32 || tex.h == 0u32 { return false }
+    if (tex.w & (tex.w - 1u32)) != 0u32 || (tex.h & (tex.h - 1u32)) != 0u32 { return false }
+    let tcc = (s.flags & TCC) != 0u32
+    let aa = byte(a.q[6u64])
+    let ba = byte(b.q[6u64])
+    let ca = byte(c.q[6u64])
+    let alpha128 = aa == 128u32 && ba == 128u32 && ca == 128u32
+    if alpha_mode && !tcc { return false }
+    if mode == SOURCE && atest && (!tcc || !alpha128) { return false }
+    // The GS's (a * 128 + 127) / 255 is exactly (a + 1) >> 1 for 0..255.
+    let tmin = if atest { if s.aref == 0u32 { 0u32 } else { 2u32 * s.aref - 1u32 } } else { 0u32 }
+
+    let left = std.f32.max(std.f32.floor(t.vx), 0.0).to_i64()
+    let right = std.f32.min(std.f32.floor(t.vx + t.vw + 0.5), t.width.to_f32()).to_i64()
+    let top = std.f32.max(std.f32.floor(t.vy), t.y0.to_f32()).to_i64()
+    let bottom = std.f32.min(std.f32.floor(t.vy + t.vh + 0.5), t.y1.to_f32()).to_i64()
+    let bx0 = (min3(a.x, b.x, c.x) + 7i64) >> 4i64
+    let bx1 = ((max3(a.x, b.x, c.x) - 8i64) >> 4i64) + 1i64
+    let by0 = (min3(a.y, b.y, c.y) + 7i64) >> 4i64
+    let by1 = ((max3(a.y, b.y, c.y) - 8i64) >> 4i64) + 1i64
+    let x0 = if bx0 > left { bx0 } else { left }
+    let x1 = if bx1 < right { bx1 } else { right }
+    let y0 = if by0 > top { by0 } else { top }
+    let y1 = if by1 < bottom { by1 } else { bottom }
+    if x0 >= x1 || y0 >= y1 { return false }
+
+    let e0 = edge(a, b)
+    let e1 = edge(b, c)
+    let e2 = edge(c, a)
+
+    let ax = a.x.to_f32() / 16.0
+    let ay = a.y.to_f32() / 16.0
+    let bx = b.x.to_f32() / 16.0 - ax
+    let byy = b.y.to_f32() / 16.0 - ay
+    let cx = c.x.to_f32() / 16.0 - ax
+    let cy = c.y.to_f32() / 16.0 - ay
+    let inverse = 256.0 / area.to_f32()
+    let dx: [f32; 6] = [0.0; 6]
+    let dy: [f32; 6] = [0.0; 6]
+    for i in 0u64..6u64 {
+        let qb = b.q[i] - a.q[i]
+        let qc = c.q[i] - a.q[i]
+        dx[i] = (qb * cy - qc * byy) * inverse
+        dy[i] = (qc * bx - qb * cx) * inverse
+    }
+    let qb6 = b.q[6u64] - a.q[6u64]
+    let qc6 = c.q[6u64] - a.q[6u64]
+    let dx6 = (qb6 * cy - qc6 * byy) * inverse
+    let dy6 = (qc6 * bx - qb6 * cx) * inverse
+    let ar = byte(a.q[3u64])
+    let ag = byte(a.q[4u64])
+    let ab = byte(a.q[5u64])
+    let br = byte(b.q[3u64])
+    let bg = byte(b.q[4u64])
+    let bb = byte(b.q[5u64])
+    let cr = byte(c.q[3u64])
+    let cg = byte(c.q[4u64])
+    let cb = byte(c.q[5u64])
+    let r0 = ar == br && ar == cr
+    let g0 = ag == bg && ag == cg
+    let bl0 = ab == bb && ab == cb
+    let flat = r0 && g0 && bl0
+    let fr = ar
+    let fg = ag
+    let fb0 = ab
+    let white = flat && fr == 128u32 && fg == 128u32 && fb0 == 128u32
+    let clean = std.num.max(std.num.max(ar, br), cr) <= 128u32
+        && std.num.max(std.num.max(ag, bg), cg) <= 128u32
+        && std.num.max(std.num.max(ab, bb), cb) <= 128u32
+    let indexed = tex.indexed
+    let twf = tex.w
+    let wm = tex.w - 1u32
+    let hm = tex.h - 1u32
+    let wf = tex.w.to_f32()
+    let hf = tex.h.to_f32()
+    let width = t.width.to_i64()
+    let ybase = t.y0.to_i64()
+    let pat = tex.at
+    let palat = tex.palette
+    let texels = tex.w.to_u64() * tex.h.to_u64()
+    let pixels: [u8] = if indexed { data[pat..pat + texels] } else { data[pat..pat + texels * 4u64] }
+    let pal: [u8] = if indexed { data[palat..palat + 1024u64] } else { data[0u64..0u64] }
+    let tx = FastTex { indexed: indexed, wm: wm, hm: hm, wf: wf, hf: hf, twf: twf, tmin: tmin }
+
+    if alpha_mode {
+        if !clean || std.num.max(std.num.max(aa, ba), ca) > 128u32 { return false }
+        for py in y0..y1 {
+            let n = x1 - x0
+            let (lo0, hi0) = span(e0.at + e0.step_x * x0 + e0.step_y * py, e0.step_x, 0, n)
+            let (lo1, hi1) = span(e1.at + e1.step_x * x0 + e1.step_y * py, e1.step_x, lo0, hi0)
+            let (lo, hi) = span(e2.at + e2.step_x * x0 + e2.step_y * py, e2.step_x, lo1, hi1)
+            if lo >= hi { continue }
+            let ox = x0.to_f32() + 0.5 - ax
+            let oy = py.to_f32() + 0.5 - ay
+            let st: [f32; 6] = [0.0; 6]
+            for i in 0u64..6u64 { st[i] = a.q[i] + dx[i] * ox + dy[i] * oy }
+            let st6 = a.q[6u64] + dx6 * ox + dy6 * oy
+            let from = ((py - ybase) * width + x0 + lo).to_u64()
+            let to = ((py - ybase) * width + x0 + hi).to_u64()
+            if !alpha128 {
+                row_alpha_grad_va(mut fb[from..to], mut z[from..to], pixels, pal, tx, st, dx, st6, dx6, s.aref, lo)
+            } else if flat {
+                let st3: [f32; 3] = [st[0u64], st[1u64], st[2u64]]
+                let dx3: [f32; 3] = [dx[0u64], dx[1u64], dx[2u64]]
+                row_alpha_flat(mut fb[from..to], mut z[from..to], pixels, pal, tx, st3, dx3, fr, fg, fb0, lo)
+            } else {
+                row_alpha_grad(mut fb[from..to], mut z[from..to], pixels, pal, tx, st, dx, lo)
+            }
+        }
+        return true
+    }
+
+    if white {
+        for py in y0..y1 {
+            let n = x1 - x0
+            let (lo0, hi0) = span(e0.at + e0.step_x * x0 + e0.step_y * py, e0.step_x, 0, n)
+            let (lo1, hi1) = span(e1.at + e1.step_x * x0 + e1.step_y * py, e1.step_x, lo0, hi0)
+            let (lo, hi) = span(e2.at + e2.step_x * x0 + e2.step_y * py, e2.step_x, lo1, hi1)
+            if lo >= hi { continue }
+            let ox = x0.to_f32() + 0.5 - ax
+            let oy = py.to_f32() + 0.5 - ay
+            let st: [f32; 3] = [
+                a.q[0u64] + dx[0u64] * ox + dy[0u64] * oy,
+                a.q[1u64] + dx[1u64] * ox + dy[1u64] * oy,
+                a.q[2u64] + dx[2u64] * ox + dy[2u64] * oy,
+            ]
+            let d: [f32; 3] = [dx[0u64], dx[1u64], dx[2u64]]
+            let from = ((py - ybase) * width + x0 + lo).to_u64()
+            let to = ((py - ybase) * width + x0 + hi).to_u64()
+            if tmin == 0u32 {
+                row_src_white_clean(mut fb[from..to], mut z[from..to], pixels, pal, tx, st, d, lo)
+            } else {
+                row_src_white_atest(mut fb[from..to], mut z[from..to], pixels, pal, tx, st, d, lo)
+            }
+        }
+        return true
+    }
+
+    for py in y0..y1 {
+        let n = x1 - x0
+        let (lo0, hi0) = span(e0.at + e0.step_x * x0 + e0.step_y * py, e0.step_x, 0, n)
+        let (lo1, hi1) = span(e1.at + e1.step_x * x0 + e1.step_y * py, e1.step_x, lo0, hi0)
+        let (lo, hi) = span(e2.at + e2.step_x * x0 + e2.step_y * py, e2.step_x, lo1, hi1)
+        if lo >= hi { continue }
+        let ox = x0.to_f32() + 0.5 - ax
+        let oy = py.to_f32() + 0.5 - ay
+        let st: [f32; 6] = [0.0; 6]
+        for i in 0u64..6u64 { st[i] = a.q[i] + dx[i] * ox + dy[i] * oy }
+        let from = ((py - ybase) * width + x0 + lo).to_u64()
+        let to = ((py - ybase) * width + x0 + hi).to_u64()
+        if !clean {
+            row_source_clamped(mut fb[from..to], mut z[from..to], pixels, pal, tx, st, dx, flat, fr, fg, fb0, lo)
+        } else if flat {
+            let st3: [f32; 3] = [st[0u64], st[1u64], st[2u64]]
+            let dx3: [f32; 3] = [dx[0u64], dx[1u64], dx[2u64]]
+            if tmin == 0u32 {
+                row_src_flat_clean(mut fb[from..to], mut z[from..to], pixels, pal, tx, st3, dx3, fr, fg, fb0, lo)
+            } else {
+                row_src_flat_atest(mut fb[from..to], mut z[from..to], pixels, pal, tx, st3, dx3, fr, fg, fb0, lo)
+            }
+        } else {
+            if tmin == 0u32 {
+                row_src_grad_clean(mut fb[from..to], mut z[from..to], pixels, pal, tx, st, dx, lo)
+            } else {
+                row_src_grad_atest(mut fb[from..to], mut z[from..to], pixels, pal, tx, st, dx, lo)
+            }
+        }
+    }
+    true
+}
+
+/// Fill a triangle that runs clockwise on screen. False if its box misses the
+/// drawing area.
+fn fill(t: Target, mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], a: Corner, b: Corner, c: Corner, area: i64) -> bool {
+    // Pixels of the viewport, the slices and the triangle's box.
+    let left = std.f32.max(std.f32.floor(t.vx), 0.0).to_i64()
+    let right = std.f32.min(std.f32.floor(t.vx + t.vw + 0.5), t.width.to_f32()).to_i64()
+    let top = std.f32.max(std.f32.floor(t.vy), t.y0.to_f32()).to_i64()
+    let bottom = std.f32.min(std.f32.floor(t.vy + t.vh + 0.5), t.y1.to_f32()).to_i64()
+    let bx0 = (min3(a.x, b.x, c.x) + 7i64) >> 4i64
+    let bx1 = ((max3(a.x, b.x, c.x) - 8i64) >> 4i64) + 1i64
+    let by0 = (min3(a.y, b.y, c.y) + 7i64) >> 4i64
+    let by1 = ((max3(a.y, b.y, c.y) - 8i64) >> 4i64) + 1i64
+    let x0 = if bx0 > left { bx0 } else { left }
+    let x1 = if bx1 < right { bx1 } else { right }
+    let y0 = if by0 > top { by0 } else { top }
+    let y1 = if by1 < bottom { by1 } else { bottom }
+    if x0 >= x1 || y0 >= y1 { return false }
+
+    let e0 = edge(a, b)
+    let e1 = edge(b, c)
+    let e2 = edge(c, a)
+
+    // Planes of the seven values, per pixel, from the first corner.
+    let ax = a.x.to_f32() / 16.0
+    let ay = a.y.to_f32() / 16.0
+    let bx = b.x.to_f32() / 16.0 - ax
+    let byy = b.y.to_f32() / 16.0 - ay
+    let cx = c.x.to_f32() / 16.0 - ax
+    let cy = c.y.to_f32() / 16.0 - ay
+    let inverse = 256.0 / area.to_f32()
+    let dx: [f32; 7] = [0.0; 7]
+    let dy: [f32; 7] = [0.0; 7]
+    for i in 0u64..7u64 {
+        let qb = b.q[i] - a.q[i]
+        let qc = c.q[i] - a.q[i]
+        dx[i] = (qb * cy - qc * byy) * inverse
+        dy[i] = (qc * bx - qb * cx) * inverse
+    }
+
+    let mode = s.flags & 15u32
+    let ztest = (s.flags & NO_ZTEST) == 0u32
+    let zwrite = (s.flags & NO_ZWRITE) == 0u32
+    let atest = (s.flags & ALPHA_TEST) != 0u32
+    let tcc = (s.flags & TCC) != 0u32
+    let bilinear = (s.flags & BILINEAR) != 0u32
+    let affine = (s.flags & AFFINE_COLOUR) != 0u32
+    let textured = tex.w != 0u32 && tex.h != 0u32
+    let su = Axis.of(tex.w, (s.flags & CLAMP_U) != 0u32)
+    let sv = Axis.of(tex.h, (s.flags & CLAMP_V) != 0u32)
+
+    // One colour for the whole triangle needs no interpolation.
+    let flat = true
+    let fr: [u32; 4] = [0; 4]
+    for i in 0u64..4u64 {
+        let k = i + 3u64
+        let va = if affine { a.q[k] } else { a.q[k] / a.q[0u64] }
+        let vb = if affine { b.q[k] } else { b.q[k] / b.q[0u64] }
+        let vc = if affine { c.q[k] } else { c.q[k] / c.q[0u64] }
+        fr[i] = byte(va)
+        if byte(vb) != fr[i] || byte(vc) != fr[i] { flat = false }
+    }
+
+    let width = t.width.to_i64()
+    for py in y0..y1 {
+        let n = x1 - x0
+        let (lo0, hi0) = span(e0.at + e0.step_x * x0 + e0.step_y * py, e0.step_x, 0, n)
+        let (lo1, hi1) = span(e1.at + e1.step_x * x0 + e1.step_y * py, e1.step_x, lo0, hi0)
+        let (lo, hi) = span(e2.at + e2.step_x * x0 + e2.step_y * py, e2.step_x, lo1, hi1)
+        if lo >= hi { continue }
+        let ox = x0.to_f32() + 0.5 - ax
+        let oy = py.to_f32() + 0.5 - ay
+        let start: [f32; 7] = [0.0; 7]
+        for i in 0u64..7u64 { start[i] = a.q[i] + dx[i] * ox + dy[i] * oy }
+        let base = (py - t.y0.to_i64()) * width + x0
+        for k in lo..hi {
+            let i = (base + k).to_u64()
+            let fk = k.to_f32()
+            let iw = start[0u64] + dx[0u64] * fk
+            if ztest && iw < z[i] { continue }
+            let w = 1.0 / iw
+            let r = fr[0u64]
+            let g = fr[1u64]
+            let bl = fr[2u64]
+            let al = fr[3u64]
+            if !flat {
+                let m = if affine { 1.0 } else { w }
+                r = byte((start[3u64] + dx[3u64] * fk) * m)
+                g = byte((start[4u64] + dx[4u64] * fk) * m)
+                bl = byte((start[5u64] + dx[5u64] * fk) * m)
+                al = byte((start[6u64] + dx[6u64] * fk) * m)
+            }
+            if textured {
+                let u = (start[1u64] + dx[1u64] * fk) * w
+                let v = (start[2u64] + dx[2u64] * fk) * w
+                let texel = if bilinear { filtered(tex, data, su, sv, u, v) } else { nearest(tex, data, su, sv, u, v) }
+                r = modulate(texel & 255u32, r)
+                g = modulate((texel >> 8u32) & 255u32, g)
+                bl = modulate((texel >> 16u32) & 255u32, bl)
+                // Texture alpha 255 is the GS's 128.
+                if tcc { al = modulate(((texel >> 24u32) * 128u32 + 127u32) / 255u32, al) }
+            }
+            if atest && al < s.aref { continue }
+            fb[i] = if mode == SOURCE {
+                0xff000000u32 | (bl << 16u32) | (g << 8u32) | r
+            } else {
+                blend(mode, fb[i], r, g, bl, al, s.fix)
+            }
+            if zwrite { z[i] = iw }
+        }
+    }
+    true
+}
+
+@inline(always)
+fn byte(v: f32) -> u32 {
+    let n = (v + 0.5).to_i32()
+    if n < 0 { 0u32 } else if n > 255 { 255u32 } else { n.to_u32() }
+}
+
+/// The GS MODULATE function: 128 is 1.0.
+@inline(always)
+fn modulate(t: u32, f: u32) -> u32 {
+    let v = (t * f) >> 7u32
+    if v > 255u32 { 255u32 } else { v }
+}
+
+// ---- texture sampling ----
+
+@derive(Copy)
+struct Axis {
+    size: i32,
+    clamp: bool,
+    /// size - 1 when the size is a power of two, else -1.
+    mask: i32,
+}
+
+fn Axis.of(size: u32, clamp: bool) -> Axis {
+    let n = size.to_i32()
+    Axis { size: n, clamp: clamp, mask: if n > 0 && (n & (n - 1)) == 0 { n - 1 } else { -1 } }
+}
+
+@inline(always)
+fn wrap(a: Axis, i: i32) -> u64 {
+    let j = if a.clamp {
+        if i < 0 { 0 } else if i >= a.size { a.size - 1 } else { i }
+    } else if a.mask >= 0 {
+        i & a.mask
+    } else {
+        let m = i % a.size
+        if m < 0 { m + a.size } else { m }
+    }
+    j.to_u64()
+}
+
+@inline(always)
+fn fetch(t: Texture, data: [u8], x: u64, y: u64) -> u32 {
+    let i = y * t.w.to_u64() + x
+    if t.indexed {
+        std.bytes.load_u32_le(data, t.palette + data[t.at + i].to_u64() * 4u64)
+    } else {
+        std.bytes.load_u32_le(data, t.at + i * 4u64)
+    }
+}
+
+@inline(always)
+fn nearest(t: Texture, data: [u8], su: Axis, sv: Axis, u: f32, v: f32) -> u32 {
+    let x = std.f32.floor(u * su.size.to_f32()).to_i32()
+    let y = std.f32.floor(v * sv.size.to_f32()).to_i32()
+    fetch(t, data, wrap(su, x), wrap(sv, y))
+}
+
+/// Mix two packed colours, k in 0..256 of `b`, two channels at a time.
+@inline(always)
+fn mix2(a: u32, b: u32, k: u32) -> u32 {
+    let j = 256u32 - k
+    let even = (((a & 0x00ff00ffu32) * j + (b & 0x00ff00ffu32) * k + 0x00800080u32) >> 8u32) & 0x00ff00ffu32
+    let odd = (((a >> 8u32) & 0x00ff00ffu32) * j + ((b >> 8u32) & 0x00ff00ffu32) * k + 0x00800080u32) & 0xff00ff00u32
+    even | odd
+}
+
+/// Bilinear: texel centres are at half steps; 8-bit weights.
+@inline(always)
+fn filtered(t: Texture, data: [u8], su: Axis, sv: Axis, u: f32, v: f32) -> u32 {
+    let fx = u * su.size.to_f32() - 0.5
+    let fy = v * sv.size.to_f32() - 0.5
+    let lx = std.f32.floor(fx)
+    let ly = std.f32.floor(fy)
+    let kx = ((fx - lx) * 256.0).to_u32()
+    let ky = ((fy - ly) * 256.0).to_u32()
+    // Far outside the texture i32 saturates; keep i + 1 from overflowing.
+    let x = std.f32.clamp(lx, -1.0e9, 1.0e9).to_i32()
+    let y = std.f32.clamp(ly, -1.0e9, 1.0e9).to_i32()
+    let xa = wrap(su, x)
+    let xb = wrap(su, x + 1)
+    let ya = wrap(sv, y)
+    let yb = wrap(sv, y + 1)
+    mix2(mix2(fetch(t, data, xa, ya), fetch(t, data, xb, ya), kx), mix2(fetch(t, data, xa, yb), fetch(t, data, xb, yb), kx), ky)
+}
+
+// ---- blending ----
+
+/// One channel of ((A - B) * C >> 7) + D, clamped as the GS does.
+@inline(always)
+fn combine(mode: u32, cs: i32, cd: i32, a: i32, fix: i32) -> u32 {
+    let v = if mode == ALPHA {
+        (((cs - cd) * a) >> 7) + cd
+    } else if mode == ADD {
+        ((cs * a) >> 7) + cd
+    } else if mode == SUBTRACT {
+        ((-cs * a) >> 7) + cd
+    } else if mode == DEST_ALPHA_ADD {
+        ((cd * a) >> 7) + cd
+    } else if mode == DEST_FIX {
+        (cd * fix) >> 7
+    } else if mode == LERP_FIX {
+        (((cs - cd) * fix) >> 7) + cd
+    } else {
+        cs
+    }
+    if v < 0 { 0u32 } else if v > 255 { 255u32 } else { v.to_u32() }
+}
+
+@inline(always)
+fn blend(mode: u32, dst: u32, r: u32, g: u32, b: u32, a: u32, fix: u32) -> u32 {
+    let ai = a.to_i32()
+    let k = fix.to_i32()
+    let cr = combine(mode, r.to_i32(), (dst & 255u32).to_i32(), ai, k)
+    let cg = combine(mode, g.to_i32(), ((dst >> 8u32) & 255u32).to_i32(), ai, k)
+    let cb = combine(mode, b.to_i32(), ((dst >> 16u32) & 255u32).to_i32(), ai, k)
+    0xff000000u32 | (cb << 16u32) | (cg << 8u32) | cr
+}
+
+// ---- tests ----
+
+/// A vertex at pixel position (x, y) of a w x h target, at depth `d`.
+priv fn at(w: f32, h: f32, x: f32, y: f32, d: f32, u: f32, v: f32, c: u32) -> ClipVertex {
+    ClipVertex { x: (x / w * 2.0 - 1.0) * d, y: (1.0 - y / h * 2.0) * d, w: d, u: u, v: v, rgba: c }
+}
+
+priv fn p16(x: f32, y: f32, c: u32) -> ClipVertex { at(16.0, 16.0, x, y, 1.0, 0.0, 0.0, c) }
+
+priv fn words(n: u64, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(v) }
+    out
+}
+
+priv fn floats(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(0.0) }
+    out
+}
+
+priv fn texels(list: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(list.len() * 4u64)
+    for i in 0..list.len() { out.push_u32_le(list[i]) }
+    out
+}
+
+/// Draw one pixel-space quad (two triangles) over x0..x1, y0..y1 of a 16x16
+/// target, u running u0..u1 left to right.
+priv fn quad16(mut fb: [u32], mut z: [f32], s: State, tex: Texture, data: [u8], x0: f32, y0: f32, x1: f32, y1: f32, u0: f32, u1: f32, d: f32, c: u32) {
+    let t = target(16, 16)
+    let a = at(16.0, 16.0, x0, y0, d, u0, 0.0, c)
+    let b = at(16.0, 16.0, x1, y0, d, u1, 0.0, c)
+    let e = at(16.0, 16.0, x0, y1, d, u0, 1.0, c)
+    let f = at(16.0, 16.0, x1, y1, d, u1, 1.0, c)
+    let _ = triangle(t, mut fb, mut z, s, tex, data, a, b, e)
+    let _ = triangle(t, mut fb, mut z, s, tex, data, b, f, e)
+}
+
+test "a triangle fills the pixels whose centres it covers" {
+    let red = rgba(255, 0, 0, 128)
+    for order in 0u32..2u32 {
+        let fb = words(256, 0)
+        let z = floats(256)
+        let a = p16(2.0, 2.0, red)
+        let b = p16(10.0, 2.0, red)
+        let c = p16(2.0, 10.0, red)
+        let t = target(16, 16)
+        let ok = if order == 0u32 {
+            triangle(t, mut fb, mut z, state(), untextured(), b"", a, b, c)
+        } else {
+            triangle(t, mut fb, mut z, state(), untextured(), b"", a, c, b)
+        }
+        assert(ok)
+        let n = 0u32
+        for y in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                // The long edge x + y = 12 is a right edge: centres on it are out.
+                let inside = x >= 2u64 && y >= 2u64 && x + y <= 10u64
+                assert(fb[y * 16u64 + x] == if inside { 0xff0000ffu32 } else { 0u32 })
+                if inside { n += 1u32 }
+            }
+        }
+        assert(n == 28u32)
+    }
+}
+
+test "shared edges leave no gap and no double blend" {
+    let s = state()
+    s.flags = TCC | ADD | NO_ZTEST
+    let fb = words(4096, 0xff000000u32)
+    let z = floats(4096)
+    let t = target(64, 64)
+    let c = rgba(10, 10, 10, 128)
+    // A square cut into a 5 x 5 grid whose inner corners are off the pixel grid.
+    let grid: Vec<ClipVertex> = Vec.with_capacity(36u64)
+    for j in 0u32..6u32 {
+        for i in 0u32..6u32 {
+            let ix = i.to_f32()
+            let iy = j.to_f32()
+            let jx = if i > 0u32 && i < 5u32 { ((i * 7u32 + j * 3u32) % 5u32).to_f32() * 0.77 } else { 0.0 }
+            let jy = if j > 0u32 && j < 5u32 { ((i * 3u32 + j * 11u32) % 5u32).to_f32() * 0.61 } else { 0.0 }
+            grid.push(at(64.0, 64.0, 2.0 + ix * 12.0 + jx, 2.0 + iy * 12.0 + jy, 1.0, 0.0, 0.0, c))
+        }
+    }
+    for j in 0u64..5u64 {
+        for i in 0u64..5u64 {
+            let k = j * 6u64 + i
+            let _ = triangle(t, mut fb, mut z, s, untextured(), b"", grid[k], grid[k + 1u64], grid[k + 6u64])
+            let _ = triangle(t, mut fb, mut z, s, untextured(), b"", grid[k + 1u64], grid[k + 7u64], grid[k + 6u64])
+        }
+    }
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let inside = x >= 2u64 && x < 62u64 && y >= 2u64 && y < 62u64
+            assert(fb[y * 64u64 + x] == if inside { 0xff0a0a0au32 } else { 0xff000000u32 })
+        }
+    }
+}
+
+test "texture coordinates are perspective correct" {
+    // A 1 x 256 texture whose red is the row number.
+    let rows: Vec<u8> = Vec.with_capacity(1024u64)
+    for i in 0u32..256u32 { rows.push_u32_le(rgba(i, 0, 0, 255)) }
+    let tex = texture_rgba(1, 256, 0)
+    let fb = words(4096, 0)
+    let z = floats(4096)
+    let t = target(64, 64)
+    // The top edge is four times as far away as the bottom one.
+    let a = at(64.0, 64.0, 0.0, 0.0, 4.0, 0.0, 1.0, WHITE)
+    let b = at(64.0, 64.0, 64.0, 0.0, 4.0, 1.0, 1.0, WHITE)
+    let c = at(64.0, 64.0, 0.0, 64.0, 1.0, 0.0, 0.0, WHITE)
+    let d = at(64.0, 64.0, 64.0, 64.0, 1.0, 1.0, 0.0, WHITE)
+    let _ = triangle(t, mut fb, mut z, state(), tex, rows, a, b, c)
+    let _ = triangle(t, mut fb, mut z, state(), tex, rows, b, d, c)
+    for y in 0u64..64u64 {
+        let k = (y.to_f32() + 0.5) / 64.0
+        let iw = 0.25 + 0.75 * k
+        let want = 0.25 * (1.0 - k) / iw * 256.0
+        for x in 0u64..64u64 {
+            let got = (fb[y * 64u64 + x] & 255u32).to_f32()
+            assert(std.f32.abs(got + 0.5 - want) <= 1.0)
+            assert(std.f32.abs(z[y * 64u64 + x] - iw) < 0.001)
+        }
+    }
+    // Halfway down, affine mapping would give 128; correct is about 51.
+    assert((fb[32u64 * 64u64] & 255u32) < 60u32)
+}
+
+test "a floor through the camera matches ray casting" {
+    // Texel (x, y) has red x and green y.
+    let data: Vec<u8> = Vec.with_capacity(262144u64)
+    for y in 0u32..256u32 {
+        for x in 0u32..256u32 { data.push_u32_le(rgba(x, y, 0, 255)) }
+    }
+    let tex = texture_rgba(256, 256, 0)
+    let fb = words(4096, 0)
+    let z = floats(4096)
+    let t = target(64, 64)
+    let m = perspective(std.f32.HALF_PI, 1.0, 0.1)
+    // The plane y = -1, x -40..40, from 5 behind the camera to 35 in front.
+    let s = state()
+    s.flags = TCC | CLAMP_U | CLAMP_V
+    let v: [Vertex; 4] = [
+        Vertex { x: -40.0, y: -1.0, z: 5.0, u: 0.0, v: 0.0, rgba: WHITE },
+        Vertex { x: 40.0, y: -1.0, z: 5.0, u: 1.0, v: 0.0, rgba: WHITE },
+        Vertex { x: -40.0, y: -1.0, z: -35.0, u: 0.0, v: 1.0, rgba: WHITE },
+        Vertex { x: 40.0, y: -1.0, z: -35.0, u: 1.0, v: 1.0, rgba: WHITE },
+    ]
+    let clip: [ClipVertex; 4] = [transform(m, v[0u64]); 4]
+    transform_all(m, v, mut clip)
+    let idx: [u16; 6] = [0, 1, 2, 1, 3, 2]
+    assert(indexed(t, mut fb, mut z, s, tex, data, clip, idx) == 2u32)
+    let seen = 0u32
+    for py in 0u64..64u64 {
+        let ny = 1.0 - (py.to_f32() + 0.5) / 32.0
+        for px in 0u64..64u64 {
+            let nx = (px.to_f32() + 0.5) / 32.0 - 1.0
+            let got = fb[py * 64u64 + px]
+            // Above the horizon, or beyond the far edge of the floor.
+            if ny >= 0.0 || -1.0 / ny > 35.0 {
+                assert(got == 0u32)
+                continue
+            }
+            let depth = -1.0 / ny
+            let u = (nx * depth + 40.0) / 80.0
+            let w = (depth + 5.0) / 40.0
+            // Corners snap to 1/16 pixel, so allow a sixteenth of a pixel's
+            // worth of texels on top of the texel itself.
+            let across = depth / 32.0 * 3.2
+            let down = depth * depth / 32.0
+            let slack_u = 1.0 + (across + std.f32.abs(nx) * down * 3.2) / 16.0
+            let slack_v = 1.0 + down * 6.4 / 16.0
+            assert(std.f32.abs((got & 255u32).to_f32() + 0.5 - u * 256.0) <= slack_u)
+            assert(std.f32.abs(((got >> 8u32) & 255u32).to_f32() + 0.5 - w * 256.0) <= slack_v)
+            // Close by, that is within about a texel.
+            if depth < 4.0 { assert(slack_u < 1.2 && slack_v < 1.25) }
+            seen += 1u32
+        }
+    }
+    assert(seen == 1984u32)
+}
+
+test "the depth test keeps the nearer surface in either order" {
+    let red = rgba(255, 0, 0, 128)
+    let green = rgba(0, 255, 0, 128)
+    for order in 0u32..2u32 {
+        let fb = words(256, 0)
+        let z = floats(256)
+        if order == 0u32 {
+            quad16(mut fb, mut z, state(), untextured(), b"", 0.0, 0.0, 12.0, 16.0, 0.0, 1.0, 2.0, red)
+            quad16(mut fb, mut z, state(), untextured(), b"", 4.0, 0.0, 16.0, 16.0, 0.0, 1.0, 5.0, green)
+        } else {
+            quad16(mut fb, mut z, state(), untextured(), b"", 4.0, 0.0, 16.0, 16.0, 0.0, 1.0, 5.0, green)
+            quad16(mut fb, mut z, state(), untextured(), b"", 0.0, 0.0, 12.0, 16.0, 0.0, 1.0, 2.0, red)
+        }
+        assert(fb[8u64 * 16u64 + 8u64] == 0xff0000ffu32)
+        assert(fb[8u64 * 16u64 + 14u64] == 0xff00ff00u32)
+    }
+}
+
+test "depth flags, and equal depth passes" {
+    let red = rgba(255, 0, 0, 128)
+    let green = rgba(0, 255, 0, 128)
+    let fb = words(256, 0)
+    let z = floats(256)
+    quad16(mut fb, mut z, state(), untextured(), b"", 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 2.0, red)
+    quad16(mut fb, mut z, state(), untextured(), b"", 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 2.0, green)
+    assert(fb[0u64] == 0xff00ff00u32)
+    let s = state()
+    s.flags = TCC | NO_ZTEST | NO_ZWRITE
+    quad16(mut fb, mut z, s, untextured(), b"", 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 9.0, red)
+    assert(fb[0u64] == 0xff0000ffu32 && z[0u64] == 0.5)
+    s.flags = TCC | NO_ZWRITE
+    quad16(mut fb, mut z, s, untextured(), b"", 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, green)
+    assert(fb[0u64] == 0xff00ff00u32 && z[0u64] == 0.5)
+}
+
+test "blend modes" {
+    let modes: [u32; 7] = [SOURCE, ALPHA, ADD, SUBTRACT, DEST_ALPHA_ADD, DEST_FIX, LERP_FIX]
+    let fixes: [u32; 7] = [0, 0, 0, 0, 0, 64, 32]
+    let want: [u32; 7] = [
+        rgba(200, 100, 50, 255), rgba(150, 125, 125, 255), rgba(200, 200, 225, 255),
+        rgba(0, 100, 175, 255), rgba(150, 225, 255, 255), rgba(50, 75, 100, 255),
+        rgba(125, 137, 162, 255),
+    ]
+    for i in 0u64..7u64 {
+        let fb = words(256, rgba(100, 150, 200, 255))
+        let z = floats(256)
+        let s = state()
+        s.flags = TCC | modes[i]
+        s.fix = fixes[i]
+        quad16(mut fb, mut z, s, untextured(), b"", 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, rgba(200, 100, 50, 64))
+        assert(fb[0u64] == want[i])
+        assert(fb[255u64] == want[i])
+    }
+}
+
+test "blend results round down and clamp at zero" {
+    assert(combine(ALPHA, 0, 3, 64, 0) == 1u32)
+    assert(combine(SUBTRACT, 3, 10, 64, 0) == 8u32)
+    assert(combine(SUBTRACT, 255, 10, 255, 0) == 0u32)
+    assert(combine(ADD, 200, 200, 128, 0) == 255u32)
+}
+
+test "modulation, tint and texture alpha" {
+    let data = texels([rgba(200, 100, 50, 255)])
+    let tex = texture_rgba(1, 1, 0)
+    let fb = words(256, 0)
+    let z = floats(256)
+    let s = state()
+    s.flags = TCC | NO_ZTEST
+    quad16(mut fb, mut z, s, tex, data, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, WHITE)
+    assert(fb[0u64] == rgba(200, 100, 50, 255))
+    quad16(mut fb, mut z, s, tex, data, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, rgba(64, 255, 128, 128))
+    assert(fb[0u64] == rgba(100, 199, 50, 255))
+    s.tint = rgba(64, 128, 0, 128)
+    quad16(mut fb, mut z, s, tex, data, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, WHITE)
+    assert(fb[0u64] == rgba(100, 100, 0, 255))
+    // Opaque texture alpha times vertex alpha 0.5, over black.
+    s.tint = WHITE
+    s.flags = TCC | NO_ZTEST | ALPHA
+    clear(mut fb, 0xff000000u32)
+    quad16(mut fb, mut z, s, tex, data, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, rgba(128, 128, 128, 64))
+    assert(fb[0u64] == rgba(100, 50, 25, 255))
+    // A clear texel: invisible with TCC, solid without it.
+    let empty = texels([rgba(200, 100, 50, 0)])
+    clear(mut fb, 0xff000000u32)
+    quad16(mut fb, mut z, s, tex, empty, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, WHITE)
+    assert(fb[0u64] == 0xff000000u32)
+    s.flags = NO_ZTEST | ALPHA
+    quad16(mut fb, mut z, s, tex, empty, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, WHITE)
+    assert(fb[0u64] == rgba(200, 100, 50, 255))
+}
+
+test "the alpha test discards colour and depth" {
+    let fb = words(256, 0)
+    let z = floats(256)
+    let s = leaf_state(TCC | ALPHA_TEST, 65u32 | (40u32 << 8u32))
+    assert(s.aref == 65u32 && s.fix == 40u32)
+    quad16(mut fb, mut z, s, untextured(), b"", 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, rgba(255, 255, 255, 64))
+    assert(fb[0u64] == 0u32 && z[0u64] == 0.0)
+    s.aref = 64
+    quad16(mut fb, mut z, s, untextured(), b"", 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, rgba(255, 255, 255, 64))
+    assert(fb[0u64] == 0xffffffffu32 && z[0u64] == 1.0)
+}
+
+test "clamp and repeat" {
+    // Three texels exercise the path for sizes that are not powers of two.
+    for size in 2u32..5u32 {
+        let list: Vec<u32> = Vec.with_capacity(4u64)
+        for i in 0u32..size { list.push(rgba(10u32 * (i + 1u32), 0, 0, 255)) }
+        let data = texels(list)
+        let tex = texture_rgba(size, 1, 0)
+        for clamped in 0u32..2u32 {
+            let s = state()
+            s.flags = TCC | NO_ZTEST | if clamped == 1u32 { CLAMP_U } else { 0u32 }
+            let fb = words(256, 0)
+            let z = floats(256)
+            // u runs from -1 to 3 over 16 pixels.
+            quad16(mut fb, mut z, s, tex, data, 0.0, 0.0, 16.0, 16.0, -1.0, 3.0, 1.0, WHITE)
+            for x in 0u64..16u64 {
+                let u = -1.0 + (x.to_f32() + 0.5) / 4.0
+                let n = size.to_i32()
+                let i = std.f32.floor(u * size.to_f32()).to_i32()
+                let k = if clamped == 1u32 {
+                    if i < 0 { 0 } else if i >= n { n - 1 } else { i }
+                } else {
+                    ((i % n) + n) % n
+                }
+                assert((fb[x] & 255u32) == 10u32 * (k.to_u32() + 1u32))
+            }
+        }
+    }
+}
+
+test "bilinear filtering" {
+    let data = texels([rgba(0, 0, 0, 255), rgba(200, 100, 50, 255)])
+    let tex = texture_rgba(2, 1, 0)
+    let axis = Axis.of(2, true)
+    let one = Axis.of(1, true)
+    assert(filtered(tex, data, axis, one, 0.5, 0.5) == rgba(100, 50, 25, 255))
+    assert(filtered(tex, data, axis, one, 0.25, 0.5) == rgba(0, 0, 0, 255))
+    assert(filtered(tex, data, axis, one, 0.75, 0.5) == rgba(200, 100, 50, 255))
+    assert(filtered(tex, data, axis, one, -3.0, 0.5) == rgba(0, 0, 0, 255))
+    // Repeating, u = 0 is halfway between the last texel and the first.
+    assert(filtered(tex, data, Axis.of(2, false), one, 0.0, 0.5) == rgba(100, 50, 25, 255))
+    let fb = words(256, 0)
+    let z = floats(256)
+    let s = state()
+    s.flags = TCC | BILINEAR | CLAMP_U | CLAMP_V
+    quad16(mut fb, mut z, s, tex, data, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, WHITE)
+    assert(fb[0u64] == rgba(0, 0, 0, 255))
+    assert(fb[15u64] == rgba(200, 100, 50, 255))
+    // u at pixel 7 is 15/32: seven sixteenths of the way.
+    assert(fb[7u64] == rgba(88, 44, 22, 255))
+}
+
+test "indexed textures use the palette" {
+    let data: Vec<u8> = Vec.with_capacity(1028u64)
+    for i in 0u32..256u32 { data.push_u32_le(rgba(255u32 - i, i, 7, 255)) }
+    data.push(3u8)
+    data.push(200u8)
+    let tex = texture_indexed(2, 1, 1024, 0)
+    let fb = words(256, 0)
+    let z = floats(256)
+    quad16(mut fb, mut z, state(), tex, data, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, 1.0, WHITE)
+    assert(fb[0u64] == rgba(252, 3, 7, 255))
+    assert(fb[15u64] == rgba(55, 200, 7, 255))
+}
+
+test "vertex colour interpolates, with perspective unless affine" {
+    for affine in 0u32..2u32 {
+        let fb = words(4096, 0)
+        let z = floats(4096)
+        let t = target(64, 64)
+        let s = state()
+        if affine == 1u32 { s.flags = TCC | AFFINE_COLOUR }
+        let black = rgba(0, 0, 0, 128)
+        let lit = rgba(240, 0, 0, 128)
+        // Black on the near left edge, bright on the right edge, four times as far.
+        let a = at(64.0, 64.0, 0.0, 0.0, 1.0, 0.0, 0.0, black)
+        let b = at(64.0, 64.0, 64.0, 0.0, 4.0, 0.0, 0.0, lit)
+        let c = at(64.0, 64.0, 0.0, 64.0, 1.0, 0.0, 0.0, black)
+        let d = at(64.0, 64.0, 64.0, 64.0, 4.0, 0.0, 0.0, lit)
+        let _ = triangle(t, mut fb, mut z, s, untextured(), b"", a, b, c)
+        let _ = triangle(t, mut fb, mut z, s, untextured(), b"", b, d, c)
+        for x in 0u64..64u64 {
+            let k = (x.to_f32() + 0.5) / 64.0
+            let want = if affine == 1u32 { 240.0 * k } else { 240.0 * (k * 0.25) / (1.0 - k + k * 0.25) }
+            assert(std.f32.abs((fb[20u64 * 64u64 + x] & 255u32).to_f32() - want) <= 1.0)
+        }
+    }
+}
+
+test "culling" {
+    let t = target(16, 16)
+    // As seen on screen a, c, b runs counter-clockwise: a front face.
+    let a = p16(2.0, 2.0, WHITE)
+    let b = p16(10.0, 2.0, WHITE)
+    let c = p16(2.0, 10.0, WHITE)
+    let fb = words(256, 0)
+    let z = floats(256)
+    let s = state()
+    s.cull = CULL_BACK
+    assert(!triangle(t, mut fb, mut z, s, untextured(), b"", a, b, c))
+    assert(fb[3u64 * 16u64 + 3u64] == 0u32)
+    assert(triangle(t, mut fb, mut z, s, untextured(), b"", a, c, b))
+    assert(fb[3u64 * 16u64 + 3u64] != 0u32)
+    s.cull = CULL_FRONT
+    assert(!triangle(t, mut fb, mut z, s, untextured(), b"", a, c, b))
+    assert(triangle(t, mut fb, mut z, s, untextured(), b"", a, b, c))
+}
+
+test "huge and unseen triangles" {
+    let t = target(16, 16)
+    let s = state()
+    s.flags = TCC | ADD | NO_ZTEST
+    let one = rgba(1, 0, 0, 128)
+    let fb = words(256, 0xff000000u32)
+    let z = floats(256)
+    // Far past the guard band on every side: each pixel once.
+    assert(triangle(t, mut fb, mut z, s, untextured(), b"", p16(-1.0e6, -1.0e6, one), p16(3.0e6, -1.0e6, one), p16(-1.0e6, 3.0e6, one)))
+    for i in 0u64..256u64 { assert(fb[i] == 0xff000001u32) }
+    // Behind the camera, off to one side, degenerate and not a number.
+    let back = at(16.0, 16.0, 8.0, 8.0, -1.0, 0.0, 0.0, one)
+    assert(!triangle(t, mut fb, mut z, s, untextured(), b"", back, back, back))
+    assert(!triangle(t, mut fb, mut z, s, untextured(), b"", p16(20.0, 0.0, one), p16(30.0, 0.0, one), p16(20.0, 9.0, one)))
+    assert(!triangle(t, mut fb, mut z, s, untextured(), b"", p16(1.0, 1.0, one), p16(5.0, 5.0, one), p16(9.0, 9.0, one)))
+    let bad = at(16.0, 16.0, std.f32.sqrt(-1.0), 8.0, 1.0, 0.0, 0.0, one)
+    assert(!triangle(t, mut fb, mut z, s, untextured(), b"", bad, p16(16.0, 0.0, one), p16(0.0, 16.0, one)))
+    for i in 0u64..256u64 { assert(fb[i] == 0xff000001u32) }
+}
+
+test "viewport and row bands" {
+    let s = state()
+    let red = rgba(255, 0, 0, 128)
+    let t = target(16, 16)
+    t.vx = 4.0
+    t.vy = 2.0
+    t.vw = 8.0
+    t.vh = 8.0
+    let fb = words(256, 0)
+    let z = floats(256)
+    // Twice the size of the viewport: drawing stops at its edges.
+    let a = ClipVertex { x: -2.0, y: 2.0, w: 1.0, u: 0.0, v: 0.0, rgba: red }
+    let b = ClipVertex { x: 6.0, y: 2.0, w: 1.0, u: 0.0, v: 0.0, rgba: red }
+    let c = ClipVertex { x: -2.0, y: -6.0, w: 1.0, u: 0.0, v: 0.0, rgba: red }
+    assert(triangle(t, mut fb, mut z, s, untextured(), b"", a, b, c))
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let inside = x >= 4u64 && x < 12u64 && y >= 2u64 && y < 10u64
+            assert(fb[y * 16u64 + x] == if inside { 0xff0000ffu32 } else { 0u32 })
+        }
+    }
+    // Rows 5..9 alone, in slices of their own.
+    t.y0 = 5
+    t.y1 = 9
+    let band = words(64, 0)
+    let band_z = floats(64)
+    assert(triangle(t, mut band, mut band_z, s, untextured(), b"", a, b, c))
+    for i in 0u64..64u64 { assert(band[i] == fb[5u64 * 16u64 + i]) }
+}
+
+test "a billboard faces the camera" {
+    let t = target(64, 64)
+    let data = texels([rgba(10, 0, 0, 255), rgba(20, 0, 0, 255), rgba(30, 0, 0, 255), rgba(40, 0, 0, 255)])
+    let tex = texture_rgba(2, 2, 0)
+    let fb = words(4096, 0)
+    let z = floats(4096)
+    let corners: [Vertex; 4] = [
+        Vertex { x: -1.0, y: 1.0, z: 0.0, u: 0.0, v: 0.0, rgba: WHITE },
+        Vertex { x: 1.0, y: 1.0, z: 0.0, u: 1.0, v: 0.0, rgba: WHITE },
+        Vertex { x: -1.0, y: -1.0, z: 0.0, u: 0.0, v: 1.0, rgba: WHITE },
+        Vertex { x: 1.0, y: -1.0, z: 0.0, u: 1.0, v: 1.0, rgba: WHITE },
+    ]
+    // Four away with a 90 degree view: the 2 x 2 quad covers 16 x 16 pixels.
+    let s = state()
+    s.cull = CULL_BACK
+    let n = billboard(t, mut fb, mut z, s, tex, data, translate(0.0, 0.0, -4.0), perspective(std.f32.HALF_PI, 1.0, 0.1), [0.0, 0.0, 0.0], corners)
+    assert(n == 2u32)
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let inside = x >= 24u64 && x < 40u64 && y >= 24u64 && y < 40u64
+            let want = if !inside { 0u32 } else {
+                rgba(10u32 + if x >= 32u64 { 10u32 } else { 0u32 } + if y >= 32u64 { 20u32 } else { 0u32 }, 0, 0, 255)
+            }
+            assert(fb[y * 64u64 + x] == want)
+        }
+    }
+}
+
+test "matrices" {
+    let m = mul(translate(1.0, 2.0, 3.0), translate(10.0, 20.0, 30.0))
+    let v = transform(m, Vertex { x: 1.0, y: 1.0, z: 1.0, u: 0.5, v: 0.25, rgba: 7 })
+    assert(v.x == 12.0 && v.y == 23.0 && v.w == 1.0 && v.u == 0.5 && v.v == 0.25 && v.rgba == 7u32)
+    let p = transform(perspective(std.f32.HALF_PI, 2.0, 0.5), Vertex { x: 4.0, y: 2.0, z: -4.0, u: 0.0, v: 0.0, rgba: 0 })
+    assert(std.f32.abs(p.x - 2.0) < 0.001 && std.f32.abs(p.y - 2.0) < 0.001 && p.w == 4.0)
+}
+
+/// Draws the same affine quad through the fast path and the generic fill
+/// (forced by CLAMP flags, with texture coordinates inside 0..1), and checks
+/// that every pixel and depth matches.
+priv fn fast_same(t: Target, s: State, tex: Texture, data: [u8], a: ClipVertex, b: ClipVertex, c: ClipVertex, d: ClipVertex, base: Vec<u32>) {
+    let fast_fb = words(base.len(), 0)
+    let fast_z = floats(base.len())
+    let slow_fb = words(base.len(), 0)
+    let slow_z = floats(base.len())
+    for i in 0u64..base.len() { fast_fb[i] = base[i]; slow_fb[i] = base[i] }
+    let _ = triangle(t, mut fast_fb, mut fast_z, s, tex, data, a, b, c)
+    let _ = triangle(t, mut fast_fb, mut fast_z, s, tex, data, b, d, c)
+    let g = s
+    g.flags = g.flags | CLAMP_U | CLAMP_V
+    let _ = triangle(t, mut slow_fb, mut slow_z, g, tex, data, a, b, c)
+    let _ = triangle(t, mut slow_fb, mut slow_z, g, tex, data, b, d, c)
+    for i in 0u64..base.len() {
+        assert(fast_fb[i] == slow_fb[i])
+        assert(fast_z[i] == slow_z[i])
+    }
+}
+
+test "affine fast path matches the generic fill for opaque, alpha test and blend" {
+    // 8x8 indexed texture with every kind of alpha; texels are (x*7+y*3) & 63.
+    let data: Vec<u8> = Vec.with_capacity(1024u64 + 64u64)
+    for i in 0u32..256u32 {
+        data.push_u32_le(rgba((i * 29u32) & 255u32, (i * 53u32) & 255u32, (i * 97u32) & 255u32, (i * 17u32) & 255u32))
+    }
+    for y in 0u32..8u32 {
+        for x in 0u32..8u32 { data.push(((x * 7u32 + y * 3u32) & 63u32).to_u8()) }
+    }
+    let tex = texture_indexed(8, 8, 1024, 0)
+    let t = target(64, 64)
+    // Large enough for the four-pixel vector loop and a scalar tail. Texture
+    // coordinates stay in (0, 1), so the reference CLAMP is the same as repeat.
+    let a = at(64.0, 64.0, 2.0, 2.0, 1.5, 0.01, 0.02, rgba(120, 90, 60, 128))
+    let b = at(64.0, 64.0, 62.0, 2.0, 2.5, 0.97, 0.05, rgba(128, 128, 128, 128))
+    let c = at(64.0, 64.0, 2.0, 62.0, 2.0, 0.03, 0.95, rgba(20, 110, 128, 128))
+    let d = at(64.0, 64.0, 62.0, 62.0, 1.2, 0.99, 0.98, rgba(128, 40, 80, 128))
+    let base = words(4096, 0x11223344u32)
+
+    let src = state()
+    src.flags = TCC | AFFINE_COLOUR
+    fast_same(t, src, tex, data, a, b, c, d, base)
+
+    let tested = state()
+    tested.flags = TCC | AFFINE_COLOUR | ALPHA_TEST
+    tested.aref = 40
+    fast_same(t, tested, tex, data, a, b, c, d, base)
+
+    // Flat white vertex colour takes the shortest opaque row.
+    let w = rgba(128, 128, 128, 128)
+    let aw = at(64.0, 64.0, 2.0, 2.0, 1.5, 0.01, 0.02, w)
+    let bw = at(64.0, 64.0, 62.0, 2.0, 2.5, 0.97, 0.05, w)
+    let cw = at(64.0, 64.0, 2.0, 62.0, 2.0, 0.03, 0.95, w)
+    let dw = at(64.0, 64.0, 62.0, 62.0, 1.2, 0.99, 0.98, w)
+    fast_same(t, tested, tex, data, aw, bw, cw, dw, base)
+
+    // Alpha blend over a varying destination, with a flat vertex alpha of 128.
+    let fb_base: Vec<u32> = Vec.with_capacity(4096u64)
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let xu = x.to_u32()
+            let yu = y.to_u32()
+            fb_base.push(0xff000000u32 | ((xu * 3u32 & 255u32) << 16u32) | ((yu * 5u32 & 255u32) << 8u32) | (xu ^ yu))
+        }
+    }
+    let blend = state()
+    blend.flags = TCC | AFFINE_COLOUR | ALPHA_TEST | ALPHA | NO_ZWRITE
+    blend.aref = 30
+    fast_same(t, blend, tex, data, a, b, c, d, fb_base)
+
+    // Vertex alpha differs per vertex (flat and gradient), still under 128.
+    let av = at(64.0, 64.0, 2.0, 2.0, 1.5, 0.01, 0.02, rgba(90, 60, 40, 128))
+    let bv = at(64.0, 64.0, 62.0, 2.0, 2.5, 0.97, 0.05, rgba(40, 100, 80, 32))
+    let cv = at(64.0, 64.0, 2.0, 62.0, 2.0, 0.03, 0.95, rgba(110, 50, 120, 96))
+    let dv = at(64.0, 64.0, 62.0, 62.0, 1.2, 0.99, 0.98, rgba(60, 80, 40, 64))
+    fast_same(t, blend, tex, data, av, bv, cv, dv, fb_base)
+    let af = at(64.0, 64.0, 2.0, 2.0, 1.5, 0.01, 0.02, rgba(90, 60, 40, 96))
+    let bf = at(64.0, 64.0, 62.0, 2.0, 2.5, 0.97, 0.05, rgba(90, 60, 40, 96))
+    let cf = at(64.0, 64.0, 2.0, 62.0, 2.0, 0.03, 0.95, rgba(90, 60, 40, 96))
+    let df = at(64.0, 64.0, 62.0, 62.0, 1.2, 0.99, 0.98, rgba(90, 60, 40, 96))
+    fast_same(t, blend, tex, data, af, bf, cf, df, fb_base)
+}
+
+test "direct RGBA affine fast path matches the generic fill" {
+    let data: Vec<u8> = Vec.with_capacity(4u64 * 4u64 * 4u64)
+    for i in 0u32..16u32 {
+        data.push_u32_le(rgba((i * 40u32) & 255u32, (i * 70u32) & 255u32, (i * 110u32) & 255u32, (i * 30u32) & 255u32))
+    }
+    let tex = texture_rgba(4, 4, 0)
+    let t = target(64, 64)
+    let a = at(64.0, 64.0, 2.0, 2.0, 1.5, 0.02, 0.02, rgba(100, 80, 60, 128))
+    let b = at(64.0, 64.0, 62.0, 2.0, 2.5, 0.98, 0.03, rgba(128, 128, 128, 128))
+    let c = at(64.0, 64.0, 2.0, 62.0, 2.0, 0.02, 0.97, rgba(40, 90, 128, 128))
+    let d = at(64.0, 64.0, 62.0, 62.0, 1.2, 0.98, 0.98, rgba(128, 60, 90, 128))
+    let base = words(4096, 0x11223344u32)
+    let s = state()
+    s.flags = TCC | AFFINE_COLOUR
+    fast_same(t, s, tex, data, a, b, c, d, base)
+    let tested = state()
+    tested.flags = TCC | AFFINE_COLOUR | ALPHA_TEST
+    tested.aref = 50
+    fast_same(t, tested, tex, data, a, b, c, d, base)
+}
+
+test "fast path's four-pixel early depth check skips exactly what the generic path rejects" {
+    let data: Vec<u8> = Vec.with_capacity(1024u64 + 64u64)
+    for i in 0u32..256u32 {
+        data.push_u32_le(rgba((i * 31u32) & 255u32, (i * 47u32) & 255u32, (i * 83u32) & 255u32, 255u32))
+    }
+    for y in 0u32..8u32 {
+        for x in 0u32..8u32 { data.push(((x * 5u32 + y * 11u32) & 63u32).to_u8()) }
+    }
+    let tex = texture_indexed(8, 8, 1024, 0)
+    let t = target(32, 32)
+    let a = at(32.0, 32.0, 1.0, 1.0, 2.0, 0.02, 0.02, rgba(110, 80, 70, 128))
+    let b = at(32.0, 32.0, 31.0, 1.0, 1.5, 0.98, 0.04, rgba(60, 120, 100, 128))
+    let c = at(32.0, 32.0, 1.0, 31.0, 2.4, 0.04, 0.97, rgba(80, 70, 128, 128))
+    let d = at(32.0, 32.0, 31.0, 31.0, 2.2, 0.96, 0.96, rgba(120, 100, 60, 128))
+    let fast_fb = words(1024, 0x11223344u32)
+    let slow_fb = words(1024, 0x11223344u32)
+    let fast_z = floats(1024)
+    let slow_z = floats(1024)
+    // A noisy pre-filled depth buffer: some pixels keep the background, some are nearer than the quad.
+    for i in 0u64..1024u64 {
+        let z = ((i * 37u64 + 11u64) % 29u64).to_f32() / 14.0
+        fast_z[i] = z
+        slow_z[i] = z
+    }
+    let s = state()
+    s.flags = TCC | AFFINE_COLOUR
+    let _ = triangle(t, mut fast_fb, mut fast_z, s, tex, data, a, b, c)
+    let _ = triangle(t, mut fast_fb, mut fast_z, s, tex, data, b, d, c)
+    let g = s
+    g.flags = g.flags | CLAMP_U | CLAMP_V
+    let _ = triangle(t, mut slow_fb, mut slow_z, g, tex, data, a, b, c)
+    let _ = triangle(t, mut slow_fb, mut slow_z, g, tex, data, b, d, c)
+    let kept = 0u32
+    for i in 0u64..1024u64 {
+        assert(fast_fb[i] == slow_fb[i])
+        assert(fast_z[i] == slow_z[i])
+        if fast_fb[i] == 0x11223344u32 { kept += 1u32 }
+    }
+    assert(kept > 50u32)
+}
+
+test "clamped affine fast path matches the generic clamp" {
+    // 4x1 texture: texel k is red 10*(k+1).
+    let data: Vec<u8> = Vec.with_capacity(1024u64 + 4u64)
+    for i in 0u32..256u32 {
+        let r = if i < 4u32 { 10u32 * (i + 1u32) } else { 0u32 }
+        data.push_u32_le(rgba(r, 0, 0, 255))
+    }
+    for i in 0u32..4u32 { data.push(i.to_u8()) }
+    let tex = texture_indexed(4, 1, 1024, 0)
+    let t = target(64, 16)
+    let a = at(64.0, 16.0, 0.0, 0.0, 1.0, -1.0, 0.0, WHITE)
+    let b = at(64.0, 16.0, 64.0, 0.0, 1.0, 5.0, 0.0, WHITE)
+    let c = at(64.0, 16.0, 0.0, 16.0, 1.0, -1.0, 1.0, WHITE)
+    let d = at(64.0, 16.0, 64.0, 16.0, 1.0, 5.0, 1.0, WHITE)
+    // Fast clamp path.
+    let fb = words(1024, 0)
+    let z = floats(1024)
+    let s = state()
+    s.flags = TCC | AFFINE_COLOUR | CLAMP_U | CLAMP_V
+    let _ = triangle(t, mut fb, mut z, s, tex, data, a, b, c)
+    let _ = triangle(t, mut fb, mut z, s, tex, data, b, d, c)
+    // Same frame through the generic fill (NO_ZWRITE only suppresses depth, not colour).
+    let gfb = words(1024, 0)
+    let gz = floats(1024)
+    let g = s
+    g.flags = g.flags | NO_ZWRITE
+    let _ = triangle(t, mut gfb, mut gz, g, tex, data, a, b, c)
+    let _ = triangle(t, mut gfb, mut gz, g, tex, data, b, d, c)
+    for i in 0u64..1024u64 { assert(fb[i] == gfb[i]) }
+    // Also check the exact clamped texels along a row.
+    assert((fb[8u64 * 64u64] & 255u32) == 10u32)
+    assert((fb[8u64 * 64u64 + 63u64] & 255u32) == 40u32)
+}

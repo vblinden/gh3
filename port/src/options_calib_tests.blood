@@ -1,0 +1,463 @@
+namespace gh3.menugame
+
+// The calibration screens opened from VIDEO/CONTROLLER: the disc's
+// create_calibrate_lag_menu, create_whammy_bar_calibration_menu and
+// create_star_power_trigger_calibration_menu run in sub_vm.
+
+const CAT: f32 = 1.0f32 / 60.0f32
+const CAUP: u32 = 1u32 << 9u32
+const CADOWN: u32 = 1u32 << 10u32
+const CARIGHT: u32 = 1u32 << 12u32
+const CAACCEPT: u32 = 1u32 << 13u32
+const CABACK: u32 = 1u32 << 14u32
+const CADOWN_HOLD: u32 = 1u32 << 10u32
+const CAUP_HOLD: u32 = 1u32 << 9u32
+
+fn caky(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn cafile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn canear(a: f32, b: f32) -> bool { a - b < 0.06f32 && b - a < 0.06f32 }
+fn ca_el(vm: gh3.qb.Vm, name: str) -> gh3.qb.Element { gh3.qb.element(vm, caky(name)) }
+fn ca_has(vm: gh3.qb.Vm, name: str) -> bool { gh3.qb.element_exists(vm, caky(name)) }
+fn ca_text(vm: gh3.qb.Vm, blob: [u8], name: str) -> bool {
+    let e = ca_el(vm, name)
+    e.kind == gh3.qb.KIND_TEXT || e.kind == gh3.qb.KIND_TEXTBLOCK
+}
+fn ca_text_is(vm: gh3.qb.Vm, blob: [u8], name: str, text: str) -> bool {
+    let e = ca_el(vm, name)
+    let have = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = text
+    if have.len() != want.len() { return false }
+    for i in 0u64..have.len() { if have[i] != want[i] { return false } }
+    true
+}
+fn ca_circle_name(i: u32) -> str {
+    if i == 0u32 { "circle0" } else if i == 1u32 { "circle1" } else { "circle2" }
+}
+
+fn ca_tag(vm: gh3.qb.Vm, key: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_tag(vm, caky("user_options"), caky(key)))
+}
+fn ca_set_tag(mut vm: gh3.qb.Vm, key: str, v: f32) {
+    let sec = caky("user_options")
+    let k = caky(key)
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == sec && vm.global_tags[i.to_u64()].key == k {
+            vm.global_tags[i.to_u64()].value = gh3.qb.float(v)
+            return
+        }
+    }
+}
+fn ca_updates(mut vm: gh3.qb.Vm, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut vm, blob, 0.0, CAT) }
+}
+fn ca_open(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+}
+fn ca_enter_video(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    ca_open(mut st, blob, art)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEO)
+}
+fn ca_enter_controller(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    ca_open(mut st, blob, art)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CONTROLLER)
+}
+fn ca_global(vm: gh3.qb.Vm, name: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_value(vm, caky(name)))
+}
+fn ca_white_art() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G'); out.push('H'); out.push('3'); out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+test "video Calibrate Lag opens the disc's lag calibration screen" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ca_enter_video(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_CALIB_LAG
+    assert st.calib_return == gh3.qb.SUB_VIDEO
+    assert ca_has(st.sub_vm, "cl_container")
+    assert ca_has(st.sub_vm, "cl_vmenu")
+    assert ca_has(st.sub_vm, "calibrate_calibrate_option")
+    assert ca_has(st.sub_vm, "calibrate_reset_option")
+    assert ca_has(st.sub_vm, "calibrate_manual_option")
+    assert ca_has(st.sub_vm, "calibrate_lag_hilite")
+    assert ca_has(st.sub_vm, "calibrate_lag_target")
+    assert ca_has(st.sub_vm, "cl_manual_adjust_up_arrow")
+    assert ca_has(st.sub_vm, "cl_manual_adjust_down_arrow")
+    assert ca_text_is(st.sub_vm, blob, "lag_offset_text", "0 ms")
+    assert ca_el(st.sub_vm, "cl_manual_adjust_up_arrow").texture == caky("Online_Arrow")
+    assert ca_el(st.sub_vm, "calibrate_lag_target").texture == caky("Options_Calibrate_Target")
+    assert ca_el(st.sub_vm, "calibrate_lag_hilite").texture == caky("Options_Calibrate_Hilite")
+    // the two helper text blocks and the title/sprites are in the VM
+    let titles = 0u32
+    for i in 0u32..gh3.qb.element_count(st.sub_vm) {
+        let e = gh3.qb.element_at(st.sub_vm, i)
+        let p = gh3.qb.placed(st.sub_vm, e.id)
+        if e.kind == gh3.qb.KIND_TEXT || e.kind == gh3.qb.KIND_TEXTBLOCK { titles += 1u32 }
+        let _ = p
+    }
+    assert titles >= 6u32
+    assert ca_global(st.sub_vm, "calibrate_lag_dirty") == 0.0
+    ca_updates(mut st.sub_vm, blob, 4u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    // Focused row starts on CALIBRATE; Down moves through RESET to manual.
+    assert st.sub_focus == 0u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32 && st.sub_vm.error == gh3.qb.OK
+    ca_updates(mut st.sub_vm, blob, 2u32)
+    assert canear(ca_el(st.sub_vm, "calibrate_lag_hilite").y, 475.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 2u32
+    ca_updates(mut st.sub_vm, blob, 2u32)
+    assert canear(ca_el(st.sub_vm, "calibrate_lag_hilite").y, 525.0)
+
+    // Manual adjustment: Enter opens handler, Up/Down change the tag and text.
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ca_has(st.sub_vm, "cl_manual_adjust_handler")
+    for _ in 0u32..3u32 { assert gh3.qb.menu_step_sub(mut st, blob, CAUP) == gh3.qb.SUB_STEP_MOVE }
+    assert ca_tag(st.sub_vm, "lag_calibration") == 3.0
+    assert ca_text_is(st.sub_vm, blob, "lag_offset_text", "3 ms")
+    assert ca_global(st.sub_vm, "calibrate_lag_dirty") == 1.0
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert ca_tag(st.sub_vm, "lag_calibration") == 2.0
+    assert ca_text_is(st.sub_vm, blob, "lag_offset_text", "2 ms")
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert !ca_has(st.sub_vm, "cl_manual_adjust_handler")
+    assert st.sub_vm.error == gh3.qb.OK
+
+    // Back to RESET and Enter puts lag_calibration back to 0.
+    assert gh3.qb.menu_step_sub(mut st, blob, CAUP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ca_tag(st.sub_vm, "lag_calibration") == 0.0
+    assert ca_text_is(st.sub_vm, blob, "lag_offset_text", "0 ms")
+    assert st.sub_vm.error == gh3.qb.OK
+
+    // Back returns to VIDEO and carries the tag to the main VM.
+    assert !ca_has(st.sub_vm, "cl_manual_adjust_handler")
+    assert ca_has(st.sub_vm, "cl_vmenu")
+    assert st.sub_built
+    assert gh3.qb.menu_step_sub(mut st, blob, CABACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_VIDEO && st.sub_vm.error == gh3.qb.OK
+    assert ca_has(st.sub_vm, "vs_vmenu")
+    assert ca_tag(st.vm, "lag_calibration") == 0.0
+}
+
+test "lag calibration starts circles and controller keeps the running screen alive" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ca_enter_video(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_kind == gh3.qb.SUB_CALIB_LAG
+    // CALIBRATE is focused; Enter runs menu_calibrate_lag_create_circles.
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !ca_has(st.sub_vm, "cl_vmenu")
+    assert ca_has(st.sub_vm, "cl_countdown_circle")
+    assert ca_has(st.sub_vm, "cl_countdown_text")
+    assert ca_global(st.sub_vm, "cl_ready_for_input") == 0.0
+    ca_updates(mut st.sub_vm, blob, 30u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    // After the calls the game handles Up/Down; Back leaves to VIDEO.
+    assert gh3.qb.menu_step_sub(mut st, blob, CABACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_VIDEO && st.sub_vm.error == gh3.qb.OK
+    assert ca_has(st.sub_vm, "vs_vmenu")
+}
+
+test "whammy bar calibration opens from CONTROLLER, reads axis and stores tag" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ca_enter_controller(mut st, blob, art)
+    // whammy row is focusable in the port (IsGuitarController is false, row
+    // made focusable by options_sub for the keyboard/pad axis fallback)
+    let wrow = ca_el(st.sub_vm, "cs_calibrate_whammy_menu_item")
+    assert gh3.qb.focusable(st.sub_vm, wrow.id)
+    assert gh3.qb.element_count(st.sub_vm) == 42u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 2u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_CALIB_WHAMMY
+    assert st.calib_return == gh3.qb.SUB_CONTROLLER
+    assert ca_has(st.sub_vm, "wbc_container")
+    assert ca_has(st.sub_vm, "wbc_poster_1")
+    assert ca_has(st.sub_vm, "wbc_poster_2")
+    assert ca_has(st.sub_vm, "resting_message")
+    // Default resting_whammy_position_device_0 is -0.76 and input_bits 0 maps
+    // to rightx -0.76: the resting message is shown and poster 1 is opaque.
+    assert !ca_el(st.sub_vm, "resting_message").hidden
+    assert canear(ca_el(st.sub_vm, "wbc_poster_1").alpha, 1.0)
+    // Hold DOWN (keyboard whammy fallback): rightx 0.24, message hides and
+    // the poster alpha follows script menu_whammy_bar_do_poster_morph.
+    st.sub_vm.input_bits = CADOWN_HOLD
+    ca_updates(mut st.sub_vm, blob, 2u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ca_el(st.sub_vm, "resting_message").hidden
+    assert canear(ca_el(st.sub_vm, "wbc_poster_1").alpha, 0.38)
+    // Release: back at rest, message shown again, poster alpha 1.
+    st.sub_vm.input_bits = 0u32
+    ca_updates(mut st.sub_vm, blob, 2u32)
+    assert !ca_el(st.sub_vm, "resting_message").hidden
+    assert canear(ca_el(st.sub_vm, "wbc_poster_1").alpha, 1.0)
+    // Sample the resting position (Accept only): rightx -0.76, tag stays.
+    st.sub_vm.input_bits = CAACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert canear(ca_tag(st.sub_vm, "resting_whammy_position_device_0"), -0.76)
+    // Sample a pressed position: hold DOWN and Accept -> 0.24 stored.
+    st.sub_vm.input_bits = CADOWN_HOLD | CAACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert canear(ca_tag(st.sub_vm, "resting_whammy_position_device_0"), 0.24)
+    assert canear(ca_global(st.sub_vm, "SHOULD_WE_PLAY_WHAMMY_SOUND"), 1.0)
+    st.sub_vm.input_bits = 0u32
+    // Back destroys the screen and returns to the rebuilt CONTROLLER menu.
+    assert gh3.qb.menu_step_sub(mut st, blob, CABACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_CONTROLLER && st.sub_vm.error == gh3.qb.OK
+    assert ca_has(st.sub_vm, "cs_vmenu")
+    assert gh3.qb.element_count(st.sub_vm) == 42u32
+    assert canear(ca_tag(st.vm, "resting_whammy_position_device_0"), 0.24)
+}
+
+test "star power trigger calibration opens from CONTROLLER and measures tilt" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ca_enter_controller(mut st, blob, art)
+    // right on the whammy row opens the otherwise unreachable star-power
+    // trigger calibration action in the port.
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 2u32
+    assert CARIGHT == 4096u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CARIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_CALIB_STAR
+    assert st.calib_return == gh3.qb.SUB_CONTROLLER
+    assert ca_has(st.sub_vm, "spc_container")
+    assert ca_has(st.sub_vm, "star_calibration_text")
+    assert ca_has(st.sub_vm, "spc_pow")
+    assert ca_el(st.sub_vm, "spc_pow").hidden
+    assert ca_el(st.sub_vm, "spc_rotating_bg_lines").texture == caky("Options_Calibrate_Starpower_BG2")
+    assert ca_el(st.sub_vm, "spc_rotating_bg_planes").texture == caky("Options_Calibrate_Starpower_BG3")
+    // At rest (input_bits 0) righty is +1, v_dist clamps to 0 > threshold -1:
+    // pow stays hidden.
+    ca_updates(mut st.sub_vm, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ca_el(st.sub_vm, "spc_pow").hidden
+    assert ca_global(st.sub_vm, "g_spc_check_pow_bool") == 1.0
+    // Hold UP (keyboard tilt fallback): righty -1 <= threshold -1 -> pow shows.
+    st.sub_vm.input_bits = CAUP_HOLD
+    ca_updates(mut st.sub_vm, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !ca_el(st.sub_vm, "spc_pow").hidden
+    assert ca_global(st.sub_vm, "g_spc_check_pow_bool") == 0.0
+    // The bg lines rotate with the tilt (25 - 30 * -1 = 55, planes 50).
+    assert canear(ca_el(st.sub_vm, "spc_rotating_bg_lines").rot_angle, 55.0)
+    assert canear(ca_el(st.sub_vm, "spc_rotating_bg_planes").rot_angle, 50.0)
+    // Sample while raised: righty -1 stored (the default is -1).
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert canear(ca_tag(st.sub_vm, "star_power_position_device_0"), -1.0)
+    // Sample at rest clamps righty to 0 and stores 0.
+    st.sub_vm.input_bits = CAACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert canear(ca_tag(st.sub_vm, "star_power_position_device_0"), 0.0)
+    st.sub_vm.input_bits = 0u32
+    // Threshold 0 was just stored, so the pow is now shown at rest too.
+    ca_updates(mut st.sub_vm, blob, 5u32)
+    assert !ca_el(st.sub_vm, "spc_pow").hidden
+    assert gh3.qb.menu_step_sub(mut st, blob, CABACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_CONTROLLER && ca_has(st.sub_vm, "cs_vmenu")
+    assert canear(ca_tag(st.vm, "star_power_position_device_0"), 0.0)
+}
+
+test "lag calibration measures three late strums and stores the offset" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ca_enter_video(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK && !ca_has(st.sub_vm, "cl_vmenu")
+    // Countdown: 3 beats, then GO and 0.4 s; cl_ready_for_input becomes 1.
+    let ready = false
+    for _ in 0u32..400u32 {
+        gh3.qb.update(mut st.sub_vm, blob, 0.0, CAT)
+        if st.sub_vm.error != gh3.qb.OK { break }
+        if ca_global(st.sub_vm, "cl_ready_for_input") != 0.0 { ready = true; break }
+    }
+    assert ready && st.sub_vm.error == gh3.qb.OK
+    assert ca_has(st.sub_vm, "circle0")
+    // Strum (accept as the non-guitar ControllerMake x) when each of the
+    // first three circles is 30 px past the target (about +100 ms late).
+    let hits = 0u32
+    let guard = 0u32
+    // do_calibration_update waits one game frame per circle move, which is
+    // two engine updates, so circle0 needs ~72 frames (144 updates) after
+    // ready and each later circle 64 frames (128 updates) more.
+    while hits < 3u32 && guard < 800u32 {
+        let idx = ca_global(st.sub_vm, "calibrate_lag_circle_index").to_u32()
+        if idx < 3u32 {
+            let y = gh3.qb.placed(st.sub_vm, caky(ca_circle_name(idx))).y
+            if y >= 390.0f32 {
+                // WaitOneGameFrame lets do_calibration_update run every other
+                // update, so a press has to cover two updates.
+                st.sub_vm.input_bits = CAACCEPT
+                let changed = false
+                for _ in 0u32..4u32 {
+                    gh3.qb.update(mut st.sub_vm, blob, 0.0, CAT)
+                    if ca_global(st.sub_vm, "calibrate_lag_circle_index").to_u32() > idx {
+                        changed = true
+                        break
+                    }
+                }
+                st.sub_vm.input_bits = 0u32
+                if changed { hits += 1u32 }
+            } else {
+                gh3.qb.update(mut st.sub_vm, blob, 0.0, CAT)
+            }
+        } else { break }
+        assert st.sub_vm.error == gh3.qb.OK
+        guard += 1u32
+    }
+    assert hits == 3u32 && guard < 800u32
+    // The circle loop spawns kill_off_and_finish_calibration when all circles
+    // are gone; run it now so the test does not wait 15 circles more.
+    gh3.qb.spawn(mut st.sub_vm, blob, caky("kill_off_and_finish_calibration"))
+    if st.sub_vm.error != gh3.qb.OK { assert st.sub_vm.error == 99u32 }
+    assert st.sub_vm.error == gh3.qb.OK
+    // finish_up_calibration averages the middle results, sets the tag, waits
+    // 30 game frames, destroys and re-creates the menu.
+    ca_updates(mut st.sub_vm, blob, 60u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_CALIB_LAG && ca_has(st.sub_vm, "cl_vmenu")
+    assert ca_has(st.sub_vm, "calibrate_lag_hilite")
+    let lag = ca_tag(st.sub_vm, "lag_calibration")
+    assert lag > 50.0f32 && lag < 150.0f32
+    assert ca_global(st.sub_vm, "calibrate_lag_dirty") == 1.0
+    // The label displays the integer milliseconds.
+    assert ca_el(st.sub_vm, "lag_offset_text").text_len > 4u32
+    // Tags carry back to the main VM on Back.
+    assert gh3.qb.menu_step_sub(mut st, blob, CABACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_VIDEO && st.sub_vm.error == gh3.qb.OK
+    assert ca_tag(st.vm, "lag_calibration") > 50.0f32 && ca_tag(st.vm, "lag_calibration") < 150.0f32
+}
+
+test "analog whammy axis drives the calibration screen" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ca_enter_controller(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_kind == gh3.qb.SUB_CALIB_WHAMMY && st.sub_vm.error == gh3.qb.OK
+    // Whammy analog axis 500/1000: rightx = -0.76 + 0.5 = -0.26, so the bar
+    // reads deflected and Accept samples -0.26 into the resting tag.
+    st.sub_vm.whammy_input = 500u32
+    st.sub_vm.tilt_input = 0u32
+    ca_updates(mut st.sub_vm, blob, 2u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ca_el(st.sub_vm, "resting_message").hidden
+    st.sub_vm.input_bits = CAACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert canear(ca_tag(st.sub_vm, "resting_whammy_position_device_0"), -0.26)
+    st.sub_vm.input_bits = 0u32
+    st.sub_vm.whammy_input = 0u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CABACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_CONTROLLER
+}
+
+test "analog tilt axis drives the star power calibration screen" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ca_enter_controller(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CARIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_kind == gh3.qb.SUB_CALIB_STAR && st.sub_vm.error == gh3.qb.OK
+    // Full tilt 1000 -> righty -1 shows spc_pow and rotates lines to 55.
+    st.sub_vm.tilt_input = 1000u32
+    st.sub_vm.input_bits = 0u32
+    ca_updates(mut st.sub_vm, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !ca_el(st.sub_vm, "spc_pow").hidden
+    assert canear(ca_el(st.sub_vm, "spc_rotating_bg_lines").rot_angle, 55.0)
+    st.sub_vm.input_bits = CAACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert canear(ca_tag(st.sub_vm, "star_power_position_device_0"), -1.0)
+    // Half tilt 500 -> righty 0 clamps to 0 (hidden with default -1, lines 25).
+    st.sub_vm.input_bits = 0u32
+    st.sub_vm.tilt_input = 500u32
+    ca_updates(mut st.sub_vm, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ca_el(st.sub_vm, "spc_pow").hidden
+    assert canear(ca_el(st.sub_vm, "spc_rotating_bg_lines").rot_angle, 25.0)
+    st.sub_vm.input_bits = CAACCEPT
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert canear(ca_tag(st.sub_vm, "star_power_position_device_0"), 0.0)
+    st.sub_vm.input_bits = 0u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CABACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_CONTROLLER
+}
+
+test "calibration drawing: textures resolve and frames draw with white art" {
+    let blob = provide { std.sys.Host } { cafile("assets/qb.bin")? }
+    let art = ca_white_art()
+    let st = gh3.qb.MenuState {}
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    ca_enter_video(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_kind == gh3.qb.SUB_CALIB_LAG
+    ca_updates(mut st.sub_vm, blob, 3u32)
+    gh3.draw.clear(mut fb, 0u32)
+    let a = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    // Song_Summary_Circle_2p is not packed in art.bin yet (only drawn once
+    // calibration starts), so the initial menu has no missing texture.
+    assert a.no_texture == 0u32
+    assert a.no_font == 0u32
+    assert a.sprites > 5u32 && a.texts > 3u32
+
+    // Whammy screen.
+    ca_enter_controller(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CAACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_kind == gh3.qb.SUB_CALIB_WHAMMY
+    ca_updates(mut st.sub_vm, blob, 2u32)
+    gh3.draw.clear(mut fb, 0u32)
+    let w = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert w.no_texture == 0u32 && w.no_font == 0u32
+    assert w.sprites >= 4u32 && w.texts >= 5u32
+
+    // Star power trigger screen.
+    ca_enter_controller(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CADOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CARIGHT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_kind == gh3.qb.SUB_CALIB_STAR
+    ca_updates(mut st.sub_vm, blob, 2u32)
+    gh3.draw.clear(mut fb, 0u32)
+    let s = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert s.no_texture == 0u32 && s.no_font == 0u32
+    assert s.sprites >= 4u32 && s.texts >= 2u32
+}

@@ -1,0 +1,386 @@
+namespace gh3.savetest
+
+// Save format, restore, host requests and autosave (docs/PERSISTENCE.md).
+
+const ACCEPT: u32 = 1u32 << 13u32
+const UP: u32 = 1u32 << 9u32
+const DOWN: u32 = 1u32 << 10u32
+const BLIND: u32 = 1u32 << 30u32
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn put(mut vm: gh3.qb.Vm, section: str, keyname: str, v: gh3.qb.Value) {
+    let sec = key(section)
+    let k = key(keyname)
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == sec && vm.global_tags[i.to_u64()].key == k {
+            vm.global_tags[i.to_u64()].value = v
+            return
+        }
+    }
+    vm.global_tags[vm.tag_count.to_u64()] = gh3.qb.GlobalTag { section: sec, key: k, value: v }
+    vm.tag_count += 1u32
+}
+
+fn tag_num(vm: gh3.qb.Vm, section: str, keyname: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_tag(vm, key(section), key(keyname)))
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn bytes_start(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    for i in 0u64..b.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn art_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn has_text(vm: gh3.qb.Vm, blob: [u8], text: str) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_TEXT || e.kind == gh3.qb.KIND_TEXTBLOCK {
+            if bytes_equal(gh3.qb.text_of(vm, blob, e), text) { return true }
+        }
+    }
+    false
+}
+
+fn has_text_start(vm: gh3.qb.Vm, blob: [u8], text: str) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_TEXT || e.kind == gh3.qb.KIND_TEXTBLOCK {
+            if bytes_start(gh3.qb.text_of(vm, blob, e), text) { return true }
+        }
+    }
+    false
+}
+
+test "save format serializes, restores and rejects bad files" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    assert gh3.menuscript.build(mut vm, blob, art)
+
+    // user_options (audio/video/controller/autosave/cheats/calibration)
+    put(mut vm, "user_options", "band_volume", gh3.qb.int(7i32))
+    put(mut vm, "user_options", "guitar_volume", gh3.qb.int(4i32))
+    put(mut vm, "user_options", "sfx_volume", gh3.qb.int(0i32))
+    put(mut vm, "user_options", "PS2_Stereo_Sound", gh3.qb.int(0i32))
+    put(mut vm, "user_options", "ps2_widescreen", gh3.qb.int(1i32))
+    put(mut vm, "user_options", "lefty_flip_p1", gh3.qb.int(1i32))
+    put(mut vm, "user_options", "lefty_flip_p2", gh3.qb.int(1i32))
+    put(mut vm, "user_options", "lag_calibration", gh3.qb.float(37.5f32))
+    put(mut vm, "user_options", "autosave", gh3.qb.int(0i32))
+    put(mut vm, "user_options", "unlock_Cheat_NoFail", gh3.qb.int(1i32))
+    put(mut vm, "user_options", "unlock_Cheat_LargeGems", gh3.qb.int(1i32))
+
+    // Store ownership, cash, band name, character params, progression.
+    put(mut vm, "store_song1", "unlocked", gh3.qb.int(1i32))
+    put(mut vm, "store_guitar1", "unlocked", gh3.qb.int(1i32))
+    put(mut vm, "store_guitar1", "unlocked_for_purchase", gh3.qb.int(1i32))
+    put(mut vm, "band1_info_p1_career", "cash", gh3.qb.int(12345i32))
+    put(mut vm, "band1_info_p1_career", "first_play", gh3.qb.int(0i32))
+    put(mut vm, "player1_character_params", "character_id", gh3.qb.name(key("slash")))
+    put(mut vm, "player1_character_params", "style", gh3.qb.int(3i32))
+    put(mut vm, "Progression", "current_band", gh3.qb.int(2i32))
+    put(mut vm, "Progression", "current_gamemode", gh3.qb.name(key("p2_coop")))
+    let name_bytes: [u8] = "The Test Band"
+    let rname = gh3.qb.alloc_rstring(mut vm, name_bytes, name_bytes.len().to_u32())
+    put(mut vm, "band1_info_p1_career", "name", rname)
+
+    let buf = std.Vec.filled<u8>(65536u64, 0u8)
+    let out = std.Vec.view_of_mut(mut buf)
+    let n = gh3.save.write(vm, blob, mut out)
+    assert n > 32u32 && n == gh3.save.encoded_size(vm)
+    // Header: "GH3S", version 1, tag count, payload size.
+    assert out[0u64] == 'G' && out[1] == 'H' && out[2] == '3' && out[3] == 'S'
+    assert gh3.draw.rd_u32(out, 4u64) == 1u32
+    assert gh3.draw.rd_u32(out, 8u64) == vm.tag_count
+    assert gh3.draw.rd_u32(out, 12u64) + 32u32 == n
+
+    // Restore into a fresh VM: the saved store replaces the defaults.
+    let vm2 = gh3.qb.Vm {}
+    assert gh3.menuscript.build(mut vm2, blob, art)
+    let before = vm2.tag_count
+    assert before != vm.tag_count
+    assert gh3.save.read_into(mut vm2, blob, out) == gh3.save.OK
+    assert vm2.tag_count == vm.tag_count
+    assert tag_num(vm2, "user_options", "band_volume") == 7.0
+    assert tag_num(vm2, "user_options", "guitar_volume") == 4.0
+    assert tag_num(vm2, "user_options", "sfx_volume") == 0.0
+    assert tag_num(vm2, "user_options", "PS2_Stereo_Sound") == 0.0
+    assert tag_num(vm2, "user_options", "ps2_widescreen") == 1.0
+    assert tag_num(vm2, "user_options", "lefty_flip_p1") == 1.0
+    assert tag_num(vm2, "user_options", "lefty_flip_p2") == 1.0
+    assert tag_num(vm2, "user_options", "lag_calibration") == 37.5
+    assert tag_num(vm2, "user_options", "autosave") == 0.0
+    assert tag_num(vm2, "user_options", "unlock_Cheat_NoFail") == 1.0
+    assert tag_num(vm2, "user_options", "unlock_Cheat_LargeGems") == 1.0
+    assert tag_num(vm2, "store_song1", "unlocked") == 1.0
+    assert tag_num(vm2, "store_guitar1", "unlocked_for_purchase") == 1.0
+    assert tag_num(vm2, "band1_info_p1_career", "cash") == 12345.0
+    assert tag_num(vm2, "band1_info_p1_career", "first_play") == 0.0
+    let cid = gh3.qb.global_tag(vm2, key("player1_character_params"), key("character_id"))
+    assert cid.kind == gh3.qb.NAME && cid.a == key("slash")
+    assert tag_num(vm2, "player1_character_params", "style") == 3.0
+    let cb = gh3.qb.global_tag(vm2, key("Progression"), key("current_band"))
+    assert cb.kind == gh3.qb.INT && cb.a == 2u32
+    let gm = gh3.qb.global_tag(vm2, key("Progression"), key("current_gamemode"))
+    assert gm.kind == gh3.qb.NAME && gm.a == key("p2_coop")
+    let nm = gh3.qb.global_tag(vm2, key("band1_info_p1_career"), key("name"))
+    assert bytes_equal(gh3.qb.string_bytes(vm2, blob, nm), name_bytes)
+
+    // Bad magic, CRC and truncation leave the target VM alone.
+    let before_count = vm2.tag_count
+    out[0u64] = 'X'
+    assert gh3.save.read_into(mut vm2, blob, out) == gh3.save.BAD_FORMAT
+    out[0u64] = 'G'
+    out[16u64] = out[16u64] ^ 0xffu8
+    assert gh3.save.read_into(mut vm2, blob, out) == gh3.save.BAD_FORMAT
+    out[16u64] = out[16u64] ^ 0xffu8
+    assert gh3.save.read_into(mut vm2, blob, out[0u64..12u64]) == gh3.save.BAD_FORMAT
+    assert vm2.tag_count == before_count
+}
+
+test "save carries up to 2048 tags (more than the old 512/256 limits)" {
+    let vm = gh3.qb.Vm {}
+    let empty = Vec.new<u8>()
+    let many = 1200u32
+    for i in 0u32..many {
+        vm.global_tags[i.to_u64()] = gh3.qb.GlobalTag {
+            section: 0x1000u32 + i, key: 0x2000u32 + i, value: gh3.qb.int(i.to_i32())
+        }
+    }
+    vm.tag_count = many
+    let buf = std.Vec.filled<u8>(65536u64, 0u8)
+    let out = std.Vec.view_of_mut(mut buf)
+    let n = gh3.save.write(vm, empty, mut out)
+    assert n > 32u32
+    let vm2 = gh3.qb.Vm {}
+    assert gh3.save.read_into(mut vm2, empty, out) == gh3.save.OK
+    assert vm2.tag_count == many
+    for i in 0u32..many {
+        let v = vm2.global_tags[i.to_u64()]
+        assert v.section == 0x1000u32 + i && v.key == 0x2000u32 + i
+        assert v.value.kind == gh3.qb.INT && v.value.a == i
+    }
+
+    // The full VM capacity (2048) round-trips too, with the cap matching
+    // gh3.qb's global tag store.
+    assert gh3.save.MAX_TAGS == 2048u32
+    let full = gh3.qb.Vm {}
+    for i in 0u32..2048u32 {
+        full.global_tags[i.to_u64()] = gh3.qb.GlobalTag {
+            section: 0x3000u32 + (i % 37u32), key: 0x4000u32 + i, value: gh3.qb.int(i.to_i32())
+        }
+    }
+    full.tag_count = 2048u32
+    let buf2 = std.Vec.filled<u8>(65536u64, 0u8)
+    let out2 = std.Vec.view_of_mut(mut buf2)
+    let n2 = gh3.save.write(full, empty, mut out2)
+    assert n2 == 32u32 + 2048u32 * 20u32
+    let vm3 = gh3.qb.Vm {}
+    assert gh3.save.read_into(mut vm3, empty, out2) == gh3.save.OK
+    assert vm3.tag_count == 2048u32
+    assert vm3.global_tags[2047u64].value.a == 2047u32
+
+    // One tag over the VM capacity is refused rather than truncated.
+    let over = gh3.qb.Vm {}
+    for i in 0u32..2048u32 {
+        over.global_tags[i.to_u64()] = gh3.qb.GlobalTag {
+            section: 1u32, key: i, value: gh3.qb.int(1i32)
+        }
+    }
+    over.tag_count = 2561u32
+    assert gh3.save.encoded_size(over) == 0u32
+    assert gh3.save.write(over, empty, mut out2) == 0u32
+}
+
+test "save dialog: CHECKING, SAVING, SAVE SUCCESSFUL with host ack and timings" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = art_white()
+    let d = gh3.save.Dialog {}
+    gh3.save.dialog_begin(mut d, gh3.save.KIND_SAVE, true, blob, art)
+    assert d.active && d.phase == gh3.save.DIALOG_CHECKING && d.screen == 1u32
+    assert d.vm.error == gh3.qb.OK
+    assert has_text(d.vm, blob, "CHECKING...")
+    assert has_text_start(d.vm, blob, "Checking ^Memory Card (8MB) (for PlayStation")
+    assert !gh3.save.dialog_save_request(d)
+
+    // The reference's CHECKING... holds 2.0 s (script: wait 5 frames + card check).
+    gh3.save.dialog_tick(mut d, blob, art, 1999.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_CHECKING && !gh3.save.dialog_save_request(d)
+    gh3.save.dialog_tick(mut d, blob, art, 1.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_WRITING && gh3.save.dialog_save_request(d) && d.host_pending
+    assert has_text(d.vm, blob, "SAVING...")
+    assert has_text_start(d.vm, blob, "Autosaving data. Do not remove the ^Memory Card")
+
+    // Host write completes, but the SAVING... screen keeps the video's 3.3 s.
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_SAVE, true)
+    assert d.acked == gh3.save.ACK_OK && !gh3.save.dialog_save_request(d)
+    gh3.save.dialog_tick(mut d, blob, art, 3299.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_WRITING
+    gh3.save.dialog_tick(mut d, blob, art, 1.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_SUCCESS && d.acked == gh3.save.ACK_OK
+    assert d.vm.error == gh3.qb.OK
+    assert has_text(d.vm, blob, "SAVE SUCCESSFUL")
+    assert has_text(d.vm, blob, "Save Successful.")
+
+    // ps2_memcard_saveload_complete waits 1 s, then ps2_leave_saveload_flow
+    // waits 5 game frames before the screen goes.
+    gh3.save.dialog_tick(mut d, blob, art, 1000.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_LEAVING && d.leave_frames == 5u32
+    for _ in 0u32..4u32 { gh3.save.dialog_tick(mut d, blob, art, 16.667f32, 0u32) }
+    assert d.active
+    gh3.save.dialog_tick(mut d, blob, art, 16.667f32, 0u32)
+    assert !d.active && d.phase == gh3.save.DIALOG_IDLE
+}
+
+test "save dialog: waits for ack, manual SAVING text and failure RETRY/CONTINUE" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = art_white()
+    let d = gh3.save.Dialog {}
+    // Manual DATA SAVE GAME: the body is "Saving data..." not "Autosaving...".
+    gh3.save.dialog_begin(mut d, gh3.save.KIND_SAVE, false, blob, art)
+    gh3.save.dialog_tick(mut d, blob, art, 2000.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_WRITING && gh3.save.dialog_save_request(d)
+    assert has_text_start(d.vm, blob, "Saving data. Do not remove the ^Memory Card")
+
+    // No ack: the SAVING... screen stays even after its display time.
+    gh3.save.dialog_tick(mut d, blob, art, 5000.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_WRITING && d.host_pending && gh3.save.dialog_save_request(d)
+
+    // Failed write: ERROR with Save failed! and RETRY / CONTINUE prompts.
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_SAVE, false)
+    assert d.acked == gh3.save.ACK_FAIL && !gh3.save.dialog_save_request(d)
+    gh3.save.dialog_tick(mut d, blob, art, 1.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_FAILED && d.screen == 2u32
+    for _ in 0u32..8u32 { gh3.save.dialog_tick(mut d, blob, art, 16.667f32, 0u32) }
+    assert d.vm.error == gh3.qb.OK
+    assert has_text(d.vm, blob, "ERROR") && has_text_start(d.vm, blob, "Save failed! Check ^Memory Card")
+    assert has_text(d.vm, blob, "RETRY") && has_text(d.vm, blob, "CONTINUE")
+    // The two helper pills (SELECT / UP-DOWN) and option dialog sprites.
+    let sel = gh3.qb.element(d.vm, key("uc_text_0"))
+    assert sel.id != 0u32 && has_text_start(d.vm, blob, "SELECT") &&
+        has_text_start(d.vm, blob, "UP/DOWN")
+
+    // Focus starts at RETRY (option 0). Down to CONTINUE and Accept closes.
+    gh3.save.dialog_tick(mut d, blob, art, 16.667f32, DOWN)
+    assert d.option == 1u32 && d.phase == gh3.save.DIALOG_FAILED
+    let no = gh3.qb.element(d.vm, key("trc_option_no"))
+    assert no.rgba == (65u32 | (125u32 << 24u32))   // [130 0 0 250] at 1/2 internal scale
+    gh3.save.dialog_tick(mut d, blob, art, 16.667f32, ACCEPT)
+    assert !d.active
+
+    // Back at RETRY: Accept starts CHECKING and asks the host again.
+    gh3.save.dialog_begin(mut d, gh3.save.KIND_SAVE, false, blob, art)
+    gh3.save.dialog_tick(mut d, blob, art, 2000.0f32, 0u32)
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_SAVE, false)
+    gh3.save.dialog_tick(mut d, blob, art, 3300.0f32, 0u32)
+    for _ in 0u32..8u32 { gh3.save.dialog_tick(mut d, blob, art, 16.667f32, 0u32) }
+    assert d.phase == gh3.save.DIALOG_FAILED
+    gh3.save.dialog_tick(mut d, blob, art, 16.667f32, ACCEPT)
+    assert d.phase == gh3.save.DIALOG_CHECKING && d.active
+    assert has_text(d.vm, blob, "CHECKING...")
+    gh3.save.dialog_tick(mut d, blob, art, 2000.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_WRITING && gh3.save.dialog_save_request(d)
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_SAVE, true)
+    gh3.save.dialog_tick(mut d, blob, art, 3300.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_SUCCESS
+}
+
+test "save dialog: load CHECKING (3 s), LOADING, LOAD SUCCESSFUL and CANCEL/RETRY" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = art_white()
+    let d = gh3.save.Dialog {}
+    gh3.save.dialog_begin(mut d, gh3.save.KIND_LOAD, false, blob, art)
+    assert d.phase == gh3.save.DIALOG_CHECKING && has_text(d.vm, blob, "CHECKING...")
+    gh3.save.dialog_tick(mut d, blob, art, 2999.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_CHECKING && !gh3.save.dialog_load_request(d)
+    gh3.save.dialog_tick(mut d, blob, art, 1.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_WRITING && gh3.save.dialog_load_request(d) &&
+        !gh3.save.dialog_save_request(d)
+    assert has_text(d.vm, blob, "LOADING...")
+    assert has_text_start(d.vm, blob, "Loading data. Do not remove the ^Memory Card")
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_LOAD, true)
+    gh3.save.dialog_tick(mut d, blob, art, 3300.0f32, 0u32)
+    assert d.phase == gh3.save.DIALOG_SUCCESS
+    assert has_text(d.vm, blob, "LOAD SUCCESSFUL") && has_text(d.vm, blob, "Load Successful.")
+
+    // Failed load: ERROR with CANCEL / RETRY, default CANCEL; Down to RETRY
+    // restarts CHECKING.
+    gh3.save.dialog_begin(mut d, gh3.save.KIND_LOAD, false, blob, art)
+    gh3.save.dialog_tick(mut d, blob, art, 3000.0f32, 0u32)
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_LOAD, false)
+    gh3.save.dialog_tick(mut d, blob, art, 3300.0f32, 0u32)
+    for _ in 0u32..8u32 { gh3.save.dialog_tick(mut d, blob, art, 16.667f32, 0u32) }
+    assert d.phase == gh3.save.DIALOG_FAILED && d.vm.error == gh3.qb.OK
+    assert has_text(d.vm, blob, "CANCEL") && has_text(d.vm, blob, "RETRY")
+    assert has_text_start(d.vm, blob, "Load failed! Check ^Memory Card")
+    // Accept on CANCEL closes.
+    gh3.save.dialog_tick(mut d, blob, art, 16.667f32, ACCEPT)
+    assert !d.active
+    gh3.save.dialog_begin(mut d, gh3.save.KIND_LOAD, false, blob, art)
+    gh3.save.dialog_tick(mut d, blob, art, 3000.0f32, 0u32)
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_LOAD, false)
+    gh3.save.dialog_tick(mut d, blob, art, 3300.0f32, 0u32)
+    for _ in 0u32..8u32 { gh3.save.dialog_tick(mut d, blob, art, 16.667f32, 0u32) }
+    gh3.save.dialog_tick(mut d, blob, art, 16.667f32, DOWN)
+    assert d.option == 1u32
+    gh3.save.dialog_tick(mut d, blob, art, 16.667f32, ACCEPT)
+    assert d.phase == gh3.save.DIALOG_CHECKING && d.active
+}
+
+test "save dialog screens draw every sprite and text glyph from the scripts" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = art_white()
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let d = gh3.save.Dialog {}
+    gh3.save.dialog_begin(mut d, gh3.save.KIND_SAVE, true, blob, art)
+    assert gh3.qb.element_count(d.vm) >= 7u32
+    let a = gh3.save.draw(mut fb, d, blob, art)
+    assert a.no_font == 0u32 && a.no_texture == 0u32
+    assert a.sprites == 3u32 && a.texts == 3u32
+    // The backdrop covers the whole 960x540 framebuffer with the brick art
+    // (white in this atlas), so nothing stays cleared.
+    assert fb[0u64] != 0u32 && fb[518399u64] != 0u32
+
+    // Error options: the title, body, two option labels and helper pills all
+    // draw from fonts/art.bin (including the button glyph).
+    gh3.save.dialog_tick(mut d, blob, art, 2000.0f32, 0u32)
+    gh3.save.dialog_ack(mut d, gh3.save.KIND_SAVE, false)
+    gh3.save.dialog_tick(mut d, blob, art, 3300.0f32, 0u32)
+    for _ in 0u32..10u32 { gh3.save.dialog_tick(mut d, blob, art, 16.667f32, 0u32) }
+    assert d.phase == gh3.save.DIALOG_FAILED && d.vm.error == gh3.qb.OK
+    let e = gh3.save.draw(mut fb, d, blob, art)
+    assert e.no_font == 0u32 && e.no_texture == 0u32
+    assert e.texts >= 8u32 && e.sprites >= 12u32
+}
+
+
+
+

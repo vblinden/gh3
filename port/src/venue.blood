@@ -1,0 +1,124 @@
+namespace gh3.venue
+
+// The selected venue, in the original scripts' terms: `$current_level` (a
+// `load_z_*` key) and `$g_last_venue_selected`. The scripts' globals live per
+// VM in this port; the selected level is remembered in MenuState.level and
+// mirrored into the main VM so it survives mode changes (career, co-op,
+// quickplay) and the stage renderer can read it for the song being played.
+// docs/STAGEDRAW.md, docs/CAREER.md.
+
+pub const NO_LEVEL: u32 = 0u32
+pub const NOT_VENUE: u32 = 0xffffffffu32
+
+/// `load_z_*` level key for a packed venue index (`gh3.stage_meta`), or 0.
+pub fn level_of_venue(v: u32) -> u32 {
+    if v == gh3.stage_meta.PARTY { gh3.qb.qbkey("load_z_party") }
+    else if v == gh3.stage_meta.DIVE { gh3.qb.qbkey("load_z_dive") }
+    else if v == gh3.stage_meta.VIDEO { gh3.qb.qbkey("load_z_video") }
+    else if v == gh3.stage_meta.ARTDECO { gh3.qb.qbkey("load_z_artdeco") }
+    else if v == gh3.stage_meta.PRISON { gh3.qb.qbkey("load_z_prison") }
+    else if v == gh3.stage_meta.WIKKER { gh3.qb.qbkey("load_z_wikker") }
+    else if v == gh3.stage_meta.BUDOKAN { gh3.qb.qbkey("load_z_budokan") }
+    else if v == gh3.stage_meta.HELL { gh3.qb.qbkey("load_z_hell") }
+    else { NO_LEVEL }
+}
+
+/// Venue index (`gh3.stage_meta`) for a `load_z_*` level key, or NOT_VENUE.
+pub fn venue_of_level(level: u32) -> u32 {
+    if level == 0u32 { return NOT_VENUE }
+    if level == gh3.qb.qbkey("load_z_party") { gh3.stage_meta.PARTY }
+    else if level == gh3.qb.qbkey("load_z_dive") { gh3.stage_meta.DIVE }
+    else if level == gh3.qb.qbkey("load_z_video") { gh3.stage_meta.VIDEO }
+    else if level == gh3.qb.qbkey("load_z_artdeco") { gh3.stage_meta.ARTDECO }
+    else if level == gh3.qb.qbkey("load_z_prison") { gh3.stage_meta.PRISON }
+    else if level == gh3.qb.qbkey("load_z_wikker") { gh3.stage_meta.WIKKER }
+    else if level == gh3.qb.qbkey("load_z_budokan") { gh3.stage_meta.BUDOKAN }
+    else if level == gh3.qb.qbkey("load_z_hell") { gh3.stage_meta.HELL }
+    else { NOT_VENUE }
+}
+
+pub fn valid_level(level: u32) -> bool {
+    venue_of_level(level) != NOT_VENUE
+}
+
+fn raw_global(vm: gh3.qb.Vm, name: str) -> u32 {
+    let v = gh3.qb.global_value(vm, gh3.qb.qbkey(name))
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+/// The VM's selected venue: `$current_level`, else `$g_last_venue_selected`.
+/// A fresh VM starts with the shell's `current_level = load_z_artdeco` and
+/// `g_last_venue_selected = none`; that pair is "nothing selected yet", not a
+/// venue choice (the real artdeco choice also sets g_last_venue_selected).
+pub fn vm_level(vm: gh3.qb.Vm) -> u32 {
+    let cur = raw_global(vm, "current_level")
+    let last = raw_global(vm, "g_last_venue_selected")
+    let cur_ok = valid_level(cur) && !(cur == gh3.qb.qbkey("load_z_artdeco") && !valid_level(last))
+    if cur_ok { return cur }
+    if valid_level(last) { return last }
+    NO_LEVEL
+}
+
+/// Write both original globals when the VM has them (they are in qb.bin).
+pub fn set_vm_level(mut vm: gh3.qb.Vm, level: u32) {
+    if !valid_level(level) { return }
+    let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey("current_level"), gh3.qb.name(level))
+    let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey("g_last_venue_selected"), gh3.qb.name(level))
+}
+
+/// The selected level visible to gameplay: the active script sub-VM (career,
+/// co-op, quickplay) first, then the main menu VM, then the remembered field.
+pub fn menu_level(s: gh3.qb.MenuState) -> u32 {
+    if s.sub_built {
+        let l = vm_level(s.sub_vm)
+        if l != NO_LEVEL { return l }
+    }
+    if s.built {
+        let l = vm_level(s.vm)
+        if l != NO_LEVEL { return l }
+    }
+    if valid_level(s.level) { s.level } else { NO_LEVEL }
+}
+
+/// Remember the active VM's selection in MenuState.level and the main VM.
+pub fn refresh_menu_level(mut s: gh3.qb.MenuState) -> u32 {
+    let l = if s.sub_built { vm_level(s.sub_vm) } else { NO_LEVEL }
+    if l == NO_LEVEL && s.built { l = vm_level(s.vm) }
+    if l == NO_LEVEL && valid_level(s.level) { l = s.level }
+    if l != NO_LEVEL {
+        s.level = l
+        if s.built { set_vm_level(mut s.vm, l) }
+    }
+    l
+}
+
+/// Seed a fresh sub-VM with the remembered last selected venue, so scripts
+/// that read `$g_last_venue_selected` (menu_setlist's setlist_choose_song)
+/// see the career/co-op selection instead of an unset global.
+pub fn seed_active_vm(mut s: gh3.qb.MenuState) -> u32 {
+    if !s.sub_built { return NO_LEVEL }
+    if vm_level(s.sub_vm) != NO_LEVEL { return NO_LEVEL }
+    let pick = if valid_level(s.level) { s.level }
+        else if s.built { vm_level(s.vm) }
+        else { NO_LEVEL }
+    if pick != NO_LEVEL { set_vm_level(mut s.sub_vm, pick) }
+    pick
+}
+
+test "level keys map to the eight packed venues" {
+    assert venue_of_level(gh3.qb.qbkey("load_z_party")) == gh3.stage_meta.PARTY
+    assert venue_of_level(gh3.qb.qbkey("load_z_dive")) == gh3.stage_meta.DIVE
+    assert venue_of_level(gh3.qb.qbkey("load_z_video")) == gh3.stage_meta.VIDEO
+    assert venue_of_level(gh3.qb.qbkey("load_z_artdeco")) == gh3.stage_meta.ARTDECO
+    assert venue_of_level(gh3.qb.qbkey("load_z_prison")) == gh3.stage_meta.PRISON
+    assert venue_of_level(gh3.qb.qbkey("load_z_wikker")) == gh3.stage_meta.WIKKER
+    assert venue_of_level(gh3.qb.qbkey("load_z_budokan")) == gh3.stage_meta.BUDOKAN
+    assert venue_of_level(gh3.qb.qbkey("load_z_hell")) == gh3.stage_meta.HELL
+    for v in 0u32..gh3.stage_meta.VENUE_COUNT {
+        assert venue_of_level(level_of_venue(v)) == v
+    }
+    assert !valid_level(0u32)
+    assert !valid_level(gh3.qb.qbkey("load_z_credits"))
+    assert !valid_level(gh3.qb.qbkey("load_z_soundcheck"))
+    assert venue_of_level(0u32) == NOT_VENUE
+}

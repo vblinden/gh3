@@ -1,0 +1,210 @@
+namespace gh3.qb
+
+// Engine commands of the movie player, credits scrolling and the state-only
+// scene/asset commands PlayMovieAndWait, pre_movie_cleanup and the credits
+// scripts call. The ids are the tail of tools/build_qb.py's CFUNCS list
+// (151 onward). docs/MOVIES.md lists each command and what the port does.
+
+const MOVIE_CFUNC_BASE: u32 = 151u32
+
+fn movie_lookup(key: u32) -> i32 {
+    for i in 0u32..gh3.movies.COUNT {
+        if qbkey(gh3.movies.NAMES[i.to_u64()]) == key { return i.to_i32() }
+    }
+    -1i32
+}
+
+fn movie_duration(index: i32) -> f32 {
+    if index < 0i32 || index.to_u32() >= gh3.movies.COUNT { return 0.0f32 }
+    gh3.movies.DURATION_MS[index.to_u32().to_u64()].to_f32()
+}
+
+/// A movie argument: a QbKey name or a string (`movie = 'intro'`).
+fn movie_arg_key(mut vm: Vm, blob: [u8], base: u32, key: u32) -> u32 {
+    let i = arg_since(vm, base, key)
+    if i == vm.arg_count {
+        let a = anon_since(vm, base, 0u32)
+        if a == vm.arg_count { return 0u32 }
+        i = a
+    }
+    let v = deref(mut vm, vm.args[i.to_u64()].value)
+    if v.kind == NAME { return v.a }
+    if v.kind == STRING || v.kind == RSTRING { return crc_value(0xffffffffu32, vm, blob, v) }
+    0u32
+}
+
+fn movie_slot_arg(mut vm: Vm, base: u32) -> u32 {
+    let i = arg_since(vm, base, qbkey("textureslot"))
+    if i < vm.arg_count && is_number(vm.args[i.to_u64()].value) {
+        let n = number(vm.args[i.to_u64()].value).to_i32()
+        if n >= 0i32 { return n.to_u32() }
+    }
+    0u32
+}
+
+fn movie_looping(vm: Vm, base: u32) -> bool {
+    let looping = false
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == 0u32 && f.value.kind == NAME {
+            let k = f.value.a
+            if k == qbkey("looping") || k == qbkey("loop") { looping = true }
+            else if k == qbkey("no_looping") || k == qbkey("no_loop") ||
+                k == qbkey("no_hold") { looping = false }
+        }
+    }
+    looping
+}
+
+fn play_movie_command(mut vm: Vm, blob: [u8], base: u32) -> bool {
+    let key = movie_arg_key(mut vm, blob, base, qbkey("movie"))
+    if key == 0u32 { fail_with(mut vm, ERR_NO_PARAM, qbkey("movie")); return false }
+    let slot = movie_slot_arg(mut vm, base)
+    let index = movie_lookup(key)
+    let looping = movie_looping(vm, base)
+    gh3.movie.start(mut vm.movie, index, key, slot, movie_duration(index), looping)
+    true
+}
+
+fn buttons_makes(vm: Vm, base: u32) -> i32 {
+    let startanda = flag_since(vm, base, qbkey("startanda"))
+    if startanda {
+        if (vm.input_bits & ((1u32 << 8u32) | (1u32 << 13u32))) != 0u32 { return 1i32 }
+        return 0i32
+    }
+    if vm.input_bits != 0u32 { return 1i32 } else { 0i32 }
+}
+
+/// New CFuncs and no-op/state-only commands for movies, the credits screen
+/// and pre_movie_cleanup/post_movie_reset.
+pub fn movie_command(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32, id: u32) {
+    if id == 0u32 {
+        // PlayMovie 0x250978: `movie` is a non-localized string; Flx::PlayMovie
+        // also accepts the name form used by the scripts.
+        if play_movie_command(mut vm, blob, base) { vm.threads[t].flag = true }
+    } else if id == 1u32 {
+        // KillMovie
+        let slot = movie_slot_arg(mut vm, base)
+        let _ = gh3.movie.kill(mut vm.movie, slot)
+    } else if id == 2u32 {
+        // IsMoviePlaying 0x250a68, rewritten for the port's movie clock.
+        let slot = movie_slot_arg(mut vm, base)
+        vm.threads[t].flag = gh3.movie.active_slot(vm.movie, slot)
+    } else if id == 3u32 {
+        // PauseMovie
+        let slot = movie_slot_arg(mut vm, base)
+        gh3.movie.pause(mut vm.movie, slot)
+    } else if id == 4u32 {
+        // ResumeMovie
+        let slot = movie_slot_arg(mut vm, base)
+        gh3.movie.resume(mut vm.movie, slot)
+    } else if id == 5u32 {
+        // GetButtonsPressed (Mdl::ScriptGetButtonsPressed 0x2dc9d8): reports
+        // the held menu buttons in `makes` (startanda = Start/A only). The
+        // port's hosts pass held input bits; the script's NotHeld logic still
+        // requires a release before a second press skips a movie.
+        set_param(mut vm, t, d, qbkey("device_num"), int(0i32))
+        set_param(mut vm, t, d, qbkey("makes"), int(buttons_makes(vm, base)))
+    } else if id == 6u32 {
+        // Bare `domorph` in a script bound to an element (RunScriptOnScreenElement):
+        // the original CScreenElement::domorph sets the morph and waits until
+        // it completes, as member_call's K_DOMORPH does.
+        let obj = vm.threads[t].object_id
+        let e = if obj != 0u32 { element_index(vm, obj) } else { vm.screen.count }
+        if e == vm.screen.count {
+            fail_with(mut vm, ERR_NO_ELEMENT, obj)
+        } else {
+            set_morph(mut vm, blob, e, base, true)
+            if !morph_complete(vm, obj) {
+                vm.threads[t].wait.kind = WAIT_MORPH
+                vm.threads[t].wait.id = obj
+            }
+        }
+    } else if id == 7u32 {
+        // MathFloor 0x24e0e0: floor of the first argument into `floor`.
+        let a = anon_since(vm, base, 0u32)
+        if a == vm.arg_count || !is_number(vm.args[a.to_u64()].value) {
+            fail_with(mut vm, ERR_TYPE, qbkey("floor"))
+        } else {
+            let f = std.f32.floor(number(vm.args[a.to_u64()].value))
+            set_param(mut vm, t, d, qbkey("floor"), int(f.to_i32()))
+        }
+    } else if id >= 8u32 && id <= 36u32 {
+        movie_state_command(mut vm, blob, t, d, base, id - 8u32)
+    } else {
+        fail_with(mut vm, ERR_UNSUPPORTED, id + MOVIE_CFUNC_BASE)
+    }
+}
+
+/// Asset/scene/memory commands that are state-only or no-ops on the port.
+fn movie_state_command(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32, id: u32) {
+    if id == 0u32 || id == 1u32 {
+        // PushAssetContext / PopAssetContext (0x260788 / 0x2607e0): the
+        // port's art is one art.bin already.
+        let _ = blob
+    } else if id == 2u32 || id == 3u32 {
+        // StartRendering_C / StopRendering_C: the software framebuffer keeps
+        // rendering every tick; pause/no-render is not needed for movies.
+    } else if id == 4u32 || id == 5u32 || id == 6u32 {
+        // ClearSceneGraph, ResetPulseEvents, setsoundbusseffects: the scene
+        // and light/sound buses are not recreated for a movie or credits.
+    } else if id == 7u32 || id == 8u32 || id == 9u32 {
+        // OpenContentFolder / CloseContentFolder / GetContentFolderState:
+        // there is no content device; state-only.
+        if id == 9u32 { set_param(mut vm, t, d, qbkey("state"), int(0i32)) }
+    } else if id == 10u32 {
+        // PreLoadMovie: remember the movie for StartPreLoadedMovie.
+        let key = movie_arg_key(mut vm, blob, base, qbkey("movie"))
+        let slot = movie_slot_arg(mut vm, base)
+        let index = movie_lookup(key)
+        gh3.movie.preload(mut vm.movie, index, key, slot)
+        if index < 0i32 { fail_with(mut vm, ERR_NO_ELEMENT, key) }
+    } else if id == 11u32 {
+        // StartPreLoadedMovie
+        let slot = movie_slot_arg(mut vm, base)
+        let _ = gh3.movie.start_preloaded(mut vm.movie, slot)
+    } else if id == 12u32 {
+        // isMoviePreLoaded
+        vm.threads[t].flag = vm.movie.preloaded
+    } else if id == 13u32 {
+        // WasMovieAborted 0x2a3f68
+        vm.threads[t].flag = vm.movie.aborted
+    } else if id == 14u32 {
+        // SeekMovie: `time` in ms (or seconds with `seconds`).
+        let slot = movie_slot_arg(mut vm, base)
+        let ti = arg_since(vm, base, K_TIME)
+        if ti < vm.arg_count && is_number(vm.args[ti.to_u64()].value) {
+            let ms = number(vm.args[ti.to_u64()].value)
+            let secs = flag_since(vm, base, K_SECONDS) || flag_since(vm, base, K_SECOND)
+            gh3.movie.seek(mut vm.movie, slot, if secs { ms * 1000.0f32 } else { ms })
+        }
+    } else if id == 15u32 {
+        // StopLoopingAndFinishMovie
+        vm.movie.looping = false
+    } else if id == 16u32 {
+        // notcd (ScriptNotCD 0x2617a8): the disc is a CD/DVD build.
+        vm.threads[t].flag = false
+    } else if id == 17u32 {
+        // GetDisplaySettings 0x251cb0: width, height, widescreen = true/false.
+        set_param(mut vm, t, d, K_WIDTH, int(1280i32))
+        set_param(mut vm, t, d, K_HEIGHT, int(720i32))
+        let ws = if vm.screen_widescreen { qbkey("true") } else { qbkey("false") }
+        set_param(mut vm, t, d, qbkey("widescreen"), name(ws))
+    } else if id == 18u32 {
+        // GetHeapSize: `size` in bytes; the port has no heap manager.
+        set_param(mut vm, t, d, qbkey("size"), int(0i32))
+    } else if id == 19u32 || id == 20u32 {
+        // memdeleteheap, meminitheap
+    } else if id == 21u32 {
+        // CreatePakManMap: success.
+        vm.threads[t].flag = true
+    } else if id == 22u32 {
+        // DestroyPakManMap
+    } else if id == 23u32 {
+        // ExistsPakManMap: no pak manager.
+        vm.threads[t].flag = false
+    } else if id == 24u32 || id == 25u32 || id == 26u32 || id == 27u32 || id == 28u32 {
+        // MemPushContext, MemPopContext, PushMemProfile, PopMemProfile,
+        // TerminateObjectsScripts: no heap managers or profiles.
+    }
+}

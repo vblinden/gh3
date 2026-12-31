@@ -1,0 +1,1866 @@
+namespace gh3.boss
+
+// Career boss battles: bossslash, bosstom, bossdevil.  The numbers and
+// transitions are from guitar_boss.qb.q, guitar_battle.qb.q, guitar_events.qb.q,
+// guitar_gems.qb.q and the decompiled GuitarFuncs (CrowdIncrease/CrowdDecrease,
+// ScriptApplyBossBattleGemMisses, bossbattle_ai_control, CheckButtonsBoss).
+// Anything not decoded exactly is marked with a comment starting "Guess:".
+
+pub const KIND_NONE: u32 = 0u32
+pub const KIND_SLASH: u32 = 1u32
+pub const KIND_TOM: u32 = 2u32
+pub const KIND_DEVIL: u32 = 3u32
+
+pub const MAX_CARDS: u32 = 3u32
+pub const BOSS_MAGIC: u32 = 0x42334847u32
+pub const BLOCK_HEADER: u64 = 96u64
+
+pub const P_LIGHTNING: u32 = 0u32
+pub const P_DIFFICULTY_UP: u32 = 1u32
+pub const P_DOUBLE_NOTES: u32 = 2u32
+pub const P_POWERUP_STEAL: u32 = 3u32
+pub const P_LEFTY_NOTES: u32 = 4u32
+pub const P_BROKEN_STRING: u32 = 5u32
+pub const P_WHAMMY_ATTACK: u32 = 6u32
+pub const P_DEATH_LICK: u32 = 7u32
+
+pub const EV_CARD: u8 = 1u8
+pub const EV_ATTACK: u8 = 2u8
+pub const EV_DIFF_SWITCH: u8 = 3u8
+pub const EV_DIFF_RESTORE: u8 = 4u8
+pub const EV_LIGHTNING: u8 = 5u8
+pub const EV_DOUBLE: u8 = 6u8
+pub const EV_LEFTY: u8 = 7u8
+pub const EV_BROKEN: u8 = 8u8
+pub const EV_REPAIR: u8 = 9u8
+pub const EV_WHAMMY: u8 = 10u8
+pub const EV_WHAMMY_END: u8 = 11u8
+pub const EV_DEATH_START: u8 = 12u8
+pub const EV_DEATH_TICK: u8 = 13u8
+pub const EV_BOSS_KO: u8 = 14u8
+pub const EV_BOSS_MISS: u8 = 15u8
+
+const PHRASES: u32 = 64u32
+const WINDOWS: u32 = 4u32
+const EVENTS: u32 = 16u32
+
+// --- decoded property tables ---------------------------------------------
+
+/// guitar_boss.qb.q Boss_*_Props. Kind: 1 Slash, 2 Morello, 3 Lou.
+pub fn gain_per_note(kind: u32, d: u32) -> f32 {
+    if kind == KIND_TOM {
+        if d == 0u32 { 0.8 } else if d == 1u32 { 0.7 } else if d == 2u32 { 0.55 } else { 0.4 }
+    } else if kind == KIND_SLASH {
+        if d == 0u32 { 0.8 } else if d == 1u32 { 0.7 } else if d == 2u32 { 0.55 } else { 0.4 }
+    } else {
+        if d == 0u32 { 0.75 } else if d == 1u32 { 0.65 } else if d == 2u32 { 0.35 } else { 0.35 }
+    }
+}
+
+pub fn loss_per_note(kind: u32, d: u32) -> f32 {
+    if kind == KIND_TOM {
+        if d == 0u32 { 5.25 } else if d == 1u32 { 3.0 } else if d == 2u32 { 2.75 } else { 2.25 }
+    } else if kind == KIND_SLASH {
+        if d == 0u32 { 5.0 } else if d == 1u32 { 2.75 } else if d == 2u32 { 2.5 } else { 2.0 }
+    } else {
+        if d == 0u32 { 5.0 } else if d == 1u32 { 3.0 } else if d == 2u32 { 2.25 } else { 2.0 }
+    }
+}
+
+pub fn powerup_missed_note(kind: u32, d: u32) -> f32 {
+    if kind == KIND_TOM {
+        if d == 0u32 { 55.0 } else if d == 1u32 { 50.0 } else if d == 2u32 { 45.0 } else { 40.0 }
+    } else if kind == KIND_SLASH {
+        if d == 0u32 { 45.0 } else if d == 1u32 { 42.0 } else if d == 2u32 { 35.0 } else { 30.0 }
+    } else {
+        if d == 0u32 { 45.0 } else if d == 1u32 { 42.5 } else if d == 2u32 { 33.0 } else { 33.0 }
+    }
+}
+
+pub fn broken_string_missed_note(kind: u32, d: u32) -> f32 {
+    if kind == KIND_TOM {
+        if d == 0u32 { 25.0 } else if d == 1u32 { 20.0 } else if d == 2u32 { 20.0 } else { 15.0 }
+    } else if kind == KIND_SLASH {
+        if d == 0u32 { 24.0 } else if d == 1u32 { 17.0 } else if d == 2u32 { 14.0 } else { 11.5 }
+    } else {
+        if d == 0u32 { 22.5 } else if d == 1u32 { 20.0 } else if d == 2u32 { 12.5 } else { 10.0 }
+    }
+}
+
+pub fn whammy_speed(kind: u32, d: u32) -> f32 {
+    if kind == KIND_TOM {
+        if d == 0u32 { 1100.0 } else if d == 1u32 { 800.0 } else if d == 2u32 { 500.0 } else { 350.0 }
+    } else if kind == KIND_SLASH {
+        if d == 0u32 { 1150.0 } else if d == 1u32 { 900.0 } else if d == 2u32 { 500.0 } else { 350.0 }
+    } else {
+        if d == 0u32 { 1050.0 } else if d == 1u32 { 800.0 } else if d == 2u32 { 500.0 } else { 350.0 }
+    }
+}
+
+pub fn broken_string_speed(kind: u32, d: u32) -> f32 {
+    if kind == KIND_TOM {
+        if d == 0u32 { 1200.0 } else if d == 1u32 { 950.0 } else if d == 2u32 { 700.0 } else { 450.0 }
+    } else if kind == KIND_SLASH {
+        // The script literal is 11500 for easy (guitar_boss.qb.q line 18).
+        if d == 0u32 { 11500.0 } else if d == 1u32 { 850.0 } else if d == 2u32 { 650.0 } else { 400.0 }
+    } else {
+        if d == 0u32 { 1100.0 } else if d == 1u32 { 950.0 } else if d == 2u32 { 600.0 } else { 350.0 }
+    }
+}
+
+pub fn allowed_powerup(kind: u32, attack: u32) -> bool {
+    if kind == KIND_TOM {
+        attack == P_LIGHTNING || attack == P_DIFFICULTY_UP || attack == P_DOUBLE_NOTES || attack == P_WHAMMY_ATTACK
+    } else if kind == KIND_SLASH {
+        attack == P_LIGHTNING || attack == P_DIFFICULTY_UP || attack == P_DOUBLE_NOTES ||
+            attack == P_BROKEN_STRING || attack == P_WHAMMY_ATTACK
+    } else if kind == KIND_DEVIL {
+        attack == P_LIGHTNING || attack == P_DIFFICULTY_UP || attack == P_DOUBLE_NOTES ||
+            attack == P_LEFTY_NOTES || attack == P_BROKEN_STRING || attack == P_WHAMMY_ATTACK
+    } else {
+        false
+    }
+}
+
+pub fn drain_time(attack: u32) -> f32 {
+    if attack == P_LIGHTNING { 7500.0 }
+    else if attack == P_DEATH_LICK { 10000.0 }
+    else { 5000.0 }
+}
+
+pub fn immediate(attack: u32) -> bool {
+    attack == P_LIGHTNING || attack == P_BROKEN_STRING || attack == P_WHAMMY_ATTACK
+}
+
+pub fn no_ai_damage(attack: u32) -> bool { attack == P_WHAMMY_ATTACK }
+
+pub fn repair_amount(attack: u32, d: u32) -> u32 {
+    if attack == P_BROKEN_STRING {
+        if d == 0u32 { 6u32 } else if d == 1u32 { 8u32 } else if d == 2u32 { 10u32 } else { 12u32 }
+    } else if attack == P_WHAMMY_ATTACK {
+        if d == 0u32 { 3u32 } else if d == 1u32 { 4u32 } else if d == 2u32 { 5u32 } else { 6u32 }
+    } else { 0u32 }
+}
+
+pub fn flicker_count(d: u32) -> u32 { if d >= 2u32 { 3u32 } else { 2u32 } }
+
+pub fn name(attack: u32) -> str {
+    if attack == P_LIGHTNING { "Amp Overload" }
+    else if attack == P_DIFFICULTY_UP { "Difficulty Up" }
+    else if attack == P_DOUBLE_NOTES { "Double Notes" }
+    else if attack == P_POWERUP_STEAL { "Powerup Steal" }
+    else if attack == P_LEFTY_NOTES { "Lefty Flip" }
+    else if attack == P_BROKEN_STRING { "Broken String" }
+    else if attack == P_WHAMMY_ATTACK { "Whammy" }
+    else if attack == P_DEATH_LICK { "Death Drain" }
+    else { "" }
+}
+
+/// Boss battle scroll time: difficulty_setup uses scroll_time_factor 0.8 for
+/// current_num_players = 2, then Hyperspeed, then the gem travel is
+/// scroll_time - destroy_time (destroy_time = 1 s in guitar_tweaks.qb.q).
+pub fn travel_ms(difficulty: u32, hyperspeed: u32) -> f32 {
+    let base: f32 = if difficulty == 0u32 { 3.5f32 }
+        else if difficulty == 1u32 { 3.0f32 } else if difficulty == 2u32 { 2.75f32 } else { 2.5f32 }
+    let t = base * 0.8f32 * gh3.qb.hyperspeed_factor(hyperspeed) - 1.0f32
+    if t < 0.05f32 { 0.05f32 } else { t * 1000.0f32 }
+}
+
+/// Weight of one candidate in bossbattle_select. All enabled powerups have
+/// weight 10 and weight_low 0; Expert excludes Difficulty Up for the target.
+/// Both the previous selection and the newest queued card are weight_low.
+pub fn selection_weight(kind: u32, attack: u32, other_difficulty: u32, last_selected: u32, next_attack: u32) -> u32 {
+    if !allowed_powerup(kind, attack) { return 0u32 }
+    if other_difficulty == 3u32 && attack == P_DIFFICULTY_UP { return 0u32 }
+    if attack == last_selected || attack == next_attack { return 0u32 }
+    10u32
+}
+
+pub fn select_weight_total(kind: u32, other_difficulty: u32, last_selected: u32, next_attack: u32) -> u32 {
+    let total = 0u32
+    for a in 0u32..8u32 {
+        total += selection_weight(kind, a, other_difficulty, last_selected, next_attack)
+    }
+    total
+}
+
+pub fn select_from_roll(kind: u32, other_difficulty: u32, last_selected: u32, next_attack: u32, roll: u32) -> u32 {
+    let left = roll
+    for a in 0u32..8u32 {
+        let w = selection_weight(kind, a, other_difficulty, last_selected, next_attack)
+        if w > 0u32 {
+            if left < w { return a }
+            left -= w
+        }
+    }
+    0u32
+}
+
+// --- state ---------------------------------------------------------------
+
+pub const MAX_GEMS: u32 = 256u32;
+pub const MAX_RSEGS: u32 = 16u32;
+pub const FRAME_MS: f32 = 16.6667f32;
+pub const ATTACK_TEXT_DELAY: f32 = 300.0f32;
+pub const ATTACK_TEXT_HOLD: f32 = 3000.0f32;
+pub const ATTACK_TEXT_FADE: f32 = 300.0f32;
+pub const CARD_MOVE_MS: f32 = 300.0f32;
+pub const BOLT_MS: f32 = 8.0f32 * FRAME_MS;
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub kind: u8 = 0u8,
+    pub a: u32 = 0u32,
+    pub b: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Window {
+    pub active: bool = false,
+    pub attack: u32 = 0u32,
+    pub start_ms: f32 = 0.0f32,
+    pub end_ms: f32 = 0.0f32,
+    pub percent: f32 = 0.0f32,
+    pub fraction: f32 = 0.0f32,
+}
+
+/// One active gem mover of the original g_gem_* arrays. kind 0 head gem/star,
+/// 1 whammy bar, 2 fretbar. The original keeps these in one swap-removed
+/// array; LaunchGemEvent walks it and burns three Mth::Rnd draws per mover.
+@repr(C) @derive(Copy)
+pub struct Gem {
+    pub kind: u8 = 0u8,
+    pub player: u8 = 0u8,
+    pub lane: u8 = 0u8,
+    pub star: bool = false,
+    pub active: bool = false,
+    pub hidden: bool = false,
+    pub note: u16 = 0u16,
+    pub flicker: i32 = 0i32,
+    pub born_ms: f32 = 0.0f32,
+    pub remove_ms: f32 = 1e9f32,
+    pub wham_len: f32 = 0.0f32,
+    pub note_t: f32 = 0.0f32,
+}
+
+@repr(C)
+pub struct Boss {
+    pub active: bool = false,
+    pub kind: u32 = 0u32,
+    pub song: u32 = 0u32,
+    pub difficulty: u32 = 0u32,
+    pub hyper: u32 = 0u32,
+    pub travel_ms: f32 = 0.0f32,
+    pub block_off: u64 = 0u64,
+    pub death_time: f32 = 0.0f32,
+    pub meter_end: f32 = 0.0f32,
+    pub devil_start_ms: f32 = -1.0f32,
+    pub has_death: bool = false,
+    pub devil_finish: bool = false,
+    /// Player 2 (the boss) health, 0..2. Player 1 health is gh3.play.Play.health.
+    pub p2_health: f32 = 1.0f32,
+    pub boss_dead: bool = false,
+    /// Two hands of up to 3 cards, flat: player*3 + i (0 oldest).
+    pub cards: [u8; 6] = [0u8; 6],
+    pub card_count: [u32; 2] = [0u32; 2],
+    /// last_selected_attack (index) per player, 0xffffffff when none.
+    pub last_attack: [i32; 2] = [-1i32; 2],
+    /// battlemode_creation_selection per player (-1 when none).
+    pub creation_sel: [i32; 2] = [-1i32; 2],
+    /// Chosen card tag + 1 per note (0 = none) captured when its star gem is created.
+    pub p1_card: [u8; 4096] = [0u8; 4096],
+    pub p2_card: [u8; 4096] = [0u8; 4096],
+    pub ai_delay: i32 = 0i32,
+    /// Active broken string state per player: lane mask (green=1 .. orange=16)
+    /// and remaining repair presses per lane (player*5 + lane).
+    pub broken_mask: [u32; 2] = [0u32; 2],
+    pub broken_count: [u32; 10] = [0u32; 10],
+    pub whammy_attack: [i32; 2] = [-1i32; 2],
+    pub whammy_down: [bool; 2] = [false; 2],
+    pub last_whammy: [f32; 2] = [0.0f32; 2],
+    pub last_broken: [f32; 2] = [0.0f32; 2],
+    pub prev_raw_held: u32 = 0u32,
+    /// Timed attack effects (song clock ms).
+    pub diffup_active: [bool; 2] = [false; 2],
+    pub diffup_pending: [bool; 2] = [false; 2],
+    pub diffup_next: [u32; 2] = [0u32; 2],
+    pub diffup_until: [f32; 2] = [-1.0f32; 2],
+    pub diffup_wait_until: [f32; 2] = [0.0f32; 2],
+    pub hold_difficulty_up: [f32; 2] = [0.0f32; 2],
+    pub double_until: [f32; 2] = [-1.0f32; 2],
+    pub double_from: [f32; 2] = [0.0f32; 2],
+    pub lefty_until: [f32; 2] = [-1.0f32; 2],
+    pub lefty_btn_from: [f32; 2] = [0.0f32; 2],
+    pub lefty_btn_until: [f32; 2] = [0.0f32; 2],
+    pub lefty_user: [bool; 2] = [false; 2],
+    pub shake_until: [f32; 2] = [-1.0f32; 2],
+    pub shake_start_ms: [f32; 2] = [-1000.0f32; 2],
+    pub flicker_running: [bool; 2] = [false; 2],
+    pub flicker_next_frame: [u32; 2] = [0u32; 2],
+    pub frame: u32 = 0u32,
+    pub last_dt: f32 = FRAME_MS,
+    pub hold_end: [f32; 2] = [0.0f32; 2],
+    /// Current rhythm stream (boss player 2), possibly spliced by DifficultyUp.
+    pub rhythm_diff: u32 = 0u32,
+    pub rhythm_at: u64 = 0u64,
+    pub rhythm_count: u32 = 0u32,
+    pub rhythm_segs: [gh3.play.Seg; 16] = [gh3.play.Seg {}; 16],
+    pub rhythm_seg_count: u32 = 0u32,
+    pub rhythm_phrases_at: u64 = 0u64,
+    pub rhythm_phrase_count: u32 = 0u32,
+    pub p2_cur: u32 = 0u32,
+    pub p2_boss_cur: u32 = 0u32,
+    pub missed_lane: [u8; 4096] = [0u8; 4096],
+    pub rhythm_hopo: [bool; 4096] = [false; 4096],
+    pub p2_last_pattern: u32 = 0u32,
+    pub p2_hammer_count: u32 = 0u32,
+    pub p2_held: u32 = 0u32,
+    pub p2_history: [u32; 16] = [0u32; 16],
+    pub p2_history_ms: [f32; 16] = [-1000000.0f32; 16],
+    pub p2_pending_ms: f32 = -1.0f32,
+    pub p2_ignore_ms: f32 = -1.0f32,
+    pub p2_ignore_pattern: u32 = 0u32,
+    pub p2_boss_pattern: u32 = 0u32,
+    pub p2_boss_strum: bool = false,
+    pub p2_cutoff: f32 = 0.0f32,
+    pub phrase_prog: [u32; 64] = [0u32; 64],
+    pub phrase_dead: [u8; 64] = [0u8; 64],
+    /// ScriptApplyBossBattleGemMisses windows created by player 1 attacks.
+    pub windows: [Window; 4] = [Window {}; 4],
+    /// Death Drain (boss_battle_begin_deathlick): one CrowdDecrease per 0.1 s.
+    pub death_started: bool = false,
+    pub death_next_ms: f32 = 0.0f32,
+    pub death_ticks: u32 = 0u32,
+    pub death_bolt_at: f32 = -1000.0f32,
+    /// Mth::Rnd state, shared by battle draws in call order.
+    pub rng: gh3.qb.Rng = gh3.qb.Rng {},
+    pub events: [Event; 16] = [Event {}; 16],
+    pub event_count: u32 = 0u32,
+    /// Gem mover array (swap-removed like the original).
+    pub gems: [Gem; 256] = [Gem {}; 256],
+    pub gem_count: u32 = 0u32,
+    pub gem_next: [u32; 2] = [0u32; 2],
+    pub fret_next: [u32; 2] = [0u32; 2],
+    pub fret_at: u64 = 0u64,
+    pub fret_count: u32 = 0u32,
+    pub gem_delay_counter: u32 = 0u32,
+    /// Presentation state.
+    pub ready_sel: [u8; 2] = [0u8; 2],
+    pub ready_at: [f32; 2] = [-100000.0f32; 2],
+    pub bolt_at: [f32; 2] = [-1000.0f32; 2],
+    pub bolt_angle: [f32; 2] = [60.0f32; 2],
+    pub hammer_start: [f32; 2] = [-1000.0f32; 2],
+    pub last_hit_note: [u8; 2] = [0u8; 2],
+    pub card_from_x: [f32; 6] = [0.0f32; 6],
+    pub card_from_y: [f32; 6] = [0.0f32; 6],
+    pub card_from_s: [f32; 6] = [1.0f32; 6],
+    pub card_start: [f32; 6] = [-100000.0f32; 6],
+    pub card_dur: [f32; 6] = [0.0f32; 6],
+    pub steal_active: bool = false,
+    pub steal_at: f32 = 0.0f32,
+    pub steal_victim: u32 = 0u32,
+    pub steal_sel: u8 = 0u8,
+    pub steal_taken: bool = false,
+    pub steal_got: bool = false,
+    pub steal_done: bool = false,
+    pub last_now: f32 = 0.0f32,
+}
+
+fn rd_u32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+fn rd_i32(d: [u8], o: u64) -> i32 { rd_u32(d, o).to_i32() }
+
+// --- rhythm stream accessors (with DifficultyUp splices) ----------------
+
+fn rloc(b: Boss, i: u32) -> (u64, u32) {
+    if b.rhythm_seg_count == 0u32 { return (b.rhythm_at, i) }
+    let rem = i
+    for k in 0u32..b.rhythm_seg_count {
+        let s = b.rhythm_segs[k.to_u64()]
+        if rem < s.count { return (s.at, s.start + rem) }
+        rem -= s.count
+    }
+    (b.rhythm_at, i)
+}
+fn rtime(b: Boss, charts: [u8], i: u32) -> f32 {
+    let (at, j) = rloc(b, i)
+    rd_i32(charts, at + j.to_u64() * 12u64).to_f32()
+}
+fn rlen(b: Boss, charts: [u8], i: u32) -> f32 {
+    let (at, j) = rloc(b, i)
+    rd_i32(charts, at + j.to_u64() * 12u64 + 4u64).to_f32()
+}
+fn rraw(b: Boss, charts: [u8], i: u32) -> u32 {
+    let (at, j) = rloc(b, i)
+    rd_u32(charts, at + j.to_u64() * 12u64 + 8u64)
+}
+fn rmask(b: Boss, charts: [u8], i: u32) -> u32 { rraw(b, charts, i) & 31u32 }
+fn phrase_count(d: [u8], at: u64, k: u32) -> u32 { rd_u32(d, at + k.to_u64() * 12u64 + 8u64) }
+
+fn emit(mut b: Boss, kind: u8, a: u32, bv: u32) {
+    if b.event_count < EVENTS {
+        b.events[b.event_count.to_u64()] = Event { kind: kind, a: a, b: bv }
+        b.event_count += 1u32
+    }
+}
+
+/// Mth::Rnd through the shared exact generator.
+fn next_rand(mut b: Boss, n: u32) -> u32 {
+    let r = b.rng
+    let out = gh3.qb.rnd_next(mut r, n)
+    b.rng = r
+    out
+}
+
+fn single(pat: u32) -> bool { pat == 1u32 || pat == 2u32 || pat == 4u32 || pat == 8u32 || pat == 16u32 }
+
+fn isig(charts: [u8], at: u64, t: f32) -> (u32, u32) {
+    let num = 4u32
+    let den = 4u32
+    for i in 0u32..4u32 {
+        let p = at + i.to_u64() * 12u64
+        if i > 0u32 && rd_i32(charts, p).to_f32() > t { break }
+        num = rd_u32(charts, p + 4u64)
+        den = rd_u32(charts, p + 8u64)
+    }
+    (num, den)
+}
+
+/// FillInputArray hammer_on_tolerance / mark the single-note hammer flags of
+/// the rhythm chart, using the 2-player scroll_time (travel + destroy_time).
+fn mark_rhythm_hopos(mut b: Boss, charts: [u8]) {
+    let rec = 8u64 + b.song.to_u64() * 128u64
+    let scale = std.f32.from_bits(rd_u32(charts, rec + 24u64))
+    let frets = rd_u32(charts, rec + 96u64).to_u64()
+    let nf = rd_u32(charts, rec + 100u64)
+    let sigs = rd_u32(charts, rec + 104u64).to_u64()
+    let scroll = b.travel_ms + 1000.0f32
+    for i in 0u32..b.rhythm_count {
+        let raw = rraw(b, charts, i)
+        let pat = raw & 31u32
+        let flag = false
+        if i > 0u32 && nf >= 2u32 {
+            let t = rtime(b, charts, i)
+            let look = t - scroll
+            let lo = 0u32
+            let hi = nf - 1u32
+            while lo + 1u32 < hi {
+                let mid = (lo + hi) / 2u32
+                if rd_i32(charts, frets + mid.to_u64() * 4u64).to_f32() <= look { lo = mid } else { hi = mid }
+            }
+            let a = rd_i32(charts, frets + lo.to_u64() * 4u64).to_f32()
+            let bi = if lo + 1u32 < nf { rd_i32(charts, frets + (lo + 1u32).to_u64() * 4u64).to_f32() } else { a + 500.0f32 }
+            let beat = bi - a
+            let (_, den) = isig(charts, sigs, a)
+            let tolerance = if scale > 0.0f32 { beat / scale * (den >> 2u32).to_f32() } else { 0.0f32 }
+            let prev = rmask(b, charts, i - 1u32)
+            flag = t - rtime(b, charts, i - 1u32) <= tolerance && single(pat) && pat != prev
+        }
+        if (raw & 32u32) != 0u32 { flag = !flag }
+        b.rhythm_hopo[i.to_u64()] = flag
+    }
+}
+
+fn clear_rhythm_state(mut b: Boss) {
+    for i in 0u32..4096u32 { b.missed_lane[i.to_u64()] = 0u8; b.rhythm_hopo[i.to_u64()] = false }
+    for i in 0u32..PHRASES { b.phrase_prog[i.to_u64()] = 0u32; b.phrase_dead[i.to_u64()] = 0u8 }
+}
+
+fn reset_p2_input(mut b: Boss) {
+    b.p2_held = 0u32
+    for i in 0u32..16u32 { b.p2_history[i.to_u64()] = 0u32; b.p2_history_ms[i.to_u64()] = -1000000.0f32 }
+    b.p2_pending_ms = -1.0f32
+    b.p2_ignore_ms = -1.0f32
+    b.p2_ignore_pattern = 0u32
+    b.p2_boss_pattern = 0u32
+    b.p2_boss_strum = false
+    b.p2_cutoff = 0.0f32
+    b.p2_last_pattern = 0u32
+    b.p2_hammer_count = 0u32
+}
+
+fn load_rhythm(mut b: Boss, charts: [u8], d: u32, from_ms: f32) {
+    b.rhythm_diff = d
+    let entry = b.block_off + 32u64 + d.to_u64() * 16u64
+    b.rhythm_at = rd_u32(charts, entry).to_u64()
+    b.rhythm_count = rd_u32(charts, entry + 4u64)
+    if b.rhythm_count > 4096u32 { b.rhythm_count = 4096u32 }
+    b.rhythm_seg_count = 0u32
+    b.rhythm_phrases_at = rd_u32(charts, entry + 8u64).to_u64()
+    b.rhythm_phrase_count = rd_u32(charts, entry + 12u64)
+    if b.rhythm_phrase_count > PHRASES { b.rhythm_phrase_count = PHRASES }
+    b.p2_cur = 0u32
+    if from_ms > 0.0f32 {
+        let lo = 0u32
+        let hi = b.rhythm_count
+        while lo < hi {
+            let mid = (lo + hi) / 2u32
+            if rtime(b, charts, mid) < from_ms { lo = mid + 1u32 } else { hi = mid }
+        }
+        b.p2_cur = lo
+    }
+    b.p2_boss_cur = b.p2_cur
+    clear_rhythm_state(mut b)
+    mark_rhythm_hopos(mut b, charts)
+    reset_p2_input(mut b)
+}
+
+/// DifficultyUp splice of the boss rhythm stream (same semantics as play's).
+fn splice_rhythm(mut b: Boss, charts: [u8], new_d: u32, boundary: f32) {
+    let d = if new_d > 3u32 { 3u32 } else { new_d }
+    let old: [gh3.play.Seg; 16] = [gh3.play.Seg {}; 16]
+    let old_n = if b.rhythm_seg_count > 0u32 { b.rhythm_seg_count } else {
+        old[0u64] = gh3.play.Seg { at: b.rhythm_at, start: 0u32, count: b.rhythm_count }
+        1u32
+    }
+    if b.rhythm_seg_count > 0u32 {
+        for k in 0u32..b.rhythm_seg_count { old[k.to_u64()] = b.rhythm_segs[k.to_u64()] }
+    }
+    let out: [gh3.play.Seg; 16] = [gh3.play.Seg {}; 16]
+    let out_n = 0u32
+    let kept = 0u32
+    for k in 0u32..old_n {
+        let s = old[k.to_u64()]
+        let lo = 0u32
+        let hi = s.count
+        while lo < hi {
+            let mid = (lo + hi) / 2u32
+            let t = rd_i32(charts, s.at + (s.start + mid).to_u64() * 12u64).to_f32()
+            if t < boundary { lo = mid + 1u32 } else { hi = mid }
+        }
+        if lo > 0u32 && out_n < MAX_RSEGS {
+            out[out_n.to_u64()] = gh3.play.Seg { at: s.at, start: s.start, count: lo }
+            out_n += 1u32
+            kept += lo
+        }
+        if lo < s.count { break }
+    }
+    let entry = b.block_off + 32u64 + d.to_u64() * 16u64
+    let new_at = rd_u32(charts, entry).to_u64()
+    let new_count = rd_u32(charts, entry + 4u64)
+    let lo = 0u32
+    let hi = new_count
+    while lo < hi {
+        let mid = (lo + hi) / 2u32
+        let t = rd_i32(charts, new_at + mid.to_u64() * 12u64).to_f32()
+        if t < boundary { lo = mid + 1u32 } else { hi = mid }
+    }
+    if new_count > lo && out_n < MAX_RSEGS {
+        out[out_n.to_u64()] = gh3.play.Seg { at: new_at, start: lo, count: new_count - lo }
+        out_n += 1u32
+    }
+    let total = kept
+    if new_count > lo { total += new_count - lo }
+    if total > 4096u32 { total = 4096u32 }
+    b.rhythm_diff = d
+    b.rhythm_segs = out
+    b.rhythm_seg_count = out_n
+    b.rhythm_count = total
+    if out_n > 0u32 { b.rhythm_at = out[0u64].at } else { b.rhythm_at = new_at }
+    for i in kept..total { b.missed_lane[i.to_u64()] = 0u8 }
+    mark_rhythm_hopos(mut b, charts)
+    if b.p2_boss_cur > total { b.p2_boss_cur = total }
+    if b.p2_cur > total { b.p2_cur = total }
+}
+
+/// Start the boss half of a boss song. `from_ms` is 0 except for the devil
+/// finish restart at marker 37. Returns false if the record has no boss block.
+pub fn start(mut b: Boss, charts: [u8], song: u32, difficulty: u32, hyper: u32, from_ms: f32, devil_finish: bool) -> bool {
+    let rec = 8u64 + song.to_u64() * 128u64
+    if rec + 128u64 > charts.len() { return false }
+    let off = rd_u32(charts, rec + 120u64).to_u64()
+    if off == 0u64 || rd_u32(charts, rec + 124u64) != BOSS_MAGIC { return false }
+    if off + BLOCK_HEADER > charts.len() { return false }
+    if rd_u32(charts, off) != BOSS_MAGIC { return false }
+    b = Boss {}
+    b.active = true
+    b.song = song
+    b.kind = rd_u32(charts, off + 4u64)
+    b.difficulty = difficulty
+    b.hyper = hyper
+    b.travel_ms = travel_ms(difficulty, hyper)
+    b.block_off = off
+    let death = rd_i32(charts, off + 8u64).to_f32()
+    b.death_time = death
+    b.meter_end = rd_i32(charts, off + 12u64).to_f32()
+    b.devil_start_ms = rd_i32(charts, off + 16u64).to_f32()
+    b.has_death = death >= from_ms
+    b.devil_finish = devil_finish
+    b.p2_health = 1.0f32
+    b.ai_delay = 0i32
+    b.last_attack = [-1i32, -1i32]
+    b.creation_sel = [-1i32, -1i32]
+    b.rng = gh3.qb.initial_rng(gh3.qb.FIRST_SEED)
+    b.fret_at = rd_u32(charts, rec + 96u64).to_u64()
+    b.fret_count = rd_u32(charts, rec + 100u64)
+    b.gem_next = [0u32, 0u32]
+    b.fret_next = [0u32, 0u32]
+    load_rhythm(mut b, charts, difficulty, from_ms)
+    b.gem_next[1u64] = b.p2_boss_cur
+    b.fret_next[0u64] = 0u32
+    b.fret_next[1u64] = 0u32
+    true
+}
+
+pub fn can_trigger(b: Boss, player: u32) -> bool {
+    b.active && !b.boss_dead && b.card_count[player.to_u64()] > 0u32
+}
+
+pub fn filter_held(b: Boss, held: u32) -> u32 { held & (31u32 ^ b.broken_mask[0u64]) }
+
+pub fn rhythm_time_ms(b: Boss, charts: [u8], i: u32) -> f32 { rtime(b, charts, i) }
+pub fn rhythm_len_ms(b: Boss, charts: [u8], i: u32) -> f32 { rlen(b, charts, i) }
+pub fn rhythm_raw_mask(b: Boss, charts: [u8], i: u32) -> u32 { rraw(b, charts, i) }
+pub fn p2_visual_pattern(b: Boss, charts: [u8], i: u32) -> u32 { p2_fill_pattern(b, charts, i) }
+
+/// Highway container offset in 1280x720 units: hammer_highway's 0.2 s push
+/// followed by shake_highway's +-8 pulse morphs.
+pub fn highway_offset(b: Boss, player: u32, now: f32) -> (f32, f32) {
+    let pidx = player.to_u64()
+    let hs = b.hammer_start[pidx]
+    let ox = 0.0f32
+    let oy = 0.0f32
+    if now >= hs && now <= hs + 200.0f32 {
+        let e = now - hs
+        let k = if e < 100.0f32 { e / 100.0f32 } else { 1.0f32 - (e - 100.0f32) / 100.0f32 }
+        ox = (if player == 0u32 { -70.0f32 } else { 70.0f32 }) * k
+        oy = 50.0f32 * k
+    }
+    if b.shake_until[pidx] > now && b.shake_until[pidx] > -1.0f32 {
+        let base = b.shake_start_ms[pidx]
+        let hbase = hs + 200.0f32
+        if hbase > base { base = hbase }
+        if now >= base {
+            let t = now - base
+            let period = FRAME_MS * 4.0f32
+            let idx = (t / period).to_i32()
+            let local = t - idx.to_f32() * period
+            let target: f32 = if idx % 2i32 == 0i32 { 8.0f32 } else { -8.0f32 }
+            let prev: f32 = if idx == 0i32 { 0.0f32 } else { -target }
+            let k = std.f32.clamp(local / 50.0f32, 0.0f32, 1.0f32)
+            oy += prev + (target - prev) * k
+        }
+    }
+    (ox, oy)
+}
+
+pub fn lefty_gems_active(b: Boss, player: u32, now: f32) -> bool {
+    b.lefty_until[player.to_u64()] > now
+}
+
+pub fn lefty_buttons_active(b: Boss, player: u32, now: f32) -> bool {
+    now >= b.lefty_btn_from[player.to_u64()] && now < b.lefty_btn_until[player.to_u64()]
+}
+
+pub fn shaking(b: Boss, player: u32, now: f32) -> bool {
+    b.shake_until[player.to_u64()] > now
+}
+
+pub fn effective_lefty(b: Boss, player: u32, now: f32) -> bool {
+    let u = b.lefty_user[player.to_u64()]
+    let flip = lefty_buttons_active(b, player, now)
+    if flip { !u } else { u }
+}
+
+// --- card hand and presentation timeline ---------------------------------
+
+pub fn card_slot(player: u32, count: u32, i: u32) -> (f32, f32, f32) {
+    let rx: f32 = if player == 0u32 { 280.0f32 } else { 1180.0f32 }
+    let ry: f32 = 100.0f32
+    let c1x: f32 = if player == 0u32 { 26.0f32 } else { -200.0f32 }
+    let c2x: f32 = if player == 0u32 { -44.0f32 } else { 44.0f32 }
+    let c3x: f32 = if player == 0u32 { -53.0f32 } else { 53.0f32 }
+    if i >= count { return (-1000.0f32, -1000.0f32, 1.0f32) }
+    if i + 1u32 == count && count == 3u32 {
+        return (rx + c1x, ry + 114.0f32, 1.0f32)
+    }
+    if i + 1u32 == count {
+        // Newest card in a 1- or 2-card hand is at the medium slot.
+        return (rx + c1x + c2x, ry + 114.0f32 + 11.0f32, 1.1f32)
+    }
+    if i == 0u32 {
+        return (rx + c1x + c3x, ry + 114.0f32 + 37.0f32, 0.8f32)
+    }
+    (rx + c1x + c2x, ry + 114.0f32 + 11.0f32, 1.1f32)
+}
+
+pub fn card_draw_state(b: Boss, player: u32, i: u32, now: f32) -> (f32, f32, f32) {
+    let count = b.card_count[player.to_u64()]
+    if i >= count { return (-1000.0f32, -1000.0f32, 1.0f32) }
+    let (tx, ty, ts) = card_slot(player, count, i)
+    let idx = (player * 3u32 + i).to_u64()
+    let st = b.card_start[idx]
+    let dur = b.card_dur[idx]
+    if dur <= 0.0f32 || now >= st + dur { return (tx, ty, ts) }
+    let k = if now <= st { 0.0f32 } else { (now - st) / dur }
+    (b.card_from_x[idx] + (tx - b.card_from_x[idx]) * k,
+     b.card_from_y[idx] + (ty - b.card_from_y[idx]) * k,
+     b.card_from_s[idx] + (ts - b.card_from_s[idx]) * k)
+}
+
+fn snapshot_card(mut b: Boss, player: u32, i: u32, now: f32) {
+    let (x, y, s) = card_draw_state(b, player, i, now)
+    let idx = (player * 3u32 + i).to_u64()
+    b.card_from_x[idx] = x
+    b.card_from_y[idx] = y
+    b.card_from_s[idx] = s
+    b.card_start[idx] = now
+    b.card_dur[idx] = CARD_MOVE_MS
+}
+
+fn snapshot_hand(mut b: Boss, player: u32, now: f32) {
+    let count = b.card_count[player.to_u64()]
+    for i in 0u32..count { snapshot_card(mut b, player, i, now) }
+}
+
+fn button_x(lane: u32) -> f32 {
+    // generate_pos_table two-player bottom x: hbx 441.95, gbs 79.22.
+    if lane == 0u32 { 481.56f32 } else if lane == 1u32 { 560.78f32 }
+    else if lane == 2u32 { 640.0f32 } else if lane == 3u32 { 719.22f32 } else { 798.44f32 }
+}
+
+fn card_begin_pos(b: Boss, player: u32, now: f32) -> (f32, f32) {
+    let color = b.last_hit_note[player.to_u64()]
+    let lane = if color > 4u8 { 0u32 } else { color.to_u32() }
+    let lefty = effective_lefty(b, player, now)
+    let l = if lefty { 4u32 - lane } else { lane }
+    let x = button_x(l)
+    let y = 655.0f32 - 90.0f32
+    if player == 0u32 { (x - 225.0f32, y) } else { (x + 225.0f32, y) }
+}
+
+fn award_card_sel(mut b: Boss, player: u32, sel: u32, now: f32, instant: bool) {
+    let pidx = player.to_u64()
+    let count = b.card_count[pidx]
+    snapshot_hand(mut b, player, now)
+    if count >= MAX_CARDS {
+        // bossbattle_ready destroys the newest existing card then adds.
+        count -= 1u32
+    }
+    let idx = (player * 3u32 + count).to_u64()
+    if !instant {
+        let (bx, by) = card_begin_pos(b, player, now)
+        b.card_from_x[idx] = bx
+        b.card_from_y[idx] = by
+        b.card_from_s[idx] = 1.0f32
+        b.card_start[idx] = now
+        b.card_dur[idx] = CARD_MOVE_MS
+    } else {
+        let (tx, ty, ts) = card_slot(player, count + 1u32, count)
+        b.card_from_x[idx] = tx
+        b.card_from_y[idx] = ty
+        b.card_from_s[idx] = ts
+        b.card_start[idx] = now
+        b.card_dur[idx] = 0.0f32
+    }
+    b.cards[pidx * 3u64 + count.to_u64()] = sel.to_u8()
+    b.card_count[pidx] = count + 1u32
+    b.last_attack[pidx] = sel.to_i32()
+    b.ready_sel[pidx] = sel.to_u8()
+    b.ready_at[pidx] = now
+    emit(mut b, EV_CARD, player, sel)
+}
+
+fn remove_top_card(mut b: Boss, player: u32, now: f32) -> u8 {
+    let pidx = player.to_u64()
+    let count = b.card_count[pidx]
+    if count == 0u32 { return 0u8 }
+    snapshot_hand(mut b, player, now)
+    let sel = b.cards[pidx * 3u64 + (count - 1u32).to_u64()]
+    b.card_count[pidx] = count - 1u32
+    sel
+}
+
+fn roll_select(mut b: Boss, player: u32) -> u32 {
+    let pidx = player.to_u64()
+    let count = b.card_count[pidx]
+    let next_attack: u32 = if count > 0u32 {
+        b.cards[pidx * 3u64 + (count - 1u32).to_u64()].to_u32()
+    } else { 0xffffffffu32 }
+    let last: u32 = if b.last_attack[pidx] >= 0i32 { b.last_attack[pidx].to_u32() } else { 0xffffffffu32 }
+    let total = select_weight_total(b.kind, b.difficulty, last, next_attack)
+    let roll = if total > 0u32 { next_rand(mut b, total) } else { 0u32 }
+    select_from_roll(b.kind, b.difficulty, last, next_attack, roll)
+}
+
+// --- gem movers and flicker ----------------------------------------------
+
+fn add_gem(mut b: Boss, g: Gem) {
+    if b.gem_count >= MAX_GEMS { return }
+    b.gems[b.gem_count.to_u64()] = g
+    b.gem_count += 1u32
+}
+
+fn remove_gem_at(mut b: Boss, i: u32) {
+    let last = b.gem_count - 1u32
+    if i != last { b.gems[i.to_u64()] = b.gems[last.to_u64()] }
+    b.gem_count = last
+}
+
+fn gems_mark_judged(mut b: Boss, player: u32, note: u32, hit: bool, now: f32, note_t: f32) {
+    let i = 0u32
+    while i < b.gem_count {
+        let g = b.gems[i.to_u64()]
+        if g.kind == 0u8 && g.player == player.to_u8() && g.note.to_u32() == note {
+            let rm = if hit && note_t > now { note_t } else { now }
+            b.gems[i.to_u64()].remove_ms = rm
+        }
+        i += 1u32
+    }
+}
+
+/// Public query for highway drawing: is this head gem currently hidden by a
+/// flicker_on tag? (Only a gem whose born time has passed exists yet.)
+pub fn gem_hidden(b: Boss, player: u32, note: u32, lane: u32, now: f32) -> bool {
+    for i in 0u32..b.gem_count {
+        let g = b.gems[i.to_u64()]
+        if g.kind == 0u8 && g.player == player.to_u8() && g.note.to_u32() == note &&
+            g.lane.to_u32() == lane && g.born_ms <= now {
+            return g.hidden
+        }
+    }
+    false
+}
+
+/// LaunchGemEvent for flicker_on/flicker_off. Every active mover of the
+/// player burns three Mth::Rnd draws before the type switch (decoded 0x2c1460).
+fn launch_flicker(mut b: Boss, player: u32, on: bool, now: f32) {
+    let n_flick = flicker_count(b.difficulty)
+    let i = 0u32
+    while i < b.gem_count {
+        let g = b.gems[i.to_u64()]
+        i += 1u32
+        if g.born_ms > now { continue }
+        if g.player != player.to_u8() { continue }
+        let f20 = next_rand(mut b, 10000u32).to_f32() * 0.0001f32
+        let fp = n_flick + next_rand(mut b, n_flick)
+        let r21 = n_flick + next_rand(mut b, n_flick)
+        let idx = (i - 1u32).to_u64()
+        if g.kind != 0u8 {
+            // whammy/fretbar: flicker_on/off only show them, no flicker tag.
+            b.gems[idx].hidden = false
+            continue
+        }
+        if !on {
+            b.gems[idx].hidden = false
+            continue
+        }
+        let tag = g.flicker
+        if tag == 0i32 {
+            // Initialization call only sets the tag; it does not hide yet.
+            if f20 > 0.5f32 { b.gems[idx].flicker = fp.to_i32() }
+            else { b.gems[idx].flicker = -(r21.to_i32()) }
+        } else if tag > 0i32 {
+            let t = tag - 1i32
+            b.gems[idx].flicker = t
+            b.gems[idx].hidden = true
+            if t == 0i32 { b.gems[idx].flicker = -(r21.to_i32()) }
+        } else {
+            let t = tag + 1i32
+            b.gems[idx].flicker = t
+            b.gems[idx].hidden = false
+            if t == 0i32 { b.gems[idx].flicker = fp.to_i32() }
+        }
+    }
+}
+
+fn playable_len(charts: [u8], fret_at: u64, fret_n: u32, len: f32) -> f32 {
+    if fret_n < 2u32 { return 0.0f32 }
+    let beat0 = rd_i32(charts, fret_at + 4u64).to_f32() - rd_i32(charts, fret_at).to_f32()
+    if len <= 0.5f32 * beat0 { return 0.0f32 }
+    let rest = len - 0.25f32 * beat0
+    if rest > 0.0f32 { rest } else { 0.0f32 }
+}
+
+fn spawn_note_gems(mut b: Boss, charts: [u8], player: u32, note: u32, raw_mask: u32, length: f32,
+                   t: f32, trigger: f32, star: bool, mut p: gh3.play.Play) {
+    let mask = raw_mask & 31u32
+    if mask == 0u32 { return }
+    let wham = playable_len(charts, b.fret_at, b.fret_count, length)
+    for l in 0u32..5u32 {
+        if (mask & (1u32 << l)) == 0u32 { continue }
+        let delay = b.gem_delay_counter
+        b.gem_delay_counter = (delay + 1u32) & 3u32
+        let born = trigger + delay.to_f32() * FRAME_MS
+        add_gem(mut b, Gem {
+            kind: 0u8, player: player.to_u8(), lane: l.to_u8(), star: star,
+            born_ms: born, remove_ms: 1e9f32, wham_len: wham, note_t: t,
+        })
+        // note is patched after push (the note id is needed per lane).
+        let idx = b.gem_count - 1u32
+        b.gems[idx.to_u64()].note = note.to_u16()
+        if wham > 0.0f32 {
+            add_gem(mut b, Gem {
+                kind: 1u8, player: player.to_u8(), lane: l.to_u8(), star: star,
+                note: note.to_u16(), born_ms: born, remove_ms: t + wham, note_t: t,
+            })
+        }
+    }
+    let _ = p
+}
+
+fn spawn_gems(mut b: Boss, charts: [u8], now: f32, mut p: gh3.play.Play) {
+    // Player 1 chart stream.
+    while b.gem_next[0u64] < p.note_count {
+        let i = b.gem_next[0u64]
+        let t = gh3.play.note_time_ms(p, charts, i)
+        let trigger = t - b.travel_ms
+        if trigger > now { break }
+        let len = gh3.play.note_len_ms(p, charts, i)
+        let raw = gh3.play.note_raw_mask(p, charts, i)
+        let star = p.in_star[i.to_u64()]
+        spawn_note_gems(mut b, charts, 0u32, i, raw, len, t, trigger, star, mut p)
+        b.gem_next[0u64] = i + 1u32
+    }
+    // Player 2 rhythm stream.
+    while b.gem_next[1u64] < b.rhythm_count {
+        let i = b.gem_next[1u64]
+        let t = rtime(b, charts, i)
+        let trigger = t - b.travel_ms
+        if trigger > now { break }
+        let len = rlen(b, charts, i)
+        let raw = rraw(b, charts, i)
+        let ph = phrase_of_note(b, charts, t)
+        let star = ph >= 0i32 && b.phrase_dead[ph.to_u32().to_u64()] == 0u8
+        spawn_note_gems(mut b, charts, 1u32, i, raw, len, t, trigger, star, mut p)
+        b.gem_next[1u64] = i + 1u32
+    }
+    // Fretbar movers (both players own a copy of every fretbar event).
+    while b.fret_next[0u64] < b.fret_count {
+        let j = b.fret_next[0u64]
+        let t = rd_i32(charts, b.fret_at + j.to_u64() * 4u64).to_f32()
+        let trigger = t - b.travel_ms
+        if trigger > now { break }
+        add_gem(mut b, Gem {
+            kind: 2u8, player: 0u8, born_ms: trigger,
+            remove_ms: t + 0.125f32 * b.travel_ms + 11.0f32 * FRAME_MS,
+        })
+        b.fret_next[0u64] = j + 1u32
+    }
+    while b.fret_next[1u64] < b.fret_count {
+        let j = b.fret_next[1u64]
+        let t = rd_i32(charts, b.fret_at + j.to_u64() * 4u64).to_f32()
+        let trigger = t - b.travel_ms
+        if trigger > now { break }
+        add_gem(mut b, Gem {
+            kind: 2u8, player: 1u8, born_ms: trigger,
+            remove_ms: t + 0.125f32 * b.travel_ms + 11.0f32 * FRAME_MS,
+        })
+        b.fret_next[1u64] = j + 1u32
+    }
+}
+
+fn activate_gem(mut b: Boss, player: u32, note: u32, star: bool, lane: u32, wham: f32, t_hint: f32) {
+    let pidx = player.to_u64()
+    if star {
+        if b.creation_sel[pidx] < 0i32 {
+            let sel = roll_select(mut b, player)
+            b.creation_sel[pidx] = sel.to_i32()
+            b.last_attack[pidx] = sel.to_i32()
+        }
+        let tag = (b.creation_sel[pidx] + 1i32).to_u8()
+        if player == 0u32 { b.p1_card[note.to_u64()] = tag }
+        else { b.p2_card[note.to_u64()] = tag }
+    } else {
+        b.creation_sel[pidx] = -1i32
+        if player == 0u32 { b.p1_card[note.to_u64()] = 0u8 }
+        else { b.p2_card[note.to_u64()] = 0u8 }
+    }
+    if wham > 0.0f32 { b.hold_difficulty_up[pidx] = t_hint + wham }
+    let _ = lane
+}
+
+fn update_gems(mut b: Boss, charts: [u8], now: f32) {
+    let i = 0u32
+    while i < b.gem_count {
+        let g = b.gems[i.to_u64()]
+        let idx = i.to_u64()
+        if !g.active && g.born_ms <= now {
+            b.gems[idx].active = true
+            if g.kind == 0u8 {
+                activate_gem(mut b, g.player.to_u32(), g.note.to_u32(), g.star, g.lane.to_u32(), g.wham_len, g.note_t)
+            }
+        }
+        let g2 = b.gems[idx]
+        if g2.active && g2.remove_ms <= now {
+            remove_gem_at(mut b, i)
+            continue
+        }
+        i += 1u32
+    }
+    let _ = charts
+}
+
+fn process_flicker(mut b: Boss, now: f32) {
+    for player in 0u32..2u32 {
+        let pidx = player.to_u64()
+        if !b.flicker_running[pidx] { continue }
+        if b.frame >= b.flicker_next_frame[pidx] {
+            if b.shake_until[pidx] > -1.0f32 && now <= b.shake_until[pidx] {
+                launch_flicker(mut b, player, true, now)
+                b.flicker_next_frame[pidx] = b.frame + 3u32
+            } else {
+                launch_flicker(mut b, player, false, now)
+                b.flicker_running[pidx] = false
+            }
+        }
+    }
+}
+
+fn start_flicker(mut b: Boss, player: u32, now: f32) {
+    let pidx = player.to_u64()
+    launch_flicker(mut b, player, true, now)
+    b.flicker_running[pidx] = true
+    b.flicker_next_frame[pidx] = b.frame + 3u32
+}
+
+// --- attack effects ------------------------------------------------------
+
+fn all_broken_below_3(b: Boss, player: u32) -> bool {
+    let base = player.to_u64() * 5u64
+    for l in 0u64..5u64 {
+        if b.broken_count[base + l] >= 3u32 { return false }
+    }
+    true
+}
+
+fn finish_whammy(mut b: Boss, player: u32) {
+    let pidx = player.to_u64()
+    for l in 0u32..5u32 {
+        if b.broken_count[pidx * 5u64 + l.to_u64()] == 0u32 {
+            b.broken_mask[pidx] = b.broken_mask[pidx] & (31u32 ^ (1u32 << l))
+        }
+    }
+    b.whammy_attack[pidx] = -1i32
+    b.whammy_down[pidx] = false
+    emit(mut b, EV_WHAMMY_END, player, 0u32)
+}
+
+fn double_notes_attack(mut b: Boss, mut p: gh3.play.Play, victim: u32, now: f32) {
+    let vidx = victim.to_u64()
+    let drain = drain_time(P_DOUBLE_NOTES)
+    let lead = b.travel_ms + 1000.0f32
+    if b.double_until[vidx] > now {
+        b.double_until[vidx] += drain
+        if victim == 0u32 {
+            gh3.play.apply_double_window(mut p, p.double_from_ms, p.double_to_ms + drain)
+        }
+    } else {
+        b.double_until[vidx] = now + drain
+        b.double_from[vidx] = now + lead
+        if victim == 0u32 {
+            gh3.play.apply_double_window(mut p, now + lead, now + drain + lead)
+        }
+    }
+    emit(mut b, EV_DOUBLE, victim, 0u32)
+}
+
+fn lefty_attack(mut b: Boss, victim: u32, now: f32) {
+    let vidx = victim.to_u64()
+    let drain = drain_time(P_LEFTY_NOTES)
+    if b.lefty_until[vidx] > now {
+        b.lefty_until[vidx] += drain
+        b.lefty_btn_until[vidx] += drain
+    } else {
+        b.lefty_until[vidx] = now + drain
+        b.lefty_btn_from[vidx] = now + b.travel_ms - 500.0f32
+        b.lefty_btn_until[vidx] = now + drain + b.travel_ms - 500.0f32
+    }
+    emit(mut b, EV_LEFTY, victim, 0u32)
+}
+
+fn broken_string_attack(mut b: Boss, victim: u32, now: f32) {
+    let vidx = victim.to_u64()
+    let limit: u32 = if b.difficulty == 0u32 { 3u32 } else if b.difficulty == 1u32 { 4u32 } else { 5u32 }
+    let non_broken = 0u32
+    for l in 0u32..limit {
+        if b.broken_count[vidx * 5u64 + l.to_u64()] == 0u32 { non_broken += 1u32 }
+    }
+    let lane = 0u32
+    if non_broken == 0u32 {
+        lane = next_rand(mut b, limit)
+    } else {
+        let pick = next_rand(mut b, non_broken)
+        for l in 0u32..limit {
+            if b.broken_count[vidx * 5u64 + l.to_u64()] == 0u32 {
+                if pick == 0u32 { lane = l; break }
+                pick -= 1u32
+            }
+        }
+    }
+    let idx = vidx * 5u64 + lane.to_u64()
+    b.broken_count[idx] = b.broken_count[idx] + repair_amount(P_BROKEN_STRING, b.difficulty)
+    let mask = 1u32 << lane
+    b.broken_mask[vidx] = b.broken_mask[vidx] | mask
+    b.last_broken[vidx] = 0.0f32
+    emit(mut b, EV_BROKEN, victim, lane)
+    let _ = now
+}
+
+fn whammy_attack_effect(mut b: Boss, victim: u32) {
+    let vidx = victim.to_u64()
+    let rep = repair_amount(P_WHAMMY_ATTACK, b.difficulty)
+    if b.whammy_attack[vidx] < 1i32 {
+        b.whammy_attack[vidx] = rep.to_i32()
+        b.broken_mask[vidx] = b.broken_mask[vidx] | 31u32
+        b.whammy_down[vidx] = false
+        b.last_whammy[vidx] = 0.0f32
+        emit(mut b, EV_WHAMMY, victim, rep)
+    } else if b.whammy_attack[vidx] < 15i32 {
+        b.whammy_attack[vidx] += rep.to_i32()
+        emit(mut b, EV_WHAMMY, victim, b.whammy_attack[vidx].to_u32())
+    }
+}
+
+fn difficulty_up_attack(mut b: Boss, mut p: gh3.play.Play, victim: u32, now: f32) {
+    let vidx = victim.to_u64()
+    let current: u32 = if victim == 0u32 { p.base_difficulty } else { b.rhythm_diff }
+    // The script calls battle_double_notes when <difficulty> is expert; the
+    // target's base difficulty is what the caller passed.
+    if b.difficulty == 3u32 {
+        double_notes_attack(mut b, mut p, victim, now);
+        return
+    }
+    if b.diffup_until[vidx] != -1.0f32 {
+        // battle_up_difficulty extends diffup_notes by drain_time while any
+        // pending/active attack exists; pending waits still use hold first.
+        b.diffup_until[vidx] += drain_time(P_DIFFICULTY_UP)
+        return
+    }
+    b.diffup_pending[vidx] = true
+    b.diffup_active[vidx] = false
+    b.diffup_next[vidx] = current + 1u32
+    b.diffup_until[vidx] = (now.to_i32().to_f32()) + drain_time(P_DIFFICULTY_UP)
+    b.diffup_wait_until[vidx] = b.hold_difficulty_up[vidx]
+}
+
+fn launch_window(mut b: Boss, attack: u32, now: f32) {
+    let slot: u32 = 0xffffffffu32
+    for i in 0u32..WINDOWS {
+        if !b.windows[i.to_u64()].active { slot = i; break }
+    }
+    if slot == 0xffffffffu32 { slot = 0u32 }
+    let percent = if attack == P_BROKEN_STRING {
+        broken_string_missed_note(b.kind, b.difficulty)
+    } else {
+        powerup_missed_note(b.kind, b.difficulty)
+    }
+    let start = if immediate(attack) { now } else { now + b.travel_ms + 1000.0f32 }
+    let end = if attack == P_BROKEN_STRING { start + 60000.0f32 } else { start + drain_time(attack) }
+    b.windows[slot.to_u64()] = Window {
+        active: true, attack: attack, start_ms: start, end_ms: end, percent: percent, fraction: 0.0f32,
+    }
+}
+
+fn start_thunder(mut b: Boss, attacker: u32, victim: u32, now: f32, angle: f32) {
+    let vidx = victim.to_u64()
+    let avert = attacker.to_u64()
+    b.bolt_at[avert] = now
+    b.bolt_angle[avert] = angle
+    let drain = drain_time(P_LIGHTNING)
+    if b.shake_until[vidx] > -1.0f32 {
+        b.shake_until[vidx] += drain
+        emit(mut b, EV_LIGHTNING, victim, P_LIGHTNING)
+    } else {
+        b.shake_until[vidx] = now + drain
+        b.shake_start_ms[vidx] = now
+        emit(mut b, EV_LIGHTNING, victim, P_LIGHTNING)
+        start_flicker(mut b, victim, now)
+    }
+}
+
+fn trigger_attack(mut b: Boss, charts: [u8], now: f32, attacker: u32, mut p: gh3.play.Play) {
+    let aidx = attacker.to_u64()
+    let count = b.card_count[aidx]
+    if count == 0u32 { return }
+    let select = b.cards[aidx * 3u64 + (count - 1u32).to_u64()].to_u32()
+    snapshot_hand(mut b, attacker, now)
+    b.card_count[aidx] = count - 1u32
+    let victim = 1u32 - attacker
+    let vidx = victim.to_u64()
+    // Every attack spawns hammer_highway on the victim's highway; it is
+    // skipped while that highway's 0.2 s hammer push is already running.
+    if now > b.hammer_start[vidx] + 200.0f32 { b.hammer_start[vidx] = now }
+    emit(mut b, EV_ATTACK, attacker, select)
+    if select == P_POWERUP_STEAL {
+        // PowerUpSteal is not in the boss powerup lists but exists in the
+        // shared battle table; implement its scripted card transfer.
+        b.steal_active = true
+        b.steal_at = now + 16.6667f32
+        b.steal_victim = victim
+        b.steal_taken = false
+        b.steal_got = false
+        b.steal_done = false
+        return
+    }
+    if attacker == 0u32 && !no_ai_damage(select) {
+        launch_window(mut b, select, now)
+    }
+    if select == P_LIGHTNING {
+        start_thunder(mut b, attacker, victim, now, 60.0f32)
+    } else if select == P_DIFFICULTY_UP {
+        difficulty_up_attack(mut b, mut p, victim, now)
+        b.bolt_at[aidx] = now
+        b.bolt_angle[aidx] = 60.0f32
+    } else if select == P_DOUBLE_NOTES {
+        double_notes_attack(mut b, mut p, victim, now)
+        b.bolt_at[aidx] = now
+        b.bolt_angle[aidx] = 60.0f32
+    } else if select == P_LEFTY_NOTES {
+        lefty_attack(mut b, victim, now)
+        b.bolt_at[aidx] = now
+        b.bolt_angle[aidx] = 60.0f32
+    } else if select == P_BROKEN_STRING {
+        broken_string_attack(mut b, victim, now)
+        b.bolt_at[aidx] = now
+        b.bolt_angle[aidx] = 60.0f32
+    } else if select == P_WHAMMY_ATTACK {
+        whammy_attack_effect(mut b, victim)
+        b.bolt_at[aidx] = now
+        b.bolt_angle[aidx] = 60.0f32
+    }
+    let _ = charts
+}
+
+// --- per-frame pieces ----------------------------------------------------
+
+fn process_diffup(mut b: Boss, charts: [u8], now: f32, mut p: gh3.play.Play) {
+    let scroll = b.travel_ms + 1000.0f32
+    for victim in 0u32..2u32 {
+        let v = victim.to_u64()
+        if b.diffup_pending[v] {
+            let now_int = now.to_i32().to_f32()
+            if now_int > b.diffup_wait_until[v] {
+                let next = b.diffup_next[v]
+                let boundary = now + scroll
+                if victim == 0u32 {
+                    gh3.play.switch_difficulty(mut p, charts, b.song, next, boundary)
+                } else {
+                    splice_rhythm(mut b, charts, next, boundary)
+                }
+                b.diffup_pending[v] = false
+                b.diffup_active[v] = true
+                // The script overwrites diffup_notes after the broadcast.
+                b.diffup_until[v] = now_int + drain_time(P_DIFFICULTY_UP)
+                emit(mut b, EV_DIFF_SWITCH, victim, next)
+                // restore timer is checked on later frames
+            }
+        } else if b.diffup_active[v] && now > b.diffup_until[v] {
+            let boundary = now + scroll
+            if victim == 0u32 {
+                gh3.play.switch_difficulty(mut p, charts, b.song, b.difficulty, boundary)
+            } else {
+                splice_rhythm(mut b, charts, b.difficulty, boundary)
+            }
+            b.diffup_active[v] = false
+            b.diffup_until[v] = -1.0f32
+            emit(mut b, EV_DIFF_RESTORE, victim, b.difficulty)
+        }
+    }
+}
+
+fn p2_double_window(b: Boss, t: f32) -> bool {
+    let end = b.double_until[1u64]
+    if end < 0.0f32 { return false }
+    let lead = b.travel_ms + 1000.0f32
+    let fr = b.double_from[1u64]
+    t >= fr && t < end + lead
+}
+
+fn p2_fill_pattern(b: Boss, charts: [u8], i: u32) -> u32 {
+    let pat = rmask(b, charts, i)
+    if p2_double_window(b, rtime(b, charts, i)) {
+        return gh3.play.double_pattern(pat, b.difficulty)
+    }
+    pat
+}
+
+fn p2_judge_pattern(b: Boss, charts: [u8], i: u32) -> u32 {
+    // ScriptGuitarInputLogicPerFrame judges against player 2's input_array,
+    // which FillInputArray filled from the chart (with DoubleNotes if active);
+    // ScriptApplyBossBattleGemMisses only marks lanes in bossresponse_array,
+    // which CheckButtonsBoss turns into the synthesized controller pattern.
+    p2_fill_pattern(b, charts, i)
+}
+
+fn p2_synth_pattern(b: Boss, charts: [u8], i: u32) -> u32 {
+    let pat = p2_fill_pattern(b, charts, i)
+    let m = b.missed_lane[i.to_u64()]
+    let live = 0u32
+    for l in 0u32..5u32 {
+        let bit = 1u32 << l
+        if (pat & bit) != 0u32 && (m & (1u8 << l.to_u8())) == 0u8 { live = live | bit }
+    }
+    live
+}
+
+fn p2_target_hopo(b: Boss, charts: [u8], i: u32) -> bool {
+    if p2_double_window(b, rtime(b, charts, i)) { return false }
+    b.rhythm_hopo[i.to_u64()]
+}
+
+fn repair_player1(mut b: Boss, raw_held: u32, now: f32) {
+    let pressed = raw_held & (31u32 ^ b.prev_raw_held)
+    if pressed == 0u32 { return }
+    let whammy = b.whammy_attack[0] >= 1i32
+    for l in 0u32..5u32 {
+        let bit = 1u32 << l
+        if (pressed & bit) == 0u32 { continue }
+        let idx = l.to_u64()
+        if b.broken_count[idx] > 0u32 {
+            b.broken_count[idx] -= 1u32
+            emit(mut b, EV_REPAIR, 0u32, l)
+            if b.broken_count[idx] == 0u32 && !whammy {
+                b.broken_mask[0] = b.broken_mask[0] & (31u32 ^ bit)
+            }
+        }
+    }
+    let _ = now
+}
+
+fn repair_boss_auto(mut b: Boss, now: f32) {
+    let v = 1u64
+    if b.broken_mask[v] == 0u32 || b.whammy_attack[v] >= 1i32 { return }
+    if now - b.last_broken[v] > broken_string_speed(b.kind, b.difficulty) {
+        b.last_broken[v] = now
+        let mask = b.broken_mask[v]
+        for l in 0u64..5u64 {
+            let bit = 1u32 << l.to_u32()
+            if (mask & bit) != 0u32 && b.broken_count[5u64 + l] > 0u32 {
+                b.broken_count[5u64 + l] -= 1u32
+                emit(mut b, EV_REPAIR, 1u32, l.to_u32())
+                if b.broken_count[5u64 + l] == 0u32 {
+                    b.broken_mask[v] = b.broken_mask[v] & (31u32 ^ bit)
+                }
+            }
+        }
+    }
+}
+
+fn whammy_edges(mut b: Boss, whammy: f32) {
+    let idx0 = 0u64
+    if b.whammy_attack[idx0] >= 1i32 {
+        if whammy >= 0.5f32 {
+            if !b.whammy_down[idx0] {
+                b.whammy_down[idx0] = true
+                b.whammy_attack[idx0] -= 1i32
+                emit(mut b, EV_REPAIR, 0u32, 99u32)
+                if b.whammy_attack[idx0] <= 0i32 { finish_whammy(mut b, 0u32) }
+            }
+        } else if b.whammy_down[idx0] {
+            b.whammy_down[idx0] = false
+        }
+    }
+}
+
+fn whammy_boss_auto(mut b: Boss, now: f32) {
+    let idx = 1u64
+    if b.whammy_attack[idx] < 1i32 { return }
+    if now - b.last_whammy[idx] > whammy_speed(b.kind, b.difficulty) {
+        b.last_whammy[idx] = now
+        b.whammy_attack[idx] -= 1i32
+        emit(mut b, EV_REPAIR, 1u32, 99u32)
+        if b.whammy_attack[idx] <= 0i32 { finish_whammy(mut b, 1u32) }
+    }
+}
+
+fn advance_steal(mut b: Boss, now: f32) {
+    if !b.steal_active { return }
+    let el = now - b.steal_at
+    if el >= 500.0f32 && !b.steal_taken {
+        // animate_steal removes the victim's top card after the open hand.
+        if b.card_count[b.steal_victim.to_u64()] > 0u32 {
+            let sel = remove_top_card(mut b, b.steal_victim, now)
+            b.steal_sel = sel
+            b.steal_got = true
+        }
+        b.steal_taken = true
+    }
+    if el >= 1500.0f32 && !b.steal_done {
+        if b.steal_got {
+            // battlemode_ready / bossbattle_ready adds the stolen card to the attacker.
+            let attacker = 1u32 - b.steal_victim
+            award_card_sel(mut b, attacker, b.steal_sel.to_u32(), now, true)
+        }
+        b.steal_done = true
+        b.steal_active = false
+    }
+}
+
+fn update_before(mut b: Boss, charts: [u8], now: f32, dt: f32, raw_held: u32, whammy: f32,
+                     star_pressed: bool, bot: bool, mut p: gh3.play.Play) {
+    b.event_count = 0u32
+    if !b.active || b.boss_dead || p.failed { b.prev_raw_held = raw_held; return }
+    let _ = bot
+    b.frame += 1u32
+    b.last_dt = if dt > 0.0f32 && dt < 100.0f32 { dt } else { FRAME_MS }
+    b.last_now = now
+    b.hold_end[0u64] = gh3.play.active_sustain_end(p, now)
+    b.hold_end[1u64] = now
+
+    // Attack timers: battle_lightning clears shake_notes once its wait loop
+    // sees time > shake_notes.
+    for player in 0u32..2u32 {
+        let pidx = player.to_u64()
+        if b.shake_until[pidx] >= 0.0f32 && now > b.shake_until[pidx] {
+            b.shake_until[pidx] = -1.0f32
+        }
+        if b.double_until[pidx] >= 0.0f32 && now > b.double_until[pidx] {
+            b.double_until[pidx] = -1.0f32
+        }
+        if b.lefty_until[pidx] >= 0.0f32 && now > b.lefty_until[pidx] {
+            b.lefty_until[pidx] = -1.0f32
+        }
+    }
+    advance_steal(mut b, now)
+
+    // Broken strings: player 1 presses the strings; the boss auto-repairs.
+    repair_player1(mut b, raw_held, now)
+    repair_boss_auto(mut b, now)
+    b.prev_raw_held = raw_held
+
+    // Whammy: human edge crossings and the boss's periodic auto-whammy.
+    whammy_edges(mut b, whammy)
+    whammy_boss_auto(mut b, now)
+
+    // Gem movers and card selection at star-gem birth.
+    spawn_gems(mut b, charts, now, mut p)
+    update_gems(mut b, charts, now)
+
+    // Difficulty up / restore timers.
+    process_diffup(mut b, charts, now, mut p)
+
+    // Player 1 triggers the top card (CheckMake select in check_for_star_power).
+    if star_pressed && can_trigger(b, 0u32) {
+        trigger_attack(mut b, charts, now, 0u32, mut p)
+    }
+
+    // Boss AI (bossbattle_ai_control 0x2ce040): 0 cards -> delay=100;
+    // 1 card -> decrement delay, fire at 0; 2+ cards -> fire at once.
+    if !b.boss_dead {
+        let ready = false
+        let count = b.card_count[1u64]
+        if count == 0u32 {
+            b.ai_delay = 100i32
+        } else if count == 1u32 {
+            if b.ai_delay <= 0i32 { ready = true } else { b.ai_delay -= 1i32 }
+        } else {
+            ready = true
+        }
+        if ready && b.card_count[1u64] > 0u32 {
+            trigger_attack(mut b, charts, now, 1u32, mut p)
+        }
+    }
+
+    // A DifficultyUp triggered this frame with no sustain wait switches now.
+    process_diffup(mut b, charts, now, mut p)
+    process_flicker(mut b, now)
+}
+
+fn phrase_of_note(b: Boss, charts: [u8], t: f32) -> i32 {
+    for k in 0u32..b.rhythm_phrase_count {
+        let at = b.rhythm_phrases_at + k.to_u64() * 12u64
+        let from = rd_i32(charts, at).to_f32()
+        let to = from + rd_i32(charts, at + 4u64).to_f32()
+        if t >= from && t < to { return k.to_i32() }
+    }
+    -1i32
+}
+
+fn apply_boss_misses(mut b: Boss, charts: [u8], now: f32, mut w: Window) {
+    let end_limit = if w.end_ms < now + b.travel_ms + 1000.0f32 { w.end_ms } else { now + b.travel_ms + 1000.0f32 }
+    if end_limit <= w.start_ms { return }
+    let total = 0u32
+    for i in b.p2_cur..b.rhythm_count {
+        let t = rtime(b, charts, i)
+        if t < w.start_ms { continue }
+        if t >= end_limit { break }
+        let prod = p2_fill_pattern(b, charts, i)
+        let marked = b.missed_lane[i.to_u64()]
+        for l in 0u32..5u32 {
+            let bit = 1u8 << l.to_u8()
+            if (prod & (1u32 << l)) != 0u32 && (marked & bit) == 0u8 { total += 1u32 }
+        }
+    }
+    if total == 0u32 { return }
+    let value = w.fraction + w.percent * total.to_f32() * 0.01f32
+    let n_miss = value.to_u32()
+    w.fraction = value - n_miss.to_f32()
+    let done = 0u32
+    while done < n_miss {
+        let remaining = total - done
+        if remaining == 0u32 { break }
+        let rank = next_rand(mut b, remaining)
+        let seen = 0u32
+        let found = false
+        for i in b.p2_cur..b.rhythm_count {
+            let t = rtime(b, charts, i)
+            if t < w.start_ms { continue }
+            if t >= end_limit { break }
+            let prod = p2_fill_pattern(b, charts, i)
+            let marked = b.missed_lane[i.to_u64()]
+            for l in 0u32..5u32 {
+                let bit = 1u8 << l.to_u8()
+                if (prod & (1u32 << l)) != 0u32 && (marked & bit) == 0u8 {
+                    if seen == rank {
+                        b.missed_lane[i.to_u64()] = marked | bit
+                        found = true
+                        break
+                    }
+                    seen += 1u32
+                }
+            }
+            if found { break }
+        }
+        if !found { break }
+        done += 1u32
+    }
+}
+
+fn update_windows(mut b: Boss, charts: [u8], now: f32) {
+    for i in 0u32..WINDOWS {
+        let idx = i.to_u64()
+        if !b.windows[idx].active { continue }
+        let w = b.windows[idx]
+        if now > w.start_ms - 200.0f32 {
+            if w.attack == P_BROKEN_STRING && all_broken_below_3(b, 1u32) {
+                b.windows[idx].active = false
+                continue
+            }
+            let w = b.windows[idx]
+            apply_boss_misses(mut b, charts, now, mut w)
+            w.start_ms = now + b.travel_ms + 1000.0f32
+            if w.attack != P_BROKEN_STRING && w.start_ms >= w.end_ms {
+                w.active = false
+            }
+            b.windows[idx] = w
+        }
+    }
+}
+
+// --- player 2 input (CheckButtonsBoss + ScriptGuitarInputLogicPerFrame) ---
+
+fn p2_top_fret(held: u32) -> u32 {
+    if (held & 16u32) != 0u32 { 16u32 }
+    else if (held & 8u32) != 0u32 { 8u32 }
+    else if (held & 4u32) != 0u32 { 4u32 }
+    else if (held & 2u32) != 0u32 { 2u32 }
+    else { held & 1u32 }
+}
+
+fn p2_health_gain(mut b: Boss, now: f32) {
+    let _ = now
+    // CrowdIncrease reads current_difficulty2 (the song's base difficulty);
+    // DifficultyUp only swaps the chart stream.
+    let d = b.difficulty
+    b.p2_health += gain_per_note(b.kind, d) * 0.02f32
+    if b.p2_health > 2.0f32 { b.p2_health = 2.0f32 }
+}
+
+fn p2_health_loss(mut b: Boss) {
+    let d = b.difficulty
+    b.p2_health += -loss_per_note(b.kind, d) * 0.02f32
+    if b.p2_health <= 0.0f32 {
+        b.p2_health = 0.0f32
+        b.boss_dead = true
+        emit(mut b, EV_BOSS_KO, 0u32, b.p2_cur)
+    }
+}
+
+fn p2_hit(mut b: Boss, charts: [u8], i: u32, want: u32, now: f32) {
+    gems_mark_judged(mut b, 1u32, i, true, now, rtime(b, charts, i))
+    // last_hit_note color: highest lane set in the hit pattern.
+    let lane = 0u32
+    for l in 0u32..5u32 {
+        if (want & (1u32 << l)) != 0u32 { lane = l }
+    }
+    b.last_hit_note[1u64] = lane.to_u8()
+    p2_health_gain(mut b, now)
+    let t = rtime(b, charts, i)
+    let k = phrase_of_note(b, charts, t)
+    if k >= 0i32 && !b.boss_dead {
+        let ku = k.to_u32().to_u64()
+        if b.phrase_dead[ku] == 0u8 {
+            b.phrase_prog[ku] += 1u32
+            let need = phrase_count(charts, b.rhythm_phrases_at, k.to_u32())
+            if b.phrase_prog[ku] == need {
+                let tag = b.p2_card[i.to_u64()]
+                let sel = if tag > 0u8 { tag.to_u32() - 1u32 } else { roll_select(mut b, 1u32) }
+                award_card_sel(mut b, 1u32, sel, now, false)
+                b.creation_sel[1u64] = -1i32
+            }
+        }
+    }
+}
+
+fn p2_miss(mut b: Boss, charts: [u8], i: u32, now: f32) -> bool {
+    gems_mark_judged(mut b, 1u32, i, false, now, rtime(b, charts, i))
+    let t = rtime(b, charts, i)
+    let k = phrase_of_note(b, charts, t)
+    if k >= 0i32 {
+        let ku = k.to_u32().to_u64()
+        b.phrase_dead[ku] = 1u8
+        b.phrase_prog[ku] = 0u32
+    }
+    emit(mut b, EV_BOSS_MISS, 1u32, i)
+    p2_health_loss(mut b)
+    b.boss_dead
+}
+
+fn p2_overstrum(mut b: Boss, now: f32) {
+    let _ = now
+    // GuitarEvent_UnnecessaryNote for the boss: a miss-like health penalty.
+    p2_health_loss(mut b)
+}
+
+fn p2_gather(b: Boss, from: f32, skip: u32, mut out: [u32; 16], mut n: u32) {
+    for i in 0u64..16u64 {
+        if i > 0u64 && b.p2_history_ms[i] < from { break }
+        let pat = b.p2_history[i]
+        if pat == 0u32 || pat == skip { continue }
+        let seen = false
+        for k in 0u32..n { if out[k.to_u64()] == pat { seen = true } }
+        if !seen && n < 16u32 { out[n.to_u64()] = pat; n += 1u32 }
+    }
+}
+
+fn step_p2_input(mut b: Boss, charts: [u8], now: f32, dt: f32, input_offset_ms: f32) {
+    // 1. CheckButtonsBoss fires once per response entry as it enters the
+    //    early window (gem_iterator time_offset = check_time_early + input_offset).
+    while b.p2_boss_cur < b.rhythm_count {
+        let i = b.p2_boss_cur
+        let t = rtime(b, charts, i)
+        if now + input_offset_ms < t - gh3.play.EARLY_MS { break }
+        b.p2_boss_cur = i + 1u32
+        let pattern = p2_synth_pattern(b, charts, i) & (31u32 ^ b.broken_mask[1u64])
+        let hammer = if p2_target_hopo(b, charts, i) { 1u32 } else { 0u32 }
+        let length = rlen(b, charts, i).to_i32().to_u32()
+        let old_count = b.p2_hammer_count
+        let strum = false
+        if hammer == 1u32 {
+            if old_count < 4u32 {
+                b.p2_hammer_count = old_count + 1u32
+            } else {
+                b.p2_hammer_count = 0u32
+                strum = true
+            }
+        } else {
+            b.p2_hammer_count = 0u32
+            strum = true
+        }
+        b.p2_boss_pattern = pattern
+        b.p2_boss_strum = strum
+        let cut = if length >= 61u32 { 1.0f32 + length.to_f32() * 0.001f32 } else { 1.0f32 }
+        b.p2_cutoff = cut
+        if b.p2_boss_pattern == 31u32 { b.p2_boss_pattern = 31u32 }
+    }
+    // 2. script_callback_script: SetInput(boss_controller, boss_pattern,
+    //    boss_strum); boss_strum = 0.
+    let strum = b.p2_boss_strum
+    b.p2_boss_strum = false
+    let held = b.p2_boss_pattern & 31u32
+    b.p2_held = held
+    // 3. ScriptGuitarInputLogicPerFrame.
+    b.p2_ignore_ms -= dt
+    b.p2_pending_ms -= dt
+    if b.p2_cur < b.rhythm_count {
+        let rel = now + input_offset_ms
+        let at = b.p2_cur
+        let t = rtime(b, charts, at)
+        let late = gh3.play.LATE_MS
+        let hammer_late = gh3.play.HAMMER_LATE_MS
+        if at + 1u32 < b.rhythm_count {
+            let half = (rtime(b, charts, at + 1u32) - t) * 0.5f32
+            if half < late { late = half }
+            if half < hammer_late { hammer_late = half }
+        }
+        if t < rel - late {
+            let _ = p2_miss(mut b, charts, at, now)
+            b.p2_last_pattern = 0u32
+            if b.p2_pending_ms >= 0.0f32 { p2_overstrum(mut b, now) }
+            b.p2_pending_ms = -1.0f32
+            b.p2_cur = at + 1u32
+        } else {
+            for k in 1u64..16u64 {
+                let i = 16u64 - k
+                b.p2_history[i] = b.p2_history[i - 1u64]
+                b.p2_history_ms[i] = b.p2_history_ms[i - 1u64]
+            }
+            b.p2_history[0u64] = b.p2_held
+            b.p2_history_ms[0u64] = now
+            let formed = [0u32; 16]
+            let formed_count = 0u32
+            let hammer = 0u32
+            if strum {
+                let skip = if b.p2_ignore_ms >= 0.0f32 { b.p2_ignore_pattern } else { 0u32 }
+                p2_gather(b, now - gh3.play.FORM_BEFORE_STRUMMING_MS, skip, mut formed, mut formed_count)
+                if b.p2_pending_ms >= 0.0f32 { p2_overstrum(mut b, now) }
+                if b.p2_ignore_ms < 0.0f32 { b.p2_pending_ms = gh3.play.STRUM_BEFORE_FORMING_MS }
+            } else {
+                if b.p2_pending_ms >= 0.0f32 {
+                    p2_gather(b, now - (gh3.play.STRUM_BEFORE_FORMING_MS - b.p2_pending_ms), 0u32, mut formed, mut formed_count)
+                }
+                if b.p2_last_pattern != 0u32 {
+                    let s = p2_top_fret(b.p2_held)
+                    if s != b.p2_last_pattern { hammer = s }
+                }
+            }
+            if formed_count > 0u32 || hammer != 0u32 || strum {
+                let open_until = rel + gh3.play.EARLY_MS
+                let j = at
+                let hit_at = 0xffffffffu32
+                let hit_fake = false
+                let hit_want = 0u32
+                while j < b.rhythm_count {
+                    let tj = rtime(b, charts, j)
+                    if tj > open_until { break }
+                    let want = p2_judge_pattern(b, charts, j)
+                    let found = false
+                    let fake = false
+                    if single(want) {
+                        for k in 0u32..formed_count {
+                            if p2_top_fret(formed[k.to_u64()]) == want { found = true }
+                        }
+                        if !found && p2_target_hopo(b, charts, at) && hammer == want &&
+                            tj <= rel + gh3.play.HAMMER_EARLY_MS && tj > rel - hammer_late {
+                            found = true
+                            fake = true
+                        }
+                    } else {
+                        for k in 0u32..formed_count {
+                            if formed[k.to_u64()] == want { found = true }
+                        }
+                    }
+                    if found {
+                        b.p2_last_pattern = want
+                        for k in at..j {
+                            let _ = p2_miss(mut b, charts, k, now)
+                            b.p2_last_pattern = 0u32
+                        }
+                        let ignore = tj + late - rel
+                        if j + 1u32 < b.rhythm_count {
+                            let next = rtime(b, charts, j + 1u32) - open_until
+                            if next < ignore { ignore = next }
+                        }
+                        b.p2_cur = j + 1u32
+                        hit_at = j
+                        hit_fake = fake
+                        hit_want = want
+                        break
+                    }
+                    j += 1u32
+                }
+                if hit_at != 0xffffffffu32 {
+                    p2_hit(mut b, charts, hit_at, hit_want, now)
+                    b.p2_pending_ms = -1.0f32
+                    for k in 0u64..16u64 {
+                        b.p2_history[k] = 0u32
+                        b.p2_history_ms[k] = -1000000.0f32
+                    }
+                    if hit_fake {
+                        b.p2_ignore_pattern = hit_want
+                        b.p2_ignore_ms = (rtime(b, charts, hit_at) + late - rel)
+                    }
+                } else if strum && t > open_until {
+                    if (b.p2_ignore_pattern & b.p2_held) != 0u32 && b.p2_ignore_ms >= 0.0f32 {
+                        // forgiven late strum after a hammer-on
+                    } else {
+                        p2_overstrum(mut b, now)
+                        b.p2_ignore_ms = -1.0f32
+                        b.p2_pending_ms = -1.0f32
+                        b.p2_last_pattern = 0u32
+                    }
+                }
+            }
+        }
+    }
+    // 4. ScriptCheckBossCutoff (post-callback).
+    if b.p2_cutoff > 0.0f32 {
+        let cut = b.p2_cutoff - dt / 1000.0f32
+        if cut <= 0.0f32 {
+            b.p2_cutoff = cut
+            b.p2_boss_pattern = 0u32
+        } else {
+            b.p2_cutoff = cut
+        }
+    }
+}
+
+fn death_drain(mut b: Boss, now: f32, mut p: gh3.play.Play) {
+    if !b.has_death || b.boss_dead || p.failed { return }
+    if !b.death_started && now >= b.death_time {
+        b.death_started = true
+        b.death_next_ms = b.death_time
+        b.death_bolt_at = b.death_time
+        b.bolt_at[1u64] = b.death_time
+        b.bolt_angle[1u64] = 80.0f32
+        emit(mut b, EV_DEATH_START, 1u32, P_DEATH_LICK)
+    }
+    if b.death_started {
+        while now >= b.death_next_ms && !p.failed && !b.boss_dead {
+            gh3.play.boss_death_tick(mut p, now)
+            b.death_ticks += 1u32
+            emit(mut b, EV_DEATH_TICK, 1u32, b.death_ticks)
+            b.death_next_ms += 100.0f32
+        }
+    }
+}
+
+/// After Play.step: complete player 1 battle phrases, apply the queued boss
+/// miss windows, play the boss rhythm chart and run the Death Drain clock.
+pub fn update_after(mut b: Boss, charts: [u8], now: f32, mut p: gh3.play.Play) {
+    if !b.active { return }
+    let p2_dt = if now > b.last_now + 0.5f32 { now - b.last_now } else { b.last_dt }
+    b.last_now = now
+    // Keep gem state current when a test calls update_after directly.
+    spawn_gems(mut b, charts, now, mut p)
+    update_gems(mut b, charts, now)
+    if !b.boss_dead && !p.failed {
+        for i in 0u64..p.event_count.to_u64() {
+            let e = p.events[i]
+            if e.kind == gh3.play.EV_HIT {
+                let nt = gh3.play.note_time_ms(p, charts, e.note)
+                gems_mark_judged(mut b, 0u32, e.note, true, now, nt)
+                let lane = 0u32
+                for l in 0u32..5u32 {
+                    if (e.lanes.to_u32() & (1u32 << l)) != 0u32 { lane = l }
+                }
+                b.last_hit_note[0u64] = lane.to_u8()
+            } else if e.kind == gh3.play.EV_MISS {
+                gems_mark_judged(mut b, 0u32, e.note, false, now, now)
+            } else if e.kind == gh3.play.EV_PHRASE {
+                let tag = b.p1_card[e.note.to_u64()]
+                let _ = tag
+                // Tag captured when the completing note's star gem was created.
+                let sel = if tag > 0u8 { tag.to_u32() - 1u32 } else { 0u32 }
+                award_card_sel(mut b, 0u32, sel, now, false)
+                b.creation_sel[0u64] = -1i32
+            }
+        }
+    }
+    if !b.boss_dead && !p.failed {
+        update_windows(mut b, charts, now)
+        step_p2_input(mut b, charts, now, p2_dt, p.input_offset_ms)
+    }
+    if !b.boss_dead && !p.failed {
+        death_drain(mut b, now, mut p)
+    }
+}
+
+// --- test helpers --------------------------------------------------------
+
+pub fn set_seed(mut b: Boss, seed: u32) { b.rng = gh3.qb.initial_rng(seed) }
+
+pub fn test_add_gem(mut b: Boss, player: u32, kind: u8, lane: u32, note: u32, star: bool, born: f32, remove: f32) {
+    add_gem(mut b, Gem {
+        kind: kind, player: player.to_u8(), lane: lane.to_u8(), star: star,
+        born_ms: born, remove_ms: remove, active: true,
+    })
+    // Keep note/lane identity (the add_gem default has note 0).
+    b.gems[(b.gem_count - 1u32).to_u64()].note = note.to_u16()
+}
+
+pub fn test_launch_flicker(mut b: Boss, player: u32, on: bool, now: f32) {
+    launch_flicker(mut b, player, on, now)
+}

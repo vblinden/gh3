@@ -1,0 +1,501 @@
+namespace gh3.ps2save
+
+// The PS2 memory-card progress file, decoded from the executable:
+//   Mc::CSaveMgr::sSaveFileToCard 0x1e3c30, sLoadFileFromCard 0x1e4198,
+//   sGetFixedFileSize 0x1e33a8, Script::WriteToBuffer 0x27fb98,
+//   ReadFromBuffer 0x27ff58, sInteger/Float/String/...WriteToBuffer
+//   0x27f4e0..0x27fb98, sWriteCompressedName 0x27f2b8, Crc::
+//   GenerateCChecksumCaseSensitive 0x114ad0, CProgressionSave::
+//   GenerateDataFromGame 0x2dd878 / ApplyDataToGame 0x2dd8e0,
+//   GuitarFuncs::FillInStructFromGlobalTags 0x2bdda0.
+// docs/PERSISTENCE.md and docs/CAMPAIGN.md have the exact layout and what
+// remains unverified. This is NOT the port's GH3S save (save.blood).
+
+pub const OK: u32 = 0u32
+pub const BAD_FORMAT: u32 = 1u32
+pub const UNSUPPORTED: u32 = 3u32
+
+pub const VERSION: u32 = 54u32
+pub const HEADER: u32 = 28u32
+/// sGetFixedFileSize: round_up(262144 + 28, 1024).
+pub const FILE_SIZE: u32 = 263168u32
+pub const MAX_USED: u32 = 500000u32
+const FILL: u8 = 0x69u8
+const MAX_TAGS: u32 = 1536u32
+
+// Field type bytes (CComponent type bits >> 9, as WriteToBuffer writes them).
+const T_INT: u8 = 1u8
+const T_FLOAT: u8 = 2u8
+const T_STRING: u8 = 3u8
+const T_PAIR: u8 = 5u8
+const T_VECTOR: u8 = 6u8
+const T_STRUCT: u8 = 10u8
+const T_ARRAY: u8 = 12u8
+const T_CHECKSUM: u8 = 13u8
+const T_S8: u8 = 14u8
+const T_S16: u8 = 15u8
+const T_U8: u8 = 16u8
+const T_U16: u8 = 17u8
+const T_ZERO_INT: u8 = 18u8
+const T_ZERO_FLOAT: u8 = 19u8
+const T_GLOBALREF: u8 = 26u8
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn rd32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) |
+        (d[o + 3u64].to_u32() << 24u32)
+}
+
+fn put32(mut d: [u8], o: u64, v: u32) {
+    d[o] = (v & 255u32).to_u8()
+    d[o + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    d[o + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    d[o + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+/// Crc::GenerateCChecksumCaseSensitive: CRC-32 table 0xEDB88320, start
+/// 0xFFFFFFFF, no final xor, case kept (unlike QbKeys and the port save CRC).
+fn crc_byte(c: u32, b: u8) -> u32 {
+    let v = c ^ b.to_u32()
+    for _ in 0u32..8u32 {
+        v = if (v & 1u32) != 0u32 { (v >> 1u32) ^ 0xedb88320u32 } else { v >> 1u32 }
+    }
+    v
+}
+
+fn crc32_case(d: [u8]) -> u32 {
+    let c = 0xffffffffu32
+    for b in d { c = crc_byte(c, b) }
+    c
+}
+
+/// Header CRC: bytes 0..3 are the CRC field itself and count as zero.
+fn crc32_head0(d: [u8], n: u64) -> u32 {
+    let c = 0xffffffffu32
+    for i in 0u64..n {
+        let b = if i < 4u64 { 0u8 } else { d[i] }
+        c = crc_byte(c, b)
+    }
+    c
+}
+
+// --- writer ---------------------------------------------------------------
+
+fn field_hdr(mut out: [u8], pos: u64, tag: u8, name: u32) -> u64 {
+    if pos + 5u64 > FILE_SIZE.to_u64() { return 0u64 }
+    out[pos] = tag
+    put32(mut out, pos + 1u64, name)
+    pos + 5u64
+}
+
+fn write_int(mut out: [u8], pos: u64, name: u32, value: i32) -> u64 {
+    let tag: u8 = T_INT
+    let n: u64 = 4u64
+    if value == 0i32 { tag = T_ZERO_INT; n = 0u64 }
+    else if value > 0i32 && value <= 255i32 { tag = T_U8; n = 1u64 }
+    else if value > 0i32 && value <= 65535i32 { tag = T_U16; n = 2u64 }
+    else if value >= -128i32 && value < 0i32 { tag = T_S8; n = 1u64 }
+    else if value >= -32768i32 && value < -128i32 { tag = T_S16; n = 2u64 }
+    let p = field_hdr(mut out, pos, tag, name)
+    if p == 0u64 { return 0u64 }
+    if p + n > FILE_SIZE.to_u64() { return 0u64 }
+    let u = value.cast_unsigned()
+    for i in 0u64..n { out[p + i] = ((u >> (i.to_u32() * 8u32)) & 255u32).to_u8() }
+    p + n
+}
+
+fn write_float(mut out: [u8], pos: u64, name: u32, value: f32) -> u64 {
+    let a = if value < 0.0f32 { 0.0f32 - value } else { value }
+    if a < 0.0001f32 { return field_hdr(mut out, pos, T_ZERO_FLOAT, name) }
+    let p = field_hdr(mut out, pos, T_FLOAT, name)
+    if p == 0u64 { return 0u64 }
+    if p + 4u64 > FILE_SIZE.to_u64() { return 0u64 }
+    put32(mut out, p, std.f32.to_bits(value))
+    p + 4u64
+}
+
+fn write_checksum(mut out: [u8], pos: u64, name: u32, value: u32) -> u64 {
+    let p = field_hdr(mut out, pos, T_CHECKSUM, name)
+    if p == 0u64 || p + 4u64 > FILE_SIZE.to_u64() { return 0u64 }
+    put32(mut out, p, value)
+    p + 4u64
+}
+
+fn write_string(mut out: [u8], pos: u64, name: u32, bytes: [u8]) -> u64 {
+    if pos + 5u64 + bytes.len() + 1u64 > FILE_SIZE.to_u64() { return 0u64 }
+    for b in bytes { if b == 0u8 { return 0u64 } }
+    let p = field_hdr(mut out, pos, T_STRING, name)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..bytes.len() { out[p + i] = bytes[i] }
+    out[p + bytes.len()] = 0u8
+    p + bytes.len() + 1u64
+}
+
+fn write_pair(mut out: [u8], pos: u64, name: u32, v: gh3.qb.Value) -> u64 {
+    let p = field_hdr(mut out, pos, T_PAIR, name)
+    if p == 0u64 || p + 8u64 > FILE_SIZE.to_u64() { return 0u64 }
+    put32(mut out, p, v.a)
+    put32(mut out, p + 4u64, v.b)
+    p + 8u64
+}
+
+fn write_value(mut out: [u8], pos: u64, name: u32, vm: gh3.qb.Vm, blob: [u8], v: gh3.qb.Value) -> u64 {
+    if v.kind == gh3.qb.INT {
+        write_int(mut out, pos, name, v.a.cast_signed())
+    } else if v.kind == gh3.qb.FLOAT {
+        write_float(mut out, pos, name, std.f32.from_bits(v.a))
+    } else if v.kind == gh3.qb.NAME {
+        write_checksum(mut out, pos, name, v.a)
+    } else if v.kind == gh3.qb.STRING || v.kind == gh3.qb.RSTRING {
+        let bytes = gh3.qb.string_bytes(vm, blob, v)
+        if bytes.len() != v.b.to_u64() { return 0u64 }
+        write_string(mut out, pos, name, bytes)
+    } else if v.kind == gh3.qb.PAIR {
+        write_pair(mut out, pos, name, v)
+    } else {
+        0u64
+    }
+}
+
+/// `globaltags` is a structure whose fields are section QbKeys, each a
+/// structure of key QbKeys -> values (FillInStructFromGlobalTags).
+fn write_globaltags(mut out: [u8], pos: u64, vm: gh3.qb.Vm, blob: [u8]) -> u64 {
+    let p = field_hdr(mut out, pos, T_STRUCT, key("globaltags"))
+    if p == 0u64 { return 0u64 }
+    for i in 0u32..vm.tag_count {
+        let sec = vm.global_tags[i.to_u64()].section
+        let first = true
+        for j in 0u32..i {
+            if vm.global_tags[j.to_u64()].section == sec { first = false }
+        }
+        if first {
+            let q = field_hdr(mut out, p, T_STRUCT, sec)
+            if q == 0u64 { return 0u64 }
+            p = q
+            for k in 0u32..vm.tag_count {
+                let t = vm.global_tags[k.to_u64()]
+                if t.section == sec {
+                    p = write_value(mut out, p, t.key, vm, blob, t.value)
+                    if p == 0u64 { return 0u64 }
+                }
+            }
+            if p >= FILE_SIZE.to_u64() { return 0u64 }
+            out[p] = 0u8
+            p += 1u64
+        }
+    }
+    if p >= FILE_SIZE.to_u64() { return 0u64 }
+    out[p] = 0u8
+    p + 1u64
+}
+
+/// Write a complete 263168-byte PS2 progress save for `vm`'s global tag
+/// store into `out`. Returns the file size, or 0 if a tag is unsupported, the
+/// store is too large for the card file, or `out` is smaller than FILE_SIZE.
+pub fn write(vm: gh3.qb.Vm, blob: [u8], mut out: [u8]) -> u32 {
+    if out.len() < FILE_SIZE.to_u64() { return 0u32 }
+    if vm.tag_count > MAX_TAGS { return 0u32 }
+    // Summary: one string field `filename` = "GH3Progress" (the script's
+    // memcard_file_name), then the structure terminator.
+    let p = HEADER.to_u64()
+    let fname: [u8] = "GH3Progress"
+    p = write_string(mut out, p, key("filename"), fname)
+    if p == 0u64 || p >= FILE_SIZE.to_u64() { return 0u32 }
+    out[p] = 0u8
+    p += 1u64
+    let summary_size = (p - HEADER.to_u64()).to_u32()
+    let summary_crc = crc32_case(out[HEADER.to_u64()..p])
+
+    // Data: saveinvalidduetoleethacker = false (AddBoolean stores the
+    // checksum of false as a checksum component), then the globaltags struct.
+    p = write_checksum(mut out, p, key("saveinvalidduetoleethacker"), key("false"))
+    if p == 0u64 { return 0u32 }
+    p = write_globaltags(mut out, p, vm, blob)
+    if p == 0u64 || p >= FILE_SIZE.to_u64() { return 0u32 }
+    out[p] = 0u8
+    p += 1u64
+    let used = p
+    if used > FILE_SIZE.to_u64() || used > MAX_USED.to_u64() { return 0u32 }
+
+    // Fill from used to the fixed file size with 0x69.
+    for i in used..FILE_SIZE.to_u64() { out[i] = FILL }
+
+    put32(mut out, 0u64, 0u32)
+    put32(mut out, 4u64, summary_crc)
+    put32(mut out, 8u64, summary_size)
+    put32(mut out, 12u64, 0u32)
+    put32(mut out, 16u64, 0u32)
+    put32(mut out, 20u64, used.to_u32())
+    put32(mut out, 24u64, VERSION)
+    let crc = crc32_head0(out, used)
+    put32(mut out, 0u64, crc)
+    FILE_SIZE
+}
+
+// --- reader ---------------------------------------------------------------
+
+/// Read a field header (type byte + 4-byte name). Compression tables in
+/// guitar_memcard.qb.q stay empty, so the 0x80/0x40 index forms are rejected.
+fn read_field_hdr(d: [u8], pos: u64, limit: u64) -> (bool, u8, u32, u64) {
+    if pos >= limit { return (false, 0u8, 0u32, 0u64) }
+    let b = d[pos]
+    if (b & 0xc0u8) != 0u8 { return (false, 0u8, 0u32, 0u64) }
+    if pos + 5u64 > limit { return (false, 0u8, 0u32, 0u64) }
+    (true, b, rd32(d, pos + 1u64), pos + 5u64)
+}
+
+fn valid_scalar(tag: u8) -> bool {
+    tag == T_INT || tag == T_FLOAT || tag == T_STRING || tag == T_PAIR ||
+        tag == T_CHECKSUM || tag == T_S8 || tag == T_S16 || tag == T_U8 || tag == T_U16 ||
+        tag == T_ZERO_INT || tag == T_ZERO_FLOAT || tag == T_GLOBALREF
+}
+
+/// Skip one value and return the byte after it, or 0 if malformed/unsupported.
+/// Arrays, vectors in structures and compressed names are not expected in
+/// progress saves and are rejected.
+fn skip_value(d: [u8], pos: u64, tag: u8, limit: u64, depth: u32) -> u64 {
+    if tag == T_INT || tag == T_FLOAT || tag == T_CHECKSUM || tag == T_GLOBALREF {
+        if pos + 4u64 <= limit { pos + 4u64 } else { 0u64 }
+    } else if tag == T_PAIR {
+        if pos + 8u64 <= limit { pos + 8u64 } else { 0u64 }
+    } else if tag == T_VECTOR {
+        if pos + 12u64 <= limit { pos + 12u64 } else { 0u64 }
+    } else if tag == T_S8 || tag == T_U8 {
+        if pos + 1u64 <= limit { pos + 1u64 } else { 0u64 }
+    } else if tag == T_S16 || tag == T_U16 {
+        if pos + 2u64 <= limit { pos + 2u64 } else { 0u64 }
+    } else if tag == T_ZERO_INT || tag == T_ZERO_FLOAT {
+        pos
+    } else if tag == T_STRING {
+        let p = pos
+        while p < limit {
+            if d[p] == 0u8 { return p + 1u64 }
+            p += 1u64
+        }
+        0u64
+    } else if tag == T_STRUCT {
+        if depth >= 8u32 { return 0u64 }
+        let p = pos
+        loop {
+            if p >= limit { return 0u64 }
+            if d[p] == 0u8 { return p + 1u64 }
+            let (ok, t, _name, q) = read_field_hdr(d, p, limit)
+            if !ok { return 0u64 }
+            let next = skip_value(d, q, t, limit, depth + 1u32)
+            if next == 0u64 { return 0u64 }
+            p = next
+        }
+        0u64
+    } else {
+        // T_ARRAY (12), localized/unknown types, etc.
+        0u64
+    }
+}
+
+fn validate_struct(d: [u8], start: u64, limit: u64, depth: u32) -> u64 {
+    if depth >= 8u32 { return 0u64 }
+    let p = start
+    loop {
+        if p >= limit { return 0u64 }
+        if d[p] == 0u8 { return p + 1u64 }
+        let (ok, tag, _name, q) = read_field_hdr(d, p, limit)
+        if !ok { return 0u64 }
+        let next = skip_value(d, q, tag, limit, depth + 1u32)
+        if next == 0u64 { return 0u64 }
+        p = next
+    }
+    0u64
+}
+
+/// Validate the `globaltags` structure and count its scalar fields.
+fn validate_globaltags(d: [u8], start: u64, limit: u64) -> (u64, u32) {
+    let p = start
+    let count = 0u32
+    loop {
+        if p >= limit { return (0u64, 0u32) }
+        if d[p] == 0u8 { return (p + 1u64, count) }
+        let (ok, tag, _section, q) = read_field_hdr(d, p, limit)
+        if !ok || tag != T_STRUCT { return (0u64, 0u32) }
+        let s = q
+        loop {
+            if s >= limit { return (0u64, 0u32) }
+            if d[s] == 0u8 { s += 1u64; break }
+            let (ok2, t, _key, r) = read_field_hdr(d, s, limit)
+            if !ok2 || !valid_scalar(t) { return (0u64, 0u32) }
+            let next = skip_value(d, r, t, limit, 1u32)
+            if next == 0u64 { return (0u64, 0u32) }
+            count += 1u32
+            s = next
+        }
+        p = s
+    }
+    (0u64, 0u32)
+}
+
+/// Validate the data block; returns (end offset or 0, tag count, found globaltags).
+fn validate_data(d: [u8], start: u64, limit: u64) -> (u64, u32, bool) {
+    let p = start
+    let found = false
+    let count = 0u32
+    loop {
+        if p >= limit { return (0u64, 0u32, false) }
+        if d[p] == 0u8 { return (p + 1u64, count, found) }
+        let (ok, tag, name, q) = read_field_hdr(d, p, limit)
+        if !ok { return (0u64, 0u32, false) }
+        if tag == T_STRUCT && name == key("globaltags") {
+            let (end, n) = validate_globaltags(d, q, limit)
+            if end == 0u64 { return (0u64, 0u32, false) }
+            found = true
+            count = n
+            p = end
+        } else {
+            let next = skip_value(d, q, tag, limit, 1u32)
+            if next == 0u64 { return (0u64, 0u32, false) }
+            p = next
+        }
+    }
+    (0u64, 0u32, false)
+}
+
+fn put_tag(mut vm: gh3.qb.Vm, section: u32, keyname: u32, value: gh3.qb.Value) -> bool {
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == section && vm.global_tags[i.to_u64()].key == keyname {
+            vm.global_tags[i.to_u64()].value = value
+            return true
+        }
+    }
+    if vm.tag_count >= MAX_TAGS { return false }
+    vm.global_tags[vm.tag_count.to_u64()] = gh3.qb.GlobalTag { section: section, key: keyname, value: value }
+    vm.tag_count += 1u32
+    true
+}
+
+fn read_value(mut vm: gh3.qb.Vm, blob: [u8], d: [u8], pos: u64, tag: u8, limit: u64) ->
+    (bool, gh3.qb.Value, u64) {
+    if tag == T_ZERO_INT {
+        return (true, gh3.qb.int(0i32), pos)
+    } else if tag == T_U8 {
+        if pos + 1u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        (true, gh3.qb.int(d[pos].to_u32().cast_signed()), pos + 1u64)
+    } else if tag == T_S8 {
+        if pos + 1u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        let b = d[pos].to_u32()
+        let v = if b >= 128u32 { (b | 0xffffff00u32).cast_signed() } else { b.cast_signed() }
+        (true, gh3.qb.int(v), pos + 1u64)
+    } else if tag == T_U16 {
+        if pos + 2u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        let u = d[pos].to_u32() | (d[pos + 1u64].to_u32() << 8u32)
+        (true, gh3.qb.int(u.cast_signed()), pos + 2u64)
+    } else if tag == T_S16 {
+        if pos + 2u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        let u = d[pos].to_u32() | (d[pos + 1u64].to_u32() << 8u32)
+        let v = if u >= 32768u32 { (u | 0xffff0000u32).cast_signed() } else { u.cast_signed() }
+        (true, gh3.qb.int(v), pos + 2u64)
+    } else if tag == T_INT {
+        if pos + 4u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        (true, gh3.qb.int(rd32(d, pos).cast_signed()), pos + 4u64)
+    } else if tag == T_ZERO_FLOAT {
+        (true, gh3.qb.float(0.0f32), pos)
+    } else if tag == T_FLOAT {
+        if pos + 4u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        (true, gh3.qb.float(std.f32.from_bits(rd32(d, pos))), pos + 4u64)
+    } else if tag == T_CHECKSUM {
+        if pos + 4u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        (true, gh3.qb.name(rd32(d, pos)), pos + 4u64)
+    } else if tag == T_PAIR {
+        if pos + 8u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        let x = std.f32.from_bits(rd32(d, pos))
+        let y = std.f32.from_bits(rd32(d, pos + 4u64))
+        (true, gh3.qb.pair(x, y), pos + 8u64)
+    } else if tag == T_STRING {
+        let p = pos
+        while p < limit && d[p] != 0u8 { p += 1u64 }
+        if p >= limit { return (false, gh3.qb.Value {}, 0u64) }
+        let bytes = d[pos..p]
+        let found = if blob.len() >= 24u64 { gh3.qb.string_const(vm, blob, bytes) } else { gh3.qb.Value {} }
+        if found.kind == gh3.qb.STRING {
+            return (true, found, p + 1u64)
+        }
+        let s = gh3.qb.alloc_rstring(mut vm, bytes, bytes.len().to_u32())
+        if s.kind != gh3.qb.RSTRING && bytes.len() != 0u64 { return (false, gh3.qb.Value {}, 0u64) }
+        (true, s, p + 1u64)
+    } else if tag == T_GLOBALREF {
+        if pos + 4u64 > limit { return (false, gh3.qb.Value {}, 0u64) }
+        (true, gh3.qb.Value { kind: gh3.qb.GLOBALREF, a: rd32(d, pos), b: 0u32 }, pos + 4u64)
+    } else {
+        (false, gh3.qb.Value {}, 0u64)
+    }
+}
+
+fn read_globaltags(mut vm: gh3.qb.Vm, blob: [u8], d: [u8], start: u64, limit: u64) -> (bool, u64) {
+    let p = start
+    loop {
+        if p >= limit { return (false, 0u64) }
+        if d[p] == 0u8 { return (true, p + 1u64) }
+        let (ok, tag, section, q) = read_field_hdr(d, p, limit)
+        if !ok || tag != T_STRUCT { return (false, 0u64) }
+        let s = q
+        loop {
+            if s >= limit { return (false, 0u64) }
+            if d[s] == 0u8 { s += 1u64; break }
+            let (ok2, t, k, r) = read_field_hdr(d, s, limit)
+            if !ok2 { return (false, 0u64) }
+            let (good, value, next) = read_value(mut vm, blob, d, r, t, limit)
+            if !good { return (false, 0u64) }
+            if !put_tag(mut vm, section, k, value) { return (false, 0u64) }
+            s = next
+        }
+        p = s
+    }
+    (false, 0u64)
+}
+
+/// Validate and load a PS2 progress file into `vm`, replacing its global tag
+/// store. Matches the original header, CRC and block checks; compression
+/// tables are empty in the game's scripts, so index-compressed names, arrays
+/// and unknown component types are rejected. Returns OK, BAD_FORMAT or
+/// UNSUPPORTED (too many tags, extra blob or strings).
+pub fn read_into(mut vm: gh3.qb.Vm, blob: [u8], data: [u8]) -> u32 {
+    if data.len() != FILE_SIZE.to_u64() { return BAD_FORMAT }
+    let version = rd32(data, 24u64)
+    if version != VERSION { return BAD_FORMAT }
+    let used = rd32(data, 20u64)
+    if used < HEADER || used > MAX_USED || used.to_u64() > data.len() { return BAD_FORMAT }
+    let extra_len = rd32(data, 16u64)
+    if extra_len != 0u32 { return UNSUPPORTED }
+    let extra_crc = rd32(data, 12u64)
+    if extra_crc != 0u32 { return BAD_FORMAT }
+    let summary_size = rd32(data, 8u64)
+    let summary_end = HEADER.to_u64() + summary_size.to_u64()
+    if summary_size > used || summary_end > used.to_u64() { return BAD_FORMAT }
+    let summary_crc = rd32(data, 4u64)
+    if crc32_case(data[HEADER.to_u64()..summary_end]) != summary_crc { return BAD_FORMAT }
+    if crc32_head0(data, used.to_u64()) != rd32(data, 0u64) { return BAD_FORMAT }
+
+    let end_summary = validate_struct(data, HEADER.to_u64(), summary_end, 0u32)
+    if end_summary == 0u64 || end_summary != summary_end { return BAD_FORMAT }
+    let (end_data, tags, found) = validate_data(data, summary_end, used.to_u64())
+    if end_data == 0u64 || !found || end_data != used.to_u64() { return BAD_FORMAT }
+    if tags > MAX_TAGS { return UNSUPPORTED }
+
+    // Validation succeeded; now clear the store and decode into it.
+    vm.tag_count = 0u32
+    let p = summary_end
+    loop {
+        if p >= used.to_u64() { return BAD_FORMAT }
+        if data[p] == 0u8 { break }
+        let (ok, tag, name, q) = read_field_hdr(data, p, used.to_u64())
+        if !ok { return UNSUPPORTED }
+        if tag == T_STRUCT && name == key("globaltags") {
+            let (good, next) = read_globaltags(mut vm, blob, data, q, used.to_u64())
+            if !good { return UNSUPPORTED }
+            p = next
+        } else {
+            let next = skip_value(data, q, tag, used.to_u64(), 1u32)
+            if next == 0u64 { return UNSUPPORTED }
+            p = next
+        }
+    }
+    OK
+}

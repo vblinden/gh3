@@ -1,0 +1,889 @@
+namespace gh3.career
+
+// Single-player career rules and progression tags, from the disc's scripts:
+// guitar_progression.qb.q (Progression_* and the GH3_Career_Progression atoms),
+// guitar_globaltags.qb.q (setup_setlisttags / setup_tiertags / setup_bandtags /
+// setup_unlocks / setup_achievement_tags) and guitar_events.qb.q (boss
+// characters). docs/CAREER.md lists what is ported and what is not.
+
+pub const VIEW_DIFF: u32 = 0u32
+pub const VIEW_SETLIST: u32 = 1u32
+pub const NONE_ITEM: u32 = 0xffffffffu32
+
+/// The result of one won career song, for the result screen and tests.
+@repr(C) @derive(Copy)
+pub struct WinResult {
+    pub stars: u32 = 0u32,
+    pub old_stars: u32 = 0u32,
+    pub score: i32 = 0i32,
+    pub score_improved: bool = false,
+    pub percent100: bool = false,
+    pub cash: u32 = 0u32,
+    pub cash_total: u32 = 0u32,
+    pub tier_complete: u32 = 0u32,
+    pub tier_unlocked: u32 = 0u32,
+    pub encore_unlocked: bool = false,
+    pub boss_unlocked: bool = false,
+    pub career_complete: bool = false,
+    pub bonus_song_unlocked: bool = false,
+    pub movie_unlocked: bool = false,
+    pub sponsored: bool = false,
+    pub item1: u32 = 0xffffffffu32,
+    pub item2: u32 = 0xffffffffu32,
+    pub boss_character: u32 = 0xffffffffu32,
+    pub focus_slot: u32 = 0u32,
+    pub focus_valid: bool = false,
+}
+
+/// Where the career screens are and what the last song did.
+@repr(C)
+pub struct CareerState {
+    pub active: bool = false,
+    pub in_song: bool = false,
+    pub view: u32 = 0u32,
+    pub difficulty: u32 = 0u32,
+    pub focus: u32 = 0u32,
+    pub tier: u32 = 0u32,
+    pub slot: u32 = 0u32,
+    pub band: u32 = 1u32,
+    pub scroll: f32 = 0.0f32,
+    pub result: WinResult = WinResult {},
+    pub won: bool = false,
+    /// The last played song's performance, for the newspaper/reward scripts.
+    pub last_score: i32 = 0i32,
+    pub last_base_score: i32 = 0i32,
+    pub last_notes_hit: u32 = 0u32,
+    pub last_notes_total: u32 = 0u32,
+    pub last_best_run: u32 = 0u32,
+    pub last_health: f32 = 1.0f32,
+    /// The last song's star phrase totals for the detailed stats screen.
+    pub last_sp_phrases_hit: u32 = 0u32,
+    pub last_sp_phrases_total: u32 = 0u32,
+    /// Per-section (marker) note hits and judged notes, from the last song.
+    pub last_section_count: u32 = 0u32,
+    pub last_section_hits: [u32; 48] = [0u32; 48],
+    pub last_section_max: [u32; 48] = [0u32; 48],
+    /// Song time of the last failure, for the fail screen's "completed %".
+    pub last_failed_ms: i32 = 0i32,
+    /// Length of the song last started (charts.bin).
+    pub last_song_end_ms: i32 = 0i32,
+    /// The venue level key selected for the next song (`load_z_party`...).
+    pub level: u32 = 0u32,
+    /// Focused child of the career script menu currently on screen.
+    pub flow_focus: u32 = 0u32,
+    /// Last flow state and sub-screen (finish/style menu) handled by the bridge.
+    pub flow_state: u32 = 0u32,
+    pub flow_ui: u32 = 0u32,
+}
+
+pub fn init(mut c: CareerState) {
+    c.active = false
+    c.in_song = false
+    c.view = VIEW_DIFF
+    c.difficulty = 0u32
+    c.focus = 0u32
+    c.tier = 0u32
+    c.slot = 0u32
+    c.band = 1u32
+    c.scroll = 0.0f32
+    c.result = WinResult {}
+    c.won = false
+    c.last_score = 0i32
+    c.last_base_score = 0i32
+    c.last_notes_hit = 0u32
+    c.last_notes_total = 0u32
+    c.last_best_run = 0u32
+    c.last_health = 1.0f32
+    c.last_sp_phrases_hit = 0u32
+    c.last_sp_phrases_total = 0u32
+    c.last_section_count = 0u32
+    for i in 0u64..48u64 {
+        c.last_section_hits[i] = 0u32
+        c.last_section_max[i] = 0u32
+    }
+    c.level = 0u32
+    c.flow_focus = 0u32
+    c.flow_state = 0u32
+    c.flow_ui = 0u32
+}
+
+// --- keys the original scripts make with FormatText checksumname ----------
+
+fn append_digits(c: u32, v: u32) -> u32 {
+    let digits: [u8; 10] = [0u8; 10]
+    let n = 0u64
+    let r = v
+    loop {
+        digits[9u64 - n] = '0' + (r % 10u32).to_u8()
+        n += 1u64
+        r = r / 10u32
+        if r == 0u32 { break }
+    }
+    gh3.qb.extend_crc(c, digits[10u64 - n..10u64])
+}
+
+fn append_text(c: u32, s: str) -> u32 {
+    let b: [u8] = s
+    gh3.qb.extend_crc(c, b)
+}
+
+fn diff_str(d: u32) -> str {
+    if d == 0u32 { "easy" } else if d == 1u32 { "medium" } else if d == 2u32 { "hard" } else { "expert" }
+}
+
+fn diff_name_value(d: u32) -> gh3.qb.Value {
+    if d == 0u32 { gh3.qb.name(gh3.qb.qbkey("easy")) }
+    else if d == 1u32 { gh3.qb.name(gh3.qb.qbkey("medium")) }
+    else if d == 2u32 { gh3.qb.name(gh3.qb.qbkey("hard")) }
+    else { gh3.qb.name(gh3.qb.qbkey("expert")) }
+}
+
+/// `%p_song%i_tier%s` with p = career: career_song<slot+1>_tier<tier+1>.
+pub fn song_key(tier: u32, slot: u32) -> u32 {
+    let c = gh3.qb.qbkey("career_song")
+    let c2 = append_digits(c, slot + 1u32)
+    let c3 = append_text(c2, "_tier")
+    append_digits(c3, tier + 1u32)
+}
+
+/// `%ptier%i` with p = career: careertier<tier+1>.
+pub fn tier_key(tier: u32) -> u32 {
+    append_digits(gh3.qb.qbkey("careertier"), tier + 1u32)
+}
+
+/// `career_<difficulty>`: the complete tag Progression_TierComplete sets.
+pub fn mode_key(d: u32) -> u32 {
+    append_text(gh3.qb.qbkey("career_"), diff_str(d))
+}
+
+fn backup_section(d: u32) -> u32 {
+    append_digits(gh3.qb.qbkey("career_saved_"), d)
+}
+
+fn backup_tier_key(tier: u32) -> u32 {
+    append_digits(gh3.qb.qbkey("tier"), tier + 1u32)
+}
+
+fn backup_song_key(linear: u32) -> u32 {
+    append_digits(gh3.qb.qbkey("s"), linear + 1u32)
+}
+
+fn meta_key() -> u32 { gh3.qb.qbkey("meta") }
+fn ready_key() -> u32 { gh3.qb.qbkey("ready") }
+
+fn band_info_key(band: u32) -> u32 {
+    if band < 1u32 { gh3.qb.band_name_key(1u32) } else { gh3.qb.band_name_key(band) }
+}
+
+fn venue_key(zone: str) -> u32 {
+    append_text(gh3.qb.qbkey("venue_"), zone)
+}
+
+fn band_venue_key(band: u32, d: u32, zone: str) -> u32 {
+    let c = append_digits(gh3.qb.qbkey("p1_career_band"), if band < 1u32 { 1u32 } else { band })
+    let c2 = append_text(c, "_")
+    let c3 = append_text(c2, diff_str(d))
+    append_text(c3, zone)
+}
+
+fn bonus_song_key(index: u32) -> u32 {
+    let c = append_digits(gh3.qb.qbkey("bonus_song"), index + 1u32)
+    append_text(c, "_tier1")
+}
+
+fn song_diff_section(song: u32, d: u32) -> u32 {
+    let c = append_text(gh3.qb.qbkey(gh3.songs.name(song)), "_")
+    append_text(c, diff_str(d))
+}
+
+fn hendrix_key(d: u32) -> u32 {
+    append_text(gh3.qb.qbkey("hendrix_achievement_"), diff_str(d))
+}
+
+// --- tag reads and writes -------------------------------------------------
+
+fn tag_u32(vm: gh3.qb.Vm, section: u32, key: u32) -> u32 {
+    let v = gh3.qb.global_tag(vm, section, key)
+    if v.kind == gh3.qb.INT { v.a } else if v.kind == gh3.qb.FLOAT { gh3.qb.number(v).to_i32().cast_unsigned() } else { 0u32 }
+}
+
+fn tag_i32(vm: gh3.qb.Vm, section: u32, key: u32) -> i32 {
+    tag_u32(vm, section, key).cast_signed()
+}
+
+fn put_u32(mut vm: gh3.qb.Vm, section: u32, key: u32, value: u32) {
+    gh3.qb.set_global_tag(mut vm, section, key, gh3.qb.int(value.cast_signed()))
+}
+
+fn put_i32(mut vm: gh3.qb.Vm, section: u32, key: u32, value: i32) {
+    gh3.qb.set_global_tag(mut vm, section, key, gh3.qb.int(value))
+}
+
+fn has_tag(vm: gh3.qb.Vm, section: u32, key: u32) -> bool {
+    gh3.qb.global_tag(vm, section, key).kind != gh3.qb.NONE
+}
+
+// --- career tables --------------------------------------------------------
+
+pub fn tier_count() -> u32 { gh3.campaign.setlist_tier_count(gh3.campaign.SETLIST_CAREER) }
+
+pub fn tier_ci(tier: u32) -> u32 { gh3.campaign.tier(gh3.campaign.SETLIST_CAREER, tier) }
+
+/// The `load_z_*` level zone key for a career tier (GH3_Career_Songs.tierN.level).
+pub fn venue_level(tier: u32) -> u32 {
+    let vi = gh3.campaign.TIER_VENUE[tier_ci(tier).to_u64()]
+    if vi == 1u32 { gh3.qb.qbkey("load_z_dive") } else if vi == 2u32 { gh3.qb.qbkey("load_z_video") }
+    else if vi == 3u32 { gh3.qb.qbkey("load_z_artdeco") } else if vi == 4u32 { gh3.qb.qbkey("load_z_prison") }
+    else if vi == 5u32 { gh3.qb.qbkey("load_z_wikker") } else if vi == 6u32 { gh3.qb.qbkey("load_z_budokan") }
+    else if vi == 7u32 { gh3.qb.qbkey("load_z_hell") } else { gh3.qb.qbkey("load_z_party") }
+}
+
+pub fn tier_size(tier: u32) -> u32 { gh3.campaign.tier_size(tier_ci(tier)) }
+
+pub fn tier_song(tier: u32, slot: u32) -> u32 { gh3.campaign.tier_song(tier_ci(tier), slot) }
+
+pub fn song_count() -> u32 {
+    let ci = tier_ci(0u32)
+    let start = gh3.campaign.TIER_SONG_START[ci.to_u64()]
+    let end_i = gh3.campaign.tier(gh3.campaign.SETLIST_CAREER, tier_count() - 1u32)
+    gh3.campaign.TIER_SONG_START[end_i.to_u64() + 1u64] - start
+}
+
+/// Linear index 0..song_count()-1 of (tier, slot), in setlist order.
+pub fn linear_index(tier: u32, slot: u32) -> u32 {
+    let ci = tier_ci(tier)
+    let start = gh3.campaign.TIER_SONG_START[tier_ci(0u32).to_u64()]
+    gh3.campaign.TIER_SONG_START[ci.to_u64()] - start + slot
+}
+
+/// (tier, slot) of a linear index.
+pub fn linear_pos(linear: u32) -> (u32, u32) {
+    let base = gh3.campaign.TIER_SONG_START[tier_ci(0u32).to_u64()]
+    let at = base + linear
+    for t in 0u32..tier_count() {
+        let ci = tier_ci(t)
+        let start = gh3.campaign.TIER_SONG_START[ci.to_u64()]
+        let end = gh3.campaign.TIER_SONG_START[ci.to_u64() + 1u64]
+        if at >= start && at < end { return (t, at - start) }
+    }
+    (0u32, 0u32)
+}
+
+pub fn is_boss(tier: u32, slot: u32) -> bool {
+    let b = gh3.campaign.tier_boss_slot(tier_ci(tier))
+    b != gh3.campaign.NONE && b == slot
+}
+
+pub fn is_encore(tier: u32, slot: u32) -> bool {
+    let e = gh3.campaign.tier_encore_slot(tier_ci(tier))
+    e != gh3.campaign.NONE && e == slot
+}
+
+fn tier_nocash(tier: u32) -> bool {
+    (gh3.campaign.TIER_FLAGS[tier_ci(tier).to_u64()] & gh3.campaign.TIER_NOCASH) != 0u32
+}
+
+// --- root (active difficulty) tags ---------------------------------------
+
+pub fn tier_unlocked(vm: gh3.qb.Vm, tier: u32) -> bool {
+    tag_u32(vm, tier_key(tier), gh3.qb.qbkey("unlocked")) != 0u32
+}
+
+pub fn tier_complete_tag(vm: gh3.qb.Vm, tier: u32) -> bool {
+    tag_u32(vm, tier_key(tier), gh3.qb.qbkey("complete")) != 0u32
+}
+
+pub fn tier_boss_unlocked(vm: gh3.qb.Vm, tier: u32) -> bool {
+    tag_u32(vm, tier_key(tier), gh3.qb.qbkey("boss_unlocked")) != 0u32
+}
+
+pub fn tier_encore_unlocked(vm: gh3.qb.Vm, tier: u32) -> bool {
+    tag_u32(vm, tier_key(tier), gh3.qb.qbkey("encore_unlocked")) != 0u32
+}
+
+pub fn song_unlocked(vm: gh3.qb.Vm, tier: u32, slot: u32) -> bool {
+    tag_u32(vm, song_key(tier, slot), gh3.qb.qbkey("unlocked")) != 0u32
+}
+
+pub fn song_stars(vm: gh3.qb.Vm, tier: u32, slot: u32) -> u32 {
+    tag_u32(vm, song_key(tier, slot), gh3.qb.qbkey("stars"))
+}
+
+pub fn song_score(vm: gh3.qb.Vm, tier: u32, slot: u32) -> i32 {
+    tag_i32(vm, song_key(tier, slot), gh3.qb.qbkey("score"))
+}
+
+pub fn song_percent100(vm: gh3.qb.Vm, tier: u32, slot: u32) -> bool {
+    tag_u32(vm, song_key(tier, slot), gh3.qb.qbkey("percent100")) != 0u32
+}
+
+pub fn mode_complete(vm: gh3.qb.Vm, d: u32) -> bool {
+    tag_u32(vm, mode_key(d), gh3.qb.qbkey("complete")) != 0u32
+}
+
+pub fn band_cash(vm: gh3.qb.Vm, band: u32) -> u32 {
+    tag_u32(vm, band_info_key(band), gh3.qb.qbkey("cash"))
+}
+
+pub fn item_unlocked_for_purchase(vm: gh3.qb.Vm, item: u32) -> bool {
+    if item >= gh3.campaign.ITEMS { return false }
+    tag_u32(vm, gh3.qb.qbkey(gh3.campaign.ITEM_ID[item.to_u64()]), gh3.qb.qbkey("unlocked_for_purchase")) != 0u32
+}
+
+// --- backup tags: one compact set per difficulty --------------------------
+
+fn seed_difficulty(mut vm: gh3.qb.Vm, d: u32) {
+    let sec = backup_section(d)
+    put_u32(mut vm, sec, ready_key(), 1u32)
+    put_u32(mut vm, sec, meta_key(), 0u32)
+    for t in 0u32..tier_count() {
+        let ci = tier_ci(t)
+        let open = gh3.campaign.TIER_DEFAULT_UNLOCKED[ci.to_u64()]
+        let unlocked = if open > 0u32 { 1u32 } else { 0u32 }
+        let tier_pack = unlocked | (4u32 << 8u32)
+        put_u32(mut vm, sec, backup_tier_key(t), tier_pack)
+        for k in 0u32..tier_size(t) {
+            let su = if k < open { 1u32 } else { 0u32 }
+            let song_pack = su << 3u32
+            put_u32(mut vm, sec, backup_song_key(linear_index(t, k)), song_pack)
+        }
+    }
+}
+
+fn load_difficulty(mut vm: gh3.qb.Vm, d: u32) {
+    let sec = backup_section(d)
+    for t in 0u32..tier_count() {
+        let p = tag_u32(vm, sec, backup_tier_key(t))
+        let tk = tier_key(t)
+        put_u32(mut vm, tk, gh3.qb.qbkey("unlocked"), p & 1u32)
+        put_u32(mut vm, tk, gh3.qb.qbkey("complete"), (p >> 1u32) & 1u32)
+        put_u32(mut vm, tk, gh3.qb.qbkey("encore_unlocked"), (p >> 2u32) & 1u32)
+        put_u32(mut vm, tk, gh3.qb.qbkey("boss_unlocked"), (p >> 3u32) & 1u32)
+        put_u32(mut vm, tk, gh3.qb.qbkey("num_songs_to_progress"), (p >> 8u32) & 255u32)
+        for k in 0u32..tier_size(t) {
+            let s = tag_u32(vm, sec, backup_song_key(linear_index(t, k)))
+            let sk = song_key(t, k)
+            put_u32(mut vm, sk, gh3.qb.qbkey("stars"), s & 7u32)
+            put_u32(mut vm, sk, gh3.qb.qbkey("unlocked"), (s >> 3u32) & 1u32)
+            put_u32(mut vm, sk, gh3.qb.qbkey("percent100"), (s >> 4u32) & 1u32)
+            put_i32(mut vm, sk, gh3.qb.qbkey("score"), (s >> 5u32).cast_signed())
+        }
+    }
+    let complete = tag_u32(vm, sec, meta_key()) & 1u32
+    put_u32(mut vm, mode_key(d), gh3.qb.qbkey("complete"), complete)
+}
+
+fn save_difficulty(mut vm: gh3.qb.Vm, d: u32) {
+    let sec = backup_section(d)
+    let complete = tag_u32(vm, mode_key(d), gh3.qb.qbkey("complete")) & 1u32
+    put_u32(mut vm, sec, meta_key(), complete)
+    put_u32(mut vm, sec, ready_key(), 1u32)
+    for t in 0u32..tier_count() {
+        let tk = tier_key(t)
+        let unlocked = tag_u32(vm, tk, gh3.qb.qbkey("unlocked")) & 1u32
+        let comp = tag_u32(vm, tk, gh3.qb.qbkey("complete")) & 1u32
+        let enc = tag_u32(vm, tk, gh3.qb.qbkey("encore_unlocked")) & 1u32
+        let boss = tag_u32(vm, tk, gh3.qb.qbkey("boss_unlocked")) & 1u32
+        let num = tag_u32(vm, tk, gh3.qb.qbkey("num_songs_to_progress")) & 255u32
+        let tp = unlocked | (comp << 1u32) | (enc << 2u32) | (boss << 3u32) | (num << 8u32)
+        put_u32(mut vm, sec, backup_tier_key(t), tp)
+        for k in 0u32..tier_size(t) {
+            let sk = song_key(t, k)
+            let stars = tag_u32(vm, sk, gh3.qb.qbkey("stars")) & 7u32
+            let su = tag_u32(vm, sk, gh3.qb.qbkey("unlocked")) & 1u32
+            let pct = tag_u32(vm, sk, gh3.qb.qbkey("percent100")) & 1u32
+            let score = tag_u32(vm, sk, gh3.qb.qbkey("score")) & 0x07ffffffu32
+            let sp = stars | (su << 3u32) | (pct << 4u32) | (score << 5u32)
+            put_u32(mut vm, sec, backup_song_key(linear_index(t, k)), sp)
+        }
+    }
+}
+
+/// Song count whose backup has any stars; what the difficulty screen shows.
+pub fn completed_count(vm: gh3.qb.Vm, d: u32) -> u32 {
+    let sec = backup_section(d)
+    let n = 0u32
+    for i in 0u32..song_count() {
+        let s = tag_u32(vm, sec, backup_song_key(i))
+        if (s & 7u32) > 0u32 { n += 1u32 }
+    }
+    n
+}
+
+// --- seeding --------------------------------------------------------------
+
+fn ensure_bands(mut vm: gh3.qb.Vm) {
+    let progression = gh3.qb.qbkey("Progression")
+    if !has_tag(vm, progression, gh3.qb.qbkey("current_band")) {
+        put_u32(mut vm, progression, gh3.qb.qbkey("current_band"), 1u32)
+    }
+    if !has_tag(vm, progression, gh3.qb.qbkey("current_difficulty")) {
+        gh3.qb.set_global_tag(mut vm, progression, gh3.qb.qbkey("current_difficulty"), diff_name_value(0u32))
+    }
+    if !has_tag(vm, progression, gh3.qb.qbkey("current_gamemode")) {
+        gh3.qb.set_global_tag(mut vm, progression, gh3.qb.qbkey("current_gamemode"),
+            gh3.qb.name(gh3.qb.qbkey("p1_career")))
+    }
+    let empty = gh3.qb.Value { kind: gh3.qb.STRING, a: 0u32, b: 0u32 }
+    for b in 1u32..=gh3.campaign.CAREER_BANDS {
+        let sec = gh3.qb.band_name_key(b)
+        if !has_tag(vm, sec, gh3.qb.qbkey("cash")) { put_u32(mut vm, sec, gh3.qb.qbkey("cash"), gh3.campaign.START_CASH) }
+        if !has_tag(vm, sec, gh3.qb.qbkey("name")) { gh3.qb.set_global_tag(mut vm, sec, gh3.qb.qbkey("name"), empty) }
+        if !has_tag(vm, sec, gh3.qb.qbkey("first_play")) { put_u32(mut vm, sec, gh3.qb.qbkey("first_play"), 1u32) }
+        if !has_tag(vm, sec, gh3.qb.qbkey("first_battle_play")) { put_u32(mut vm, sec, gh3.qb.qbkey("first_battle_play"), 1u32) }
+        if !has_tag(vm, sec, gh3.qb.qbkey("first_venue_movie_played")) { put_u32(mut vm, sec, gh3.qb.qbkey("first_venue_movie_played"), 0u32) }
+        for d in 0u32..4u32 {
+            if !has_tag(vm, sec, hendrix_key(d)) { put_i32(mut vm, sec, hendrix_key(d), -1i32) }
+        }
+    }
+    let ach = gh3.qb.qbkey("achievement_info")
+    let ach_keys: [str; 20] = [
+        "ranked_matches_played", "ranked_matches_won", "ranked_consecutive_won_as_host",
+        "ranked_consecutive_won_as_client", "ranked_matches_won_as_host",
+        "ranked_matches_won_as_client", "ranked_matches_won_with_standard_controller",
+        "player_matches_played", "player_matches_won", "player_matches_won_as_host",
+        "player_matches_won_as_client", "total_notes_in_career_mode",
+        "total_cash_in_career_mode", "total_points_in_career_mode",
+        "total_points_in_career_mode_easy", "total_points_in_career_mode_medium",
+        "total_points_in_career_mode_hard", "total_points_in_career_mode_expert",
+        "hendrix_achievement_lefty_on", "hendrix_achievement_lefty_off",
+    ]
+    for k in 0u64..ach_keys.len() {
+        let key = gh3.qb.qbkey(ach_keys[k])
+        if !has_tag(vm, ach, key) { put_u32(mut vm, ach, key, 0u32) }
+    }
+}
+
+fn ensure_venues(mut vm: gh3.qb.Vm) {
+    let zone = gh3.campaign.VENUE_ZONE[gh3.campaign.TIER_VENUE[tier_ci(0u32).to_u64()].to_u64()]
+    put_u32(mut vm, venue_key(zone), gh3.qb.qbkey("unlocked"), 1u32)
+}
+
+fn active_difficulty(vm: gh3.qb.Vm) -> u32 {
+    let v = gh3.qb.global_tag(vm, gh3.qb.qbkey("Progression"), gh3.qb.qbkey("current_difficulty"))
+    if v.kind == gh3.qb.NAME {
+        if v.a == gh3.qb.qbkey("medium") { return 1u32 }
+        if v.a == gh3.qb.qbkey("hard") { return 2u32 }
+        if v.a == gh3.qb.qbkey("expert") { return 3u32 }
+    }
+    0u32
+}
+
+fn active_band(vm: gh3.qb.Vm) -> u32 {
+    let b = tag_u32(vm, gh3.qb.qbkey("Progression"), gh3.qb.qbkey("current_band"))
+    if b >= 1u32 && b <= gh3.campaign.CAREER_BANDS { b } else { 1u32 }
+}
+
+/// Seed the store/save tags (if missing) and the four career snapshots from
+/// the original new-save rules; mirror the selected difficulty into the
+/// original `career_song*_tier*` / `careertier*` global tags.
+pub fn ensure_tags(mut vm: gh3.qb.Vm) {
+    let item0 = gh3.qb.qbkey(gh3.campaign.ITEM_ID[0])
+    let band0 = gh3.qb.band_name_key(1u32)
+    if !has_tag(vm, item0, gh3.qb.qbkey("unlocked")) || !has_tag(vm, band0, gh3.qb.qbkey("cash")) {
+        gh3.qb.store_init_tags(mut vm)
+    }
+    ensure_bands(mut vm)
+    let seeded = false
+    for d in 0u32..4u32 {
+        let sec = backup_section(d)
+        if tag_u32(vm, sec, ready_key()) != 1u32 {
+            seed_difficulty(mut vm, d)
+            seeded = true
+        }
+    }
+    let d = active_difficulty(vm)
+    let root_exists = has_tag(vm, tier_key(0u32), gh3.qb.qbkey("unlocked"))
+    if !root_exists || seeded { load_difficulty(mut vm, d) }
+    ensure_venues(mut vm)
+    let zone = gh3.campaign.VENUE_ZONE[gh3.campaign.TIER_VENUE[tier_ci(0u32).to_u64()].to_u64()]
+    put_u32(mut vm, band_venue_key(active_band(vm), d, zone), gh3.qb.qbkey("unlocked"), 1u32)
+}
+
+/// Called after a save's global tags are applied to the VM: mirror the active
+/// difficulty and mark this VM's store tags as already seeded.
+pub fn after_load(mut vm: gh3.qb.Vm) {
+    ensure_bands(mut vm)
+    let d = active_difficulty(vm)
+    if tag_u32(vm, backup_section(d), ready_key()) == 1u32 { load_difficulty(mut vm, d) }
+    ensure_venues(mut vm)
+}
+
+// --- entering and switching difficulty -----------------------------------
+
+/// Open the career at the difficulty screen. Does not seed tags; call
+/// ensure_tags first (menu_enter_career does).
+pub fn open(mut c: CareerState, vm: gh3.qb.Vm) {
+    c.active = true
+    c.in_song = false
+    c.view = VIEW_DIFF
+    c.difficulty = active_difficulty(vm)
+    c.focus = c.difficulty
+    c.tier = 0u32
+    c.slot = 0u32
+    c.band = active_band(vm)
+    c.scroll = 0.0f32
+    c.result = WinResult {}
+    c.won = false
+    c.last_score = 0i32
+    c.last_base_score = 0i32
+    c.last_notes_hit = 0u32
+    c.last_notes_total = 0u32
+    c.last_best_run = 0u32
+    c.last_health = 1.0f32
+    c.last_sp_phrases_hit = 0u32
+    c.last_sp_phrases_total = 0u32
+    c.last_section_count = 0u32
+    for i in 0u64..48u64 {
+        c.last_section_hits[i] = 0u32
+        c.last_section_max[i] = 0u32
+    }
+    c.level = venue_level(0u32)
+    c.flow_focus = 0u32
+    c.flow_state = 0u32
+    c.flow_ui = 0u32
+}
+
+pub fn close(mut c: CareerState) {
+    c.active = false
+    c.in_song = false
+    c.view = VIEW_DIFF
+}
+
+/// Switch the active difficulty snapshot and the Progression tag.
+pub fn set_difficulty(mut vm: gh3.qb.Vm, mut c: CareerState, d: u32) {
+    if c.difficulty != d {
+        save_difficulty(mut vm, c.difficulty)
+        load_difficulty(mut vm, d)
+    }
+    c.difficulty = d
+    c.focus = d
+    gh3.qb.set_global_tag(mut vm, gh3.qb.qbkey("Progression"), gh3.qb.qbkey("current_difficulty"),
+        diff_name_value(d))
+}
+
+pub fn enter_setlist(mut c: CareerState) {
+    c.view = VIEW_SETLIST
+    c.tier = 0u32
+    c.slot = 0u32
+    c.scroll = 0.0f32
+}
+
+/// Record the selected song in the original Progression tags.
+pub fn mark_song_start(mut vm: gh3.qb.Vm, mut c: CareerState) {
+    c.in_song = true
+    let pro = gh3.qb.qbkey("Progression")
+    put_u32(mut vm, pro, gh3.qb.qbkey("current_tier"), c.tier + 1u32)
+    put_u32(mut vm, pro, gh3.qb.qbkey("current_song_count"), c.slot)
+    put_u32(mut vm, pro, gh3.qb.qbkey("current_band"), c.band)
+    gh3.qb.set_global_tag(mut vm, pro, gh3.qb.qbkey("current_difficulty"), diff_name_value(c.difficulty))
+    gh3.qb.set_global_tag(mut vm, pro, gh3.qb.qbkey("current_gamemode"),
+        gh3.qb.name(gh3.qb.qbkey("p1_career")))
+}
+
+/// Move the setlist selection to the previous/next unlocked song. No wrap,
+/// as the original vmenu_setlist uses no_wrap.
+pub fn move_song(mut c: CareerState, vm: gh3.qb.Vm, delta: i32) {
+    let cur = linear_index(c.tier, c.slot)
+    let total = song_count()
+    let i = cur
+    loop {
+        if delta < 0i32 {
+            if i == 0u32 { return }
+            i -= 1u32
+        } else {
+            if i + 1u32 >= total { return }
+            i += 1u32
+        }
+        let (t, s) = linear_pos(i)
+        if song_unlocked(vm, t, s) {
+            c.tier = t
+            c.slot = s
+            return
+        }
+    }
+}
+
+/// After a won song: put the setlist cursor on the newly opened song or tier.
+pub fn after_result_cursor(mut c: CareerState) {
+    if c.result.focus_valid {
+        if c.result.tier_unlocked != 0u32 {
+            c.tier = c.result.tier_unlocked - 1u32
+        }
+        c.slot = c.result.focus_slot
+    }
+}
+
+// --- rules ----------------------------------------------------------------
+
+fn unlock_song_tag(mut vm: gh3.qb.Vm, tier: u32, slot: u32, boss: bool, encore: bool) {
+    put_u32(mut vm, song_key(tier, slot), gh3.qb.qbkey("unlocked"), 1u32)
+    // Progression_UnlockTier mirrors every unlocked career song into the
+    // quickplay GH3_General_Songs list (guitar_progression.qb.q:915).
+    gh3.quickplay.unlock_in_quickplay(mut vm, tier_song(tier, slot))
+    let tk = tier_key(tier)
+    if boss { put_u32(mut vm, tk, gh3.qb.qbkey("boss_unlocked"), 1u32) }
+    if encore { put_u32(mut vm, tk, gh3.qb.qbkey("encore_unlocked"), 1u32) }
+    put_u32(mut vm, tk, gh3.qb.qbkey("unlocked"), 1u32)
+}
+
+fn check_song_complete(mut vm: gh3.qb.Vm, difficulty: u32, tier: u32) -> bool {
+    let required = gh3.campaign.SONGS_TO_PROGRESS[difficulty.to_u64()]
+    let passed = 0u32
+    for k in 0u32..tier_size(tier) {
+        if song_stars(vm, tier, k) > 2u32 { passed += 1u32 }
+    }
+    let remaining = if passed >= required { 0u32 } else { required - passed }
+    put_u32(mut vm, tier_key(tier), gh3.qb.qbkey("num_songs_to_progress"), remaining)
+    remaining == 0u32
+}
+
+fn check_song_5star(vm: gh3.qb.Vm) -> bool {
+    for t in 0u32..tier_count() {
+        if !tier_unlocked(vm, t) { return false }
+        for k in 0u32..tier_size(t) {
+            if !is_boss(t, k) && song_stars(vm, t, k) != 5u32 { return false }
+        }
+    }
+    true
+}
+
+fn next_free_item_slot(r: WinResult) -> u32 {
+    if r.item1 == NONE_ITEM { 1u32 } else if r.item2 == NONE_ITEM { 2u32 } else { 0u32 }
+}
+
+fn unlock_reward(mut vm: gh3.qb.Vm, mut r: WinResult, item: u32) {
+    if item >= gh3.campaign.ITEMS { return }
+    let sec = gh3.qb.qbkey(gh3.campaign.ITEM_ID[item.to_u64()])
+    if tag_u32(vm, sec, gh3.qb.qbkey("unlocked_for_purchase")) == 1u32 { return }
+    put_u32(mut vm, sec, gh3.qb.qbkey("unlocked_for_purchase"), 1u32)
+    if r.item1 == NONE_ITEM { r.item1 = item }
+    else if r.item2 == NONE_ITEM { r.item2 = item }
+}
+
+fn unlock_boss_character(mut vm: gh3.qb.Vm, mut r: WinResult, song: u32) {
+    let k = NONE_ITEM
+    if song == gh3.campaign.BOSS_SONG[0] { k = 0u32 }
+    else if song == gh3.campaign.BOSS_SONG[1] { k = 1u32 }
+    else if song == gh3.campaign.BOSS_SONG[2] { k = 2u32 }
+    if k == NONE_ITEM { return }
+    let seen = 0u32
+    for i in 0u32..gh3.campaign.ITEMS {
+        if gh3.campaign.ITEM_KIND[i.to_u64()] == gh3.campaign.KIND_CHARACTER {
+            if seen == k {
+                let sec = gh3.qb.qbkey(gh3.campaign.ITEM_ID[i.to_u64()])
+                if tag_u32(vm, sec, gh3.qb.qbkey("unlocked_for_purchase")) != 1u32 {
+                    put_u32(mut vm, sec, gh3.qb.qbkey("unlocked_for_purchase"), 1u32)
+                    r.boss_character = k
+                }
+                return
+            }
+            seen += 1u32
+        }
+    }
+}
+
+fn add_achievement(mut vm: gh3.qb.Vm, difficulty: u32, notes_hit: u32, score: i32, cash: u32) {
+    let ach = gh3.qb.qbkey("achievement_info")
+    let total_cash = tag_u32(vm, ach, gh3.qb.qbkey("total_cash_in_career_mode")) + cash
+    let total_notes = tag_u32(vm, ach, gh3.qb.qbkey("total_notes_in_career_mode")) + notes_hit
+    let total_points = tag_u32(vm, ach, gh3.qb.qbkey("total_points_in_career_mode")) + score.cast_unsigned()
+    put_u32(mut vm, ach, gh3.qb.qbkey("total_cash_in_career_mode"), total_cash)
+    put_u32(mut vm, ach, gh3.qb.qbkey("total_notes_in_career_mode"), total_notes)
+    put_u32(mut vm, ach, gh3.qb.qbkey("total_points_in_career_mode"), total_points)
+    let diff_key = if difficulty == 0u32 { gh3.qb.qbkey("total_points_in_career_mode_easy") }
+        else if difficulty == 1u32 { gh3.qb.qbkey("total_points_in_career_mode_medium") }
+        else if difficulty == 2u32 { gh3.qb.qbkey("total_points_in_career_mode_hard") }
+        else { gh3.qb.qbkey("total_points_in_career_mode_expert") }
+    put_u32(mut vm, ach, diff_key, tag_u32(vm, ach, diff_key) + score.cast_unsigned())
+}
+
+fn update_hendrix_band(mut vm: gh3.qb.Vm, band: u32, difficulty: u32) {
+    let sec = band_info_key(band)
+    let hk = hendrix_key(difficulty)
+    let lefty = tag_u32(vm, gh3.qb.qbkey("user_options"), gh3.qb.qbkey("lefty_flip_p1")) & 1u32
+    let have = tag_i32(vm, sec, hk)
+    if have == 2i32 { return }
+    if have == -1i32 { put_u32(mut vm, sec, hk, lefty) }
+    else if have.cast_unsigned() != lefty { put_i32(mut vm, sec, hk, 2i32) }
+}
+
+fn complete_hendrix(mut vm: gh3.qb.Vm, band: u32, difficulty: u32) {
+    let sec = band_info_key(band)
+    let hk = hendrix_key(difficulty)
+    let have = tag_i32(vm, sec, hk)
+    let ach = gh3.qb.qbkey("achievement_info")
+    if have == 0i32 { put_u32(mut vm, ach, gh3.qb.qbkey("hendrix_achievement_lefty_off"), 1u32) }
+    else if have == 1i32 { put_u32(mut vm, ach, gh3.qb.qbkey("hendrix_achievement_lefty_on"), 1u32) }
+}
+
+fn unlock_venue(mut vm: gh3.qb.Vm, band: u32, d: u32, tier: u32, mut r: WinResult) {
+    let ci = tier_ci(tier)
+    let zone = gh3.campaign.VENUE_ZONE[gh3.campaign.TIER_VENUE[ci.to_u64()].to_u64()]
+    put_u32(mut vm, venue_key(zone), gh3.qb.qbkey("unlocked"), 1u32)
+    put_u32(mut vm, band_venue_key(band, d, zone), gh3.qb.qbkey("unlocked"), 1u32)
+    r.tier_unlocked = tier + 1u32
+    r.focus_slot = 0u32
+    r.focus_valid = true
+}
+
+fn unlock_regular_songs(mut vm: gh3.qb.Vm, tier: u32) {
+    let n = gh3.campaign.tier_regular_count(tier_ci(tier))
+    for k in 0u32..n { unlock_song_tag(mut vm, tier, k, false, false) }
+}
+
+fn unlock_bonus_song(mut vm: gh3.qb.Vm) {
+    let idx = gh3.songs.BONUS_COUNT - 1u32
+    put_u32(mut vm, bonus_song_key(idx), gh3.qb.qbkey("unlocked"), 1u32)
+    // Progression_TierComplete sets unlocked on the song's own section (the
+    // 25th bonus song, thrufireandflames; it has no store entry).
+    let song_sec = gh3.qb.qbkey(gh3.songs.name(gh3.campaign.BEAT_GAME_SONG))
+    put_u32(mut vm, song_sec, gh3.qb.qbkey("unlocked"), 1u32)
+}
+
+fn finish_tier(mut vm: gh3.qb.Vm, band: u32, difficulty: u32, tier: u32, mut r: WinResult) {
+    let tk = tier_key(tier)
+    put_u32(mut vm, tk, gh3.qb.qbkey("complete"), 1u32)
+    r.tier_complete = tier + 1u32
+    let ci = tier_ci(tier)
+    let flags = gh3.campaign.TIER_FLAGS[ci.to_u64()]
+    if tier + 1u32 == tier_count() {
+        // Progression_TierComplete finished_game (tier 8, bossdevil).
+        let pro = gh3.qb.qbkey("Progression")
+        put_u32(mut vm, mode_key(difficulty), gh3.qb.qbkey("complete"), 1u32)
+        r.career_complete = true
+        unlock_bonus_song(mut vm)
+        r.bonus_song_unlocked = true
+        complete_hendrix(mut vm, band, difficulty)
+    } else {
+        let nt = tier + 1u32
+        put_u32(mut vm, tier_key(nt), gh3.qb.qbkey("unlocked"), 1u32)
+        unlock_regular_songs(mut vm, nt)
+        unlock_venue(mut vm, band, difficulty, nt, mut r)
+    }
+    if (flags & gh3.campaign.TIER_ENCORE_P1) != 0u32 {
+        r.sponsored = true
+        let movie = gh3.campaign.TIER_MOVIE[ci.to_u64()]
+        if movie != gh3.campaign.NONE {
+            let mid = gh3.qb.qbkey(gh3.campaign.MOVIE_ID[movie.to_u64()])
+            put_u32(mut vm, mid, gh3.qb.qbkey("unlocked"), 1u32)
+            r.movie_unlocked = true
+        }
+    }
+    if (flags & gh3.campaign.TIER_BOSS) != 0u32 {
+        // Boss complete is a no-op script; the boss unlock did the work.
+    }
+}
+
+/// The GH3_Career_Progression atoms, evaluated after a won song.
+fn evaluate_progression(mut vm: gh3.qb.Vm, band: u32, difficulty: u32, mut r: WinResult) {
+    for t in 0u32..tier_count() {
+        if t > 0u32 && !tier_complete_tag(vm, t - 1u32) { break }
+        if !check_song_complete(mut vm, difficulty, t) { break }
+        let ci = tier_ci(t)
+        let boss_slot = gh3.campaign.tier_boss_slot(ci)
+        let has_boss = boss_slot != gh3.campaign.NONE
+        let boss_done = false
+        if has_boss {
+            if !tier_boss_unlocked(vm, t) {
+                let boss_song = gh3.campaign.tier_song(ci, boss_slot)
+                let pro = gh3.qb.qbkey("Progression")
+                put_u32(mut vm, pro, gh3.qb.qbkey("boss_song"), boss_song)
+                put_u32(mut vm, pro, gh3.qb.qbkey("next_tier"), t + 1u32)
+                put_u32(mut vm, pro, gh3.qb.qbkey("next_song_count"), boss_slot)
+                unlock_song_tag(mut vm, t, boss_slot, true, false)
+                r.boss_unlocked = true
+                r.focus_slot = boss_slot
+                r.focus_valid = true
+                break
+            }
+            if song_stars(vm, t, boss_slot) > 2u32 { boss_done = true } else { break }
+        }
+        let encore_slot = gh3.campaign.tier_encore_slot(ci)
+        let has_encore = encore_slot != gh3.campaign.NONE
+        let encore_done = false
+        if has_encore {
+            if !tier_encore_unlocked(vm, t) {
+                if has_boss && !boss_done { break }
+                let encore_song = gh3.campaign.tier_song(ci, encore_slot)
+                let pro = gh3.qb.qbkey("Progression")
+                put_u32(mut vm, pro, gh3.qb.qbkey("encore_song"), encore_song)
+                put_u32(mut vm, pro, gh3.qb.qbkey("next_tier"), t + 1u32)
+                put_u32(mut vm, pro, gh3.qb.qbkey("next_song_count"), encore_slot)
+                unlock_song_tag(mut vm, t, encore_slot, false, true)
+                r.encore_unlocked = true
+                r.focus_slot = encore_slot
+                r.focus_valid = true
+                break
+            }
+            if song_stars(vm, t, encore_slot) > 2u32 { encore_done = true } else { break }
+        }
+        if tier_complete_tag(vm, t) { continue }
+        if has_boss && !boss_done { break }
+        if has_encore && !encore_done { break }
+        finish_tier(mut vm, band, difficulty, t, mut r)
+        // Next tier has no stars yet; the loop will break on its check.
+    }
+    // Progression_UnlockGuitar atoms for the career rewards.
+    let rewards = gh3.campaign.REWARDS
+    for i in 0u32..rewards {
+        if gh3.campaign.REWARD_COOP[i.to_u64()] != 0u32 { continue }
+        if gh3.campaign.REWARD_DIFFICULTY[i.to_u64()] != difficulty { continue }
+        let ok = false
+        if gh3.campaign.REWARD_FIVE_STARS[i.to_u64()] == 0u32 {
+            ok = tier_complete_tag(vm, tier_count() - 1u32)
+        } else {
+            ok = check_song_5star(vm)
+        }
+        if ok { unlock_reward(mut vm, mut r, gh3.campaign.REWARD_ITEM[i.to_u64()]) }
+    }
+}
+
+/// Progression_SongWon + the ending atoms for one won career song. Returns the
+/// result and updates the original global tags; saves the difficulty snapshot.
+pub fn song_won(mut vm: gh3.qb.Vm, band: u32, difficulty: u32, tier: u32, slot: u32,
+                score: i32, base_score: i32, notes_hit: u32, total_notes: u32) -> WinResult {
+    let r = WinResult {}
+    let song = tier_song(tier, slot)
+    let sk = song_key(tier, slot)
+    let old_stars = tag_u32(vm, sk, gh3.qb.qbkey("stars"))
+    let old_score = tag_i32(vm, sk, gh3.qb.qbkey("score"))
+    let new_stars = gh3.campaign.song_stars(score, base_score)
+    if is_boss(tier, slot) { new_stars = 5u32 } // Progression_SongWon boss rule
+    r.old_stars = old_stars
+    r.stars = new_stars
+    r.score = score
+    let cash = 0u32
+    if new_stars > old_stars {
+        put_u32(mut vm, sk, gh3.qb.qbkey("stars"), new_stars)
+        if !tier_nocash(tier) {
+            cash = gh3.campaign.cash_reward(difficulty, old_stars, new_stars)
+            if cash > 0u32 {
+                let sec = band_info_key(band)
+                let have = band_cash(vm, band)
+                put_u32(mut vm, sec, gh3.qb.qbkey("cash"), have + cash)
+            }
+        }
+    }
+    r.cash = cash
+    r.cash_total = band_cash(vm, band)
+    if score > old_score {
+        put_i32(mut vm, sk, gh3.qb.qbkey("score"), score)
+        r.score_improved = true
+    } else {
+        r.score = old_score
+    }
+    if total_notes > 0u32 && notes_hit == total_notes {
+        put_u32(mut vm, sk, gh3.qb.qbkey("percent100"), 1u32)
+        r.percent100 = true
+        put_u32(mut vm, song_diff_section(song, difficulty), gh3.qb.qbkey("achievement_gold_star"), 1u32)
+    }
+    let bi = band_info_key(band)
+    put_u32(mut vm, bi, gh3.qb.qbkey("first_play"), 0u32)
+    update_hendrix_band(mut vm, band, difficulty)
+    add_achievement(mut vm, difficulty, notes_hit, score, cash)
+    unlock_boss_character(mut vm, mut r, song)
+    evaluate_progression(mut vm, band, difficulty, mut r)
+    save_difficulty(mut vm, difficulty)
+    r
+}

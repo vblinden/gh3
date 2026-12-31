@@ -1,0 +1,325 @@
+namespace gh3.qb
+
+// Calibration screens and the guitar commands their scripts call:
+// GetHeldPattern, GuitarGetAnalogueInfo, ControllerMake, CasttoInteger,
+// obj_getid and the viewport/music/sound no-ops. The create/destroy scripts
+// are the disc's create_calibrate_lag_menu, create_whammy_bar_calibration_menu
+// and create_star_power_trigger_calibration_menu. docs/OPTIONS.md describes
+// the screens, the port's keyboard/pad fallbacks and what is still missing.
+
+/// Wire the commands of tools/build_qb.py's CFUNCS list (ids 136+).
+pub fn calib_command(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32, id: u32) {
+    if id == 0u32 {
+        // GuitarFuncs::ScriptGetHeldPattern 0x2af668 / GetHeldPattern
+        // 0x2af580: the five fret buttons as 1 << (4 * n), signed 16-bit
+        // fields in the original (65536, 4096, 256, 16, 1 for G..O). The
+        // port's input bits 0..4 are green..orange. `nobrokenstring` skips
+        // the broken-string mask; the port has no broken strings.
+        let bits = vm.input_bits
+        let pattern = 0u32
+        if bits & 1u32 != 0u32 { pattern |= 0x10000u32 }
+        if bits & 2u32 != 0u32 { pattern |= 0x1000u32 }
+        if bits & 4u32 != 0u32 { pattern |= 0x100u32 }
+        if bits & 8u32 != 0u32 { pattern |= 0x10u32 }
+        if bits & 16u32 != 0u32 { pattern |= 0x1u32 }
+        set_param(mut vm, t, d, qbkey("hold_pattern"), int(pattern.cast_signed()))
+    } else if id == 1u32 {
+        // GuitarFuncs::ScriptGuitarGetAnalogueInfo 0x2af9b8: the standard
+        // controller fields for controller 0/1. The hosts' guitar axis
+        // mapping: whammy raw 0..1000 (right stick X / triggers) or the DOWN
+        // key maps linearly onto rightx -0.76 .. +0.24; tilt raw 0..1000
+        // (right stick Y up) or UP/STAR maps onto righty +1 at rest .. -1
+        // fully tilted, with verticaldist 128..255 (original rest/up range).
+        // lx/ly, lengths, triggers and l2raw/r2raw stay 0.
+        let ci = arg_since(vm, base, qbkey("controller"))
+        let ctrl = if ci < vm.arg_count && is_number(vm.args[ci.to_u64()].value) {
+            number(vm.args[ci.to_u64()].value).to_i32()
+        } else { 0i32 }
+        let leftx = 0.0f32
+        let lefty = 0.0f32
+        let rightx = 0.0f32
+        let righty = 0.0f32
+        let leftlength = 0.0f32
+        let rightlength = 0.0f32
+        let lefttrigger = 0.0f32
+        let righttrigger = 0.0f32
+        let verticaldist = 180.0f32
+        let l2raw = 0.0f32
+        let r2raw = 0.0f32
+        if ctrl < 2i32 {
+            let w = vm.whammy_input.to_f32() / 1000.0f32
+            if (vm.input_bits & (1u32 << 10u32)) != 0u32 { w = 1.0f32 }
+            if w < 0.0f32 { w = 0.0f32 }
+            if w > 1.0f32 { w = 1.0f32 }
+            rightx = -0.76f32 + w
+            let t = vm.tilt_input.to_f32() / 1000.0f32
+            if (vm.input_bits & ((1u32 << 9u32) | (1u32 << 7u32))) != 0u32 { t = 1.0f32 }
+            if t < 0.0f32 { t = 0.0f32 }
+            if t > 1.0f32 { t = 1.0f32 }
+            righty = 1.0f32 - 2.0f32 * t
+            verticaldist = 128.0f32 + 127.0f32 * t
+        }
+        set_param(mut vm, t, d, qbkey("leftx"), float(leftx))
+        set_param(mut vm, t, d, qbkey("lefty"), float(lefty))
+        set_param(mut vm, t, d, qbkey("rightx"), float(rightx))
+        set_param(mut vm, t, d, qbkey("righty"), float(righty))
+        set_param(mut vm, t, d, qbkey("leftlength"), float(leftlength))
+        set_param(mut vm, t, d, qbkey("rightlength"), float(rightlength))
+        set_param(mut vm, t, d, qbkey("lefttrigger"), float(lefttrigger))
+        set_param(mut vm, t, d, qbkey("righttrigger"), float(righttrigger))
+        set_param(mut vm, t, d, qbkey("verticaldist"), float(verticaldist))
+        set_param(mut vm, t, d, qbkey("l2raw"), float(l2raw))
+        set_param(mut vm, t, d, qbkey("r2raw"), float(r2raw))
+    } else if id == 2u32 {
+        // CFuncs::ScriptControllerMake 0x263898: the first argument is the
+        // button checksum, the optional second the controller. Keyboard/pad
+        // equivalents: down = strum down / pad down / accept, up = strum up /
+        // pad up, x = accept / strum; left/right = left/right.
+        let bi = anon_since(vm, base, 0u32)
+        let button = if bi < vm.arg_count && vm.args[bi.to_u64()].value.kind == NAME {
+            vm.args[bi.to_u64()].value.a
+        } else { 0u32 }
+        let bits = vm.input_bits
+        let held = false
+        if button == qbkey("up") {
+            held = (bits & ((1u32 << 9u32) | (1u32 << 6u32))) != 0u32
+        } else if button == qbkey("down") {
+            held = (bits & ((1u32 << 10u32) | (1u32 << 5u32) | (1u32 << 13u32))) != 0u32
+        } else if button == qbkey("x") {
+            held = (bits & ((1u32 << 13u32) | (1u32 << 5u32) | (1u32 << 6u32))) != 0u32
+        } else if button == qbkey("left") {
+            held = (bits & (1u32 << 11u32)) != 0u32
+        } else if button == qbkey("right") {
+            held = (bits & (1u32 << 12u32)) != 0u32
+        } else if button == qbkey("accept") || button == qbkey("start") {
+            held = (bits & ((1u32 << 13u32) | (1u32 << 8u32))) != 0u32
+        } else if button == qbkey("back") {
+            held = (bits & (1u32 << 14u32)) != 0u32
+        }
+        vm.threads[t].flag = held
+    } else if id == 3u32 {
+        // CFuncs::ScriptCastToInteger 0x256c78: `CasttoInteger {name}`
+        // converts the caller's float parameter of that name in place with
+        // cvt.w.s (truncation toward zero); an int stays.
+        let ni = anon_since(vm, base, 0u32)
+        if ni == vm.arg_count || vm.args[ni.to_u64()].value.kind != NAME {
+            fail_with(mut vm, ERR_TYPE, qbkey("CasttoInteger"))
+            return
+        }
+        let key = vm.args[ni.to_u64()].value.a
+        for i in 0u32..vm.threads[t].frames[d].count {
+            if vm.threads[t].frames[d].params[i.to_u64()].key == key {
+                let v = vm.threads[t].frames[d].params[i.to_u64()].value
+                if v.kind == FLOAT {
+                    let f = std.f32.from_bits(v.a)
+                    set_param(mut vm, t, d, key, int(f.to_i32()))
+                } else if v.kind == INT {
+                    set_param(mut vm, t, d, key, v)
+                }
+                return
+            }
+        }
+    } else if id == 4u32 {
+        // CFuncs::ScriptKeyOffAllSfx 0x256758: no sound bank here.
+    } else if id == 5u32 {
+        // Obj::CObject member `obj_getid`: the bound element id as <objid>.
+        let oid = vm.threads[t].object_id
+        set_param(mut vm, t, d, qbkey("objid"), name(oid))
+    } else if id == 6u32 {
+        // CFuncs::ScriptSetActiveCamera 0x253290: no 3D viewports to switch.
+        vm.threads[t].flag = true
+    } else if id == 7u32 {
+        // HACK_ps2_get_saveload_successor_checksum: the memcard flow is not
+        // ported; report NONE so the flow manager does nothing.
+        set_param(mut vm, t, d, qbkey("ps2_saveload_successor_checksum"), name(qbkey("none")))
+        vm.threads[t].flag = true
+    } else if id == 8u32 {
+        // HACK_ps2_set_saveload_successor_checksum: state-only.
+        vm.threads[t].flag = true
+    } else if id == 9u32 {
+        // Menu_Music_On's truncated 0x00cd6205 call: name a harmless stream
+        // id so the port's no-audio menu music loop does not error.
+        set_param(mut vm, t, d, qbkey("unique_id"), name(qbkey("menu_music_id")))
+        vm.threads[t].flag = true
+    }
+}
+
+fn calib_destroy_script(kind: u32) -> str {
+    if kind == SUB_CALIB_LAG { "destroy_calibrate_lag_menu" }
+    else if kind == SUB_CALIB_WHAMMY { "destroy_whammy_bar_calibration_menu" }
+    else if kind == SUB_CALIB_STAR { "destroy_star_power_trigger_calibration_menu" }
+    else { "" }
+}
+
+fn calib_create_script(kind: u32) -> str {
+    if kind == SUB_CALIB_LAG { "create_calibrate_lag_menu" }
+    else if kind == SUB_CALIB_WHAMMY { "create_whammy_bar_calibration_menu" }
+    else if kind == SUB_CALIB_STAR { "create_star_power_trigger_calibration_menu" }
+    else { "" }
+}
+
+fn calib_parent_script(kind: u32) -> str {
+    if kind == SUB_VIDEO { "create_video_settings_menu" }
+    else if kind == SUB_CONTROLLER { "create_controller_settings_menu" }
+    else { "" }
+}
+
+fn calib_parent_destroy(kind: u32) -> str {
+    if kind == SUB_VIDEO { "destroy_video_settings_menu" }
+    else if kind == SUB_CONTROLLER { "destroy_controller_settings_menu" }
+    else { "" }
+}
+
+fn calib_parent_menu(kind: u32) -> str {
+    if kind == SUB_VIDEO { "vs_vmenu" }
+    else if kind == SUB_CONTROLLER { "cs_vmenu" }
+    else { "" }
+}
+
+/// Open calibration `kind` from the VIDEO or CONTROLLER sub-screen: run the
+/// parent's destroy script, then the disc's calibration create script in the
+/// same sub_vm (tags and globals stay; MODE_MUSIC and VIEWPORT commands are
+/// state-only here).
+pub fn calib_open(mut s: MenuState, blob: [u8], parent: u32, kind: u32) -> bool {
+    if s.sub_vm.error != OK { return false }
+    let pd = calib_parent_destroy(parent)
+    let cs = calib_create_script(kind)
+    if pd.len() == 0u64 || cs.len() == 0u64 { return false }
+    spawn(mut s.sub_vm, blob, qbkey(pd))
+    if s.sub_vm.error != OK { return false }
+    if kind == SUB_CALIB_LAG {
+        // options_calibrate_lag_fs create_params {from_in_game = 0}
+        arg(mut s.sub_vm, qbkey("from_in_game"), int(0i32))
+    }
+    spawn(mut s.sub_vm, blob, qbkey(cs))
+    if s.sub_vm.error != OK { return false }
+    s.sub_kind = kind
+    s.calib_return = parent
+    s.sub_focus = 0u32
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+/// Leave a calibration screen: run its destroy script, copy changed user
+/// option tags back, rebuild the parent VIDEO/CONTROLLER screen.
+pub fn calib_back(mut s: MenuState, blob: [u8]) -> bool {
+    if s.sub_vm.error != OK { return false }
+    let kind = s.sub_kind
+    let parent = s.calib_return
+    let d = calib_destroy_script(kind)
+    if d.len() == 0u64 { return false }
+    spawn(mut s.sub_vm, blob, qbkey(d))
+    if s.sub_vm.error != OK { return false }
+    copy_tag_store(mut s.vm, s.sub_vm)
+    let c = calib_parent_script(parent)
+    if c.len() == 0u64 { return false }
+    spawn(mut s.sub_vm, blob, qbkey(c))
+    if s.sub_vm.error != OK { return false }
+    let menu = qbkey(calib_parent_menu(parent))
+    if parent == SUB_CONTROLLER {
+        // The rebuilt CONTROLLER screen again marks Calibrate Whammy
+        // not_focusable for a non-guitar controller 0; keep it reachable.
+        let wr = qbkey("cs_calibrate_whammy_menu_item")
+        if element_exists(s.sub_vm, wr) {
+            set_focusable(mut s.sub_vm, wr, true)
+            arg(mut s.sub_vm, qbkey("id"), name(wr))
+            spawn(mut s.sub_vm, blob, qbkey("retail_menu_unfocus"))
+        }
+    }
+    if element_exists(s.sub_vm, menu) {
+        layout_menu(mut s.sub_vm, menu)
+        menu_launch_event(mut s.sub_vm, blob, "focus", menu)
+    }
+    if s.sub_vm.error != OK { return false }
+    s.sub_kind = parent
+    s.calib_return = SUB_NONE
+    s.sub_focus = 0u32
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+/// Input on the lag calibration screen. The menu's three rows use the
+/// script's own focus/pad handlers; while the circles run, do_calibration_update
+/// reads ControllerMake from Vm.input_bits during update. Manual mode's
+/// handler element takes Up/Down/Accept/Back.
+fn calib_step_lag(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let handler = qbkey("cl_manual_adjust_handler")
+    let manual = element_exists(s.sub_vm, handler)
+    let menu = qbkey("cl_vmenu")
+    let has_menu = element_exists(s.sub_vm, menu)
+    if (press & INPUT_BACK) != 0u32 {
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, "pad_back", handler)
+            return SUB_STEP_NONE
+        }
+        let _ = calib_back(mut s, blob)
+        return SUB_STEP_NONE
+    }
+    if (press & INPUT_UP) != 0u32 {
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, "pad_up", handler)
+            return SUB_STEP_MOVE
+        }
+        if has_menu { return sub_move_focus(mut s, blob, true) }
+        return SUB_STEP_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, "pad_down", handler)
+            return SUB_STEP_MOVE
+        }
+        if has_menu { return sub_move_focus(mut s, blob, false) }
+        return SUB_STEP_NONE
+    }
+    if accept_pressed(press) {
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", handler)
+            return SUB_STEP_ACCEPT
+        }
+        if has_menu {
+            let id = sub_focus_id(s)
+            if id != 0u32 {
+                menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+                if s.sub_vm.error != OK { return SUB_STEP_NONE }
+                return SUB_STEP_ACCEPT
+            }
+        }
+        // while the circles run, input reaches ControllerMake during update
+        return SUB_STEP_NONE
+    }
+    SUB_STEP_NONE
+}
+
+/// Input on whammy / star-power calibration: Accept runs the screen's
+/// pad_choose sample handler; Back destroys the screen and returns to
+/// CONTROLLER. The analog axes come from Vm.input_bits / whammy_input during
+/// update (GuitarGetAnalogueInfo).
+fn calib_step_axis(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if (press & INPUT_BACK) != 0u32 {
+        let _ = calib_back(mut s, blob)
+        return SUB_STEP_NONE
+    }
+    if accept_pressed(press) {
+        let id = if s.sub_kind == SUB_CALIB_WHAMMY { qbkey("resting_message") } else { qbkey("star_calibration_text") }
+        if element_exists(s.sub_vm, id) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            if s.sub_vm.error != OK { return SUB_STEP_NONE }
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_ACCEPT
+        }
+    }
+    SUB_STEP_NONE
+}
+
+/// One input edge on a calibration screen.
+pub fn calib_step(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    if s.sub_kind == SUB_CALIB_LAG { return calib_step_lag(mut s, blob, press) }
+    if s.sub_kind == SUB_CALIB_WHAMMY || s.sub_kind == SUB_CALIB_STAR {
+        return calib_step_axis(mut s, blob, press)
+    }
+    SUB_STEP_NONE
+}

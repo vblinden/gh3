@@ -1,0 +1,1078 @@
+namespace gh3.stage
+
+// Reader for port/assets/stage.bin (docs/SCENE.md, port/CONTRACT.md). Everything is
+// little endian. Every accessor checks its offset and count against the buffer
+// and returns zeros when the buffer is truncated or malformed.
+
+pub const MAGIC: u32 = 0x53334847u32 // "GH3S" as four bytes
+pub const VERSION: u32 = 1u32
+pub const VERSION2: u32 = 2u32
+pub const HEADER: u64 = 20u64
+pub const HEADER2: u64 = 28u64
+pub const EXTRA_MAGIC: u32 = 0x4c334847u32 // "GH3L"
+pub const VENUE_EXTRA_SIZE: u64 = 96u64
+pub const SNAPSHOT_SIZE: u64 = 24u64
+pub const LIGHT_STATE_SIZE: u64 = 60u64
+pub const HOUSING_STATE_SIZE: u64 = 64u64
+pub const MARKER_SIZE: u64 = 24u64
+pub const PED_SIZE: u64 = 24u64
+pub const SONG_EXTRA_SIZE: u64 = 16u64
+pub const LIGHT_NOTE_SIZE: u64 = 16u64
+/// Leaf flags: the engine light group of the leaf (tools/stage_extra.py ENVS).
+pub const ENV_SHIFT: u32 = 20u32
+pub const ENV_MASK: u32 = 31u32
+/// LightState.group: bits 0..7 who the port lights with it, 8..15 the engine
+/// light group, and these.
+/// Engine light groups the port names (tools/stage_extra.py ENVS).
+pub const ENV_CROWD: u32 = 2u32
+pub const ENV_BAND: u32 = 7u32
+pub const ENV_ALT_BAND: u32 = 8u32
+pub const ENV_PED_DANCER: u32 = 9u32
+pub const LIGHT_SPOT: u32 = 0x40000000u32
+pub const LIGHT_NO_OVERRIDE: u32 = 0x80000000u32
+pub const VENUE_SIZE: u64 = 64u64
+pub const LEAF_SIZE: u64 = 48u64
+pub const VERTEX_SIZE: u64 = 24u64
+pub const TRIANGLE_SIZE: u64 = 8u64
+pub const TEXTURE_SIZE: u64 = 16u64
+pub const CAMERA_SIZE: u64 = 272u64
+pub const GROUP_SIZE: u64 = 8u64
+pub const WAYPOINT_SIZE: u64 = 32u64
+pub const SONG_SIZE: u64 = 24u64
+pub const NONE: u32 = 0xffffffffu32
+pub const TEX_DIRECT: u32 = 0x80000000u32
+
+pub const BLEND_MASK: u32 = 15u32
+pub const CLAMP_U: u32 = 16u32
+pub const CLAMP_V: u32 = 32u32
+pub const ALPHA_TEST: u32 = 64u32
+pub const NO_ZTEST: u32 = 128u32
+pub const BILLBOARD: u32 = 256u32
+pub const TCC: u32 = 512u32
+pub const DYNAMIC: u32 = 1024u32
+
+pub const ALPHA_EQUAL: u32 = 0u32
+pub const ALPHA_GEQUAL: u32 = 5u32
+pub const ALPHA_GREATER: u32 = 6u32
+
+pub const CAM_USE_HANDCAM: u32 = 1u32
+pub const CAM_CROWD_OFF: u32 = 2u32
+pub const CAM_SHADOW_ON: u32 = 4u32
+pub const CAM_LINEAR: u32 = 8u32
+
+pub const KEY_LOOKAT: u32 = 1u32
+pub const KEY_OFFSET: u32 = 2u32
+
+pub const TARGET_WORLD: u32 = 0u32
+pub const TARGET_GUITARIST: u32 = 1u32
+pub const TARGET_BASSIST: u32 = 2u32
+pub const TARGET_VOCALIST: u32 = 3u32
+pub const TARGET_DRUMMER: u32 = 4u32
+
+pub const BONE_NONE: u32 = 0u32
+pub const BONE_CHEST: u32 = 1u32
+pub const BONE_HEAD: u32 = 2u32
+pub const BONE_PELVIS: u32 = 3u32
+pub const BONE_GUITAR_NECK: u32 = 4u32
+pub const BONE_GUITAR_BODY: u32 = 5u32
+
+pub const TYPE_NONE: u32 = 0u32
+pub const TYPE_CLOSEUP: u32 = 1u32
+pub const TYPE_MID: u32 = 2u32
+pub const TYPE_LONGSHOT: u32 = 3u32
+pub const TYPE_STAGE: u32 = 4u32
+pub const TYPE_NORMAL: u32 = 5u32
+pub const TYPE_DEMONIK: u32 = 6u32
+
+@repr(C) @derive(Copy)
+pub struct Venue {
+    pub found: bool = false,
+    pub key: u32 = 0u32,
+    pub leaves_at: u32 = 0u32,
+    pub leaf_count: u32 = 0u32,
+    pub vertices_at: u32 = 0u32,
+    pub vertex_count: u32 = 0u32,
+    pub triangles_at: u32 = 0u32,
+    pub triangle_count: u32 = 0u32,
+    pub textures_at: u32 = 0u32,
+    pub texture_count: u32 = 0u32,
+    pub cameras_at: u32 = 0u32,
+    pub camera_count: u32 = 0u32,
+    pub groups_at: u32 = 0u32,
+    pub group_count: u32 = 0u32,
+    pub waypoints_at: u32 = 0u32,
+    pub waypoint_count: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Leaf {
+    pub found: bool = false,
+    pub sphere_x: f32 = 0.0f32,
+    pub sphere_y: f32 = 0.0f32,
+    pub sphere_z: f32 = 0.0f32,
+    pub sphere_r: f32 = 0.0f32,
+    pub vertex_start: u32 = 0u32,
+    pub vertex_count: u32 = 0u32,
+    pub triangle_start: u32 = 0u32,
+    pub triangle_count: u32 = 0u32,
+    pub texture: u32 = NONE,
+    pub flags: u32 = 0u32,
+    pub name: u32 = 0u32,
+    pub ref: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Vertex {
+    pub found: bool = false,
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub z: f32 = 0.0f32,
+    pub u: f32 = 0.0f32,
+    pub v: f32 = 0.0f32,
+    pub r: u32 = 0u32,
+    pub g: u32 = 0u32,
+    pub b: u32 = 0u32,
+    pub a: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Triangle {
+    pub found: bool = false,
+    pub a: u32 = 0u32,
+    pub b: u32 = 0u32,
+    pub c: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Texture {
+    pub found: bool = false,
+    pub pixels_at: u32 = 0u32,
+    pub palette_at: u32 = 0u32,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub levels: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Camera {
+    pub found: bool = false,
+    pub kind: u32 = 0u32,
+    pub control: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub key_count: u32 = 0u32,
+    pub key_flags: u32 = 0u32,
+    pub orbit_angle: f32 = 0.0f32,
+    pub step_time: f32 = 0.0f32,
+    pub step_num: f32 = 0.0f32,
+    pub final_rot_time: f32 = 0.0f32,
+    pub step_dir_x: f32 = 0.0f32,
+    pub step_dir_y: f32 = 0.0f32,
+    pub step_dir_z: f32 = 0.0f32,
+    pub gpu: f32 = 0.0f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct CameraKey {
+    pub found: bool = false,
+    pub pos_x: f32 = 0.0f32,
+    pub pos_y: f32 = 0.0f32,
+    pub pos_z: f32 = 0.0f32,
+    pub quat_x: f32 = 0.0f32,
+    pub quat_y: f32 = 0.0f32,
+    pub quat_z: f32 = 0.0f32,
+    pub quat_w: f32 = 0.0f32,
+    // Horizontal field of view in degrees, after the keyframe's scale.
+    pub fov: f32 = 0.0f32,
+    pub offset_x: f32 = 0.0f32,
+    pub offset_y: f32 = 0.0f32,
+    pub lockto: u32 = 0u32,
+    pub locktobone: u32 = 0u32,
+    pub lookat: u32 = 0u32,
+    pub lookatbone: u32 = 0u32,
+    pub flags: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Group {
+    pub found: bool = false,
+    pub first: u32 = 0u32,
+    pub count: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Waypoint {
+    pub found: bool = false,
+    pub key: u32 = 0u32,
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub z: f32 = 0.0f32,
+    pub angle_x: f32 = 0.0f32,
+    pub angle_y: f32 = 0.0f32,
+    pub angle_z: f32 = 0.0f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Song {
+    pub found: bool = false,
+    pub key: u32 = 0u32,
+    pub notes_at: u32 = 0u32,
+    pub notes_count: u32 = 0u32,
+    pub beats_at: u32 = 0u32,
+    pub beats_count: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Note {
+    pub found: bool = false,
+    pub time: i32 = 0i32,
+    pub note: i32 = 0i32,
+    pub length: i32 = 0i32,
+}
+
+
+@repr(C) @derive(Copy)
+pub struct VenueExtra {
+    pub found: bool = false,
+    pub lights_at: u32 = 0u32,
+    pub lights_count: u32 = 0u32,
+    pub snapshots_at: u32 = 0u32,
+    pub snapshots_count: u32 = 0u32,
+    pub mapping_at: u32 = 0u32,
+    pub markers_at: u32 = 0u32,
+    pub markers_count: u32 = 0u32,
+    pub peds_at: u32 = 0u32,
+    pub peds_count: u32 = 0u32,
+    /// LightShow_TweakParams of the venue.
+    pub ambient_default: f32 = 0.0f32,
+    pub ambient_factor: f32 = 0.0f32,
+    pub saturate: f32 = 0.0f32,
+    /// CharacterLightWeights by priority rank, and CharacterAmbientWeight.
+    pub weight0: f32 = 0.0f32,
+    pub weight1: f32 = 0.0f32,
+    pub weight2: f32 = 0.0f32,
+    pub weight3: f32 = 0.0f32,
+    pub ambient_weight: f32 = 0.0f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Snapshot {
+    pub found: bool = false,
+    pub name: u32 = 0u32,
+    pub lights_at: u32 = 0u32,
+    pub lights_count: u32 = 0u32,
+    pub housings_at: u32 = 0u32,
+    pub housings_count: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct LightState {
+    pub found: bool = false,
+    pub name: u32 = 0u32,
+    pub kind: u32 = 0u32,
+    pub group: u32 = 0u32,
+    pub px: f32 = 0.0f32,
+    pub py: f32 = 0.0f32,
+    pub pz: f32 = 0.0f32,
+    pub dx: f32 = 0.0f32,
+    pub dy: f32 = 0.0f32,
+    pub dz: f32 = 0.0f32,
+    pub r: u32 = 0u32,
+    pub g: u32 = 0u32,
+    pub b: u32 = 0u32,
+    pub intensity: f32 = 0.0f32,
+    pub attenstart: f32 = 0.0f32,
+    pub attenend: f32 = 0.0f32,
+    /// Factor on the light's priority (lightshow_customweights).
+    pub weight: f32 = 0.0f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct HousingState {
+    pub found: bool = false,
+    pub name: u32 = 0u32,
+    pub voltype: u32 = 0u32,
+    pub px: f32 = 0.0f32,
+    pub py: f32 = 0.0f32,
+    pub pz: f32 = 0.0f32,
+    pub dx: f32 = 0.0f32,
+    pub dy: f32 = 0.0f32,
+    pub dz: f32 = 0.0f32,
+    pub startradius: f32 = 0.0f32,
+    pub endradius: f32 = 0.0f32,
+    pub innerradius: f32 = 0.0f32,
+    pub range: f32 = 0.0f32,
+    pub density: f32 = 0.0f32,
+    pub vr: u32 = 0u32,
+    pub vg: u32 = 0u32,
+    pub vb: u32 = 0u32,
+    pub pr: u32 = 0u32,
+    pub pg: u32 = 0u32,
+    pub pb: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Marker {
+    pub found: bool = false,
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub z: f32 = 0.0f32,
+    pub yaw: f32 = 0.0f32,
+    pub model: u32 = 0u32,
+    pub seed: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Ped {
+    pub found: bool = false,
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub z: f32 = 0.0f32,
+    pub yaw: f32 = 0.0f32,
+    pub role: u32 = 0u32,
+    /// Engine light group.
+    pub env: u32 = 0u32,
+    pub seed: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct SongExtra {
+    pub found: bool = false,
+    pub notes_at: u32 = 0u32,
+    pub notes_count: u32 = 0u32,
+    pub singer: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct LightNote {
+    pub found: bool = false,
+    pub time: i32 = 0i32,
+    pub note: i32 = 0i32,
+    pub length: i32 = 0i32,
+    pub param: i32 = 0i32,
+}
+
+fn has(d: [u8], o: u64, n: u64) -> bool {
+    o <= d.len() && n <= d.len() - o
+}
+
+fn ru16(d: [u8], o: u64) -> u32 {
+    if !has(d, o, 2u64) { return 0u32 }
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32)
+}
+
+fn ru32(d: [u8], o: u64) -> u32 {
+    if !has(d, o, 4u64) { return 0u32 }
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) |
+        (d[o + 3u64].to_u32() << 24u32)
+}
+
+fn ri32(d: [u8], o: u64) -> i32 { ru32(d, o).to_i32() }
+
+fn rf32(d: [u8], o: u64) -> f32 { std.f32.from_bits(ru32(d, o)) }
+
+fn version_of(d: [u8]) -> u32 {
+    if !has(d, 0u64, 4u64) || ru32(d, 0u64) != MAGIC { return 0u32 }
+    ru32(d, 4u64)
+}
+
+fn header_base(d: [u8]) -> u64 {
+    let ver = version_of(d)
+    if ver == VERSION { HEADER } else if ver == VERSION2 { HEADER2 } else { 0u64 }
+}
+
+fn extra_at(d: [u8]) -> u64 {
+    if version_of(d) != VERSION2 || !has(d, 20u64, 8u64) { return 0u64 }
+    ru32(d, 20u64).to_u64()
+}
+
+fn extra_size(d: [u8]) -> u64 {
+    if version_of(d) != VERSION2 || !has(d, 20u64, 8u64) { return 0u64 }
+    ru32(d, 24u64).to_u64()
+}
+
+fn header_ok(d: [u8]) -> bool {
+    let base = header_base(d)
+    if base == 0u64 || !has(d, 0u64, base) { return false }
+    let venues = ru32(d, 8u64).to_u64()
+    let songs = ru32(d, 12u64).to_u64()
+    let songs_at = ru32(d, 16u64).to_u64()
+    if venues == 0u64 || base + venues * VENUE_SIZE > d.len() { return false }
+    if songs_at > d.len() || songs_at + songs * SONG_SIZE > d.len() { return false }
+    if base == HEADER2 {
+        let e = extra_at(d)
+        let es = extra_size(d)
+        if e < base || es < 32u64 || e > d.len() || es > d.len() - e { return false }
+        if ru32(d, e) != EXTRA_MAGIC { return false }
+    }
+    true
+}
+
+/// Check the header, every venue block and every song record against the buffer.
+pub fn valid(d: [u8]) -> bool {
+    if !header_ok(d) { return false }
+    let venues = ru32(d, 8u64).to_u64()
+    let base = header_base(d)
+    for v in 0u64..venues {
+        let at = base + v * VENUE_SIZE
+        let leaf_at = ru32(d, at + 4u64).to_u64()
+        let leaf_count = ru32(d, at + 8u64).to_u64()
+        let vertex_at = ru32(d, at + 12u64).to_u64()
+        let vertex_count = ru32(d, at + 16u64).to_u64()
+        let triangle_at = ru32(d, at + 20u64).to_u64()
+        let triangle_count = ru32(d, at + 24u64).to_u64()
+        let texture_at = ru32(d, at + 28u64).to_u64()
+        let texture_count = ru32(d, at + 32u64).to_u64()
+        let camera_at = ru32(d, at + 36u64).to_u64()
+        let camera_count = ru32(d, at + 40u64).to_u64()
+        let group_at = ru32(d, at + 44u64).to_u64()
+        let group_count = ru32(d, at + 48u64).to_u64()
+        let waypoint_at = ru32(d, at + 52u64).to_u64()
+        let waypoint_count = ru32(d, at + 56u64).to_u64()
+        let reserved = ru32(d, at + 60u64)
+        if reserved != 0u32 || ru32(d, at) == 0u32 { return false }
+        if leaf_at > d.len() || leaf_count * LEAF_SIZE > d.len() - leaf_at { return false }
+        if vertex_at > d.len() || vertex_count * VERTEX_SIZE > d.len() - vertex_at { return false }
+        if triangle_at > d.len() || triangle_count * TRIANGLE_SIZE > d.len() - triangle_at { return false }
+        if texture_at > d.len() || texture_count * TEXTURE_SIZE > d.len() - texture_at { return false }
+        if camera_at > d.len() || camera_count * CAMERA_SIZE > d.len() - camera_at { return false }
+        if group_at > d.len() || group_count * GROUP_SIZE > d.len() - group_at { return false }
+        if waypoint_at > d.len() || waypoint_count * WAYPOINT_SIZE > d.len() - waypoint_at { return false }
+        if vertex_count > 0x10000u64 { return false }
+    }
+    let songs = ru32(d, 12u64).to_u64()
+    let songs_at = ru32(d, 16u64).to_u64()
+    for i in 0u64..songs {
+        let at = songs_at + i * SONG_SIZE
+        if ru32(d, at) == 0u32 || ru32(d, at + 20u64) != 0u32 { return false }
+        let notes_at = ru32(d, at + 4u64).to_u64()
+        let notes_count = ru32(d, at + 8u64).to_u64()
+        let beats_at = ru32(d, at + 12u64).to_u64()
+        let beats_count = ru32(d, at + 16u64).to_u64()
+        if notes_at > d.len() || notes_count * 12u64 > d.len() - notes_at { return false }
+        if beats_at > d.len() || beats_count * 4u64 > d.len() - beats_at { return false }
+    }
+    true
+}
+
+pub fn venue_count(d: [u8]) -> u32 {
+    if !header_ok(d) { return 0u32 }
+    ru32(d, 8u64)
+}
+
+pub fn song_count(d: [u8]) -> u32 {
+    if !header_ok(d) { return 0u32 }
+    ru32(d, 12u64)
+}
+
+pub fn venue(d: [u8], i: u32) -> Venue {
+    if !header_ok(d) || i >= ru32(d, 8u64) { return Venue {} }
+    let at = header_base(d) + i.to_u64() * VENUE_SIZE
+    Venue {
+        found: true,
+        key: ru32(d, at),
+        leaves_at: ru32(d, at + 4u64),
+        leaf_count: ru32(d, at + 8u64),
+        vertices_at: ru32(d, at + 12u64),
+        vertex_count: ru32(d, at + 16u64),
+        triangles_at: ru32(d, at + 20u64),
+        triangle_count: ru32(d, at + 24u64),
+        textures_at: ru32(d, at + 28u64),
+        texture_count: ru32(d, at + 32u64),
+        cameras_at: ru32(d, at + 36u64),
+        camera_count: ru32(d, at + 40u64),
+        groups_at: ru32(d, at + 44u64),
+        group_count: ru32(d, at + 48u64),
+        waypoints_at: ru32(d, at + 52u64),
+        waypoint_count: ru32(d, at + 56u64),
+    }
+}
+
+pub fn find_venue(d: [u8], key: u32) -> u32 {
+    if !header_ok(d) { return NONE }
+    for i in 0u32..ru32(d, 8u64) {
+        let at = header_base(d) + i.to_u64() * VENUE_SIZE
+        if ru32(d, at) == key { return i }
+    }
+    NONE
+}
+
+pub fn leaf(d: [u8], v: u32, i: u32) -> Leaf {
+    let ven = venue(d, v)
+    if !ven.found || i >= ven.leaf_count { return Leaf {} }
+    let at = ven.leaves_at.to_u64() + i.to_u64() * LEAF_SIZE
+    if !has(d, at, LEAF_SIZE) { return Leaf {} }
+    Leaf {
+        found: true,
+        sphere_x: rf32(d, at),
+        sphere_y: rf32(d, at + 4u64),
+        sphere_z: rf32(d, at + 8u64),
+        sphere_r: rf32(d, at + 12u64),
+        vertex_start: ru32(d, at + 16u64),
+        vertex_count: ru32(d, at + 20u64),
+        triangle_start: ru32(d, at + 24u64),
+        triangle_count: ru32(d, at + 28u64),
+        texture: ru32(d, at + 32u64),
+        flags: ru32(d, at + 36u64),
+        name: ru32(d, at + 40u64),
+        ref: ru32(d, at + 44u64),
+    }
+}
+
+pub fn vertex(d: [u8], v: u32, i: u32) -> Vertex {
+    let ven = venue(d, v)
+    if !ven.found || i >= ven.vertex_count { return Vertex {} }
+    let at = ven.vertices_at.to_u64() + i.to_u64() * VERTEX_SIZE
+    if !has(d, at, VERTEX_SIZE) { return Vertex {} }
+    Vertex {
+        found: true,
+        x: rf32(d, at),
+        y: rf32(d, at + 4u64),
+        z: rf32(d, at + 8u64),
+        u: rf32(d, at + 12u64),
+        v: rf32(d, at + 16u64),
+        r: d[at + 20u64].to_u32(),
+        g: d[at + 21u64].to_u32(),
+        b: d[at + 22u64].to_u32(),
+        a: d[at + 23u64].to_u32(),
+    }
+}
+
+pub fn triangle(d: [u8], v: u32, i: u32) -> Triangle {
+    let ven = venue(d, v)
+    if !ven.found || i >= ven.triangle_count { return Triangle {} }
+    let at = ven.triangles_at.to_u64() + i.to_u64() * TRIANGLE_SIZE
+    if !has(d, at, TRIANGLE_SIZE) { return Triangle {} }
+    Triangle { found: true, a: ru16(d, at), b: ru16(d, at + 2u64), c: ru16(d, at + 4u64) }
+}
+
+pub fn texture(d: [u8], v: u32, i: u32) -> Texture {
+    let ven = venue(d, v)
+    if !ven.found || i >= ven.texture_count { return Texture {} }
+    let at = ven.textures_at.to_u64() + i.to_u64() * TEXTURE_SIZE
+    if !has(d, at, TEXTURE_SIZE) { return Texture {} }
+    Texture {
+        found: true,
+        pixels_at: ru32(d, at),
+        palette_at: ru32(d, at + 4u64),
+        width: ru16(d, at + 8u64),
+        height: ru16(d, at + 10u64),
+        levels: ru32(d, at + 12u64),
+    }
+}
+
+pub fn texture_direct(t: Texture) -> bool { t.levels & TEX_DIRECT != 0u32 }
+pub fn texture_levels(t: Texture) -> u32 { t.levels & 0x7fffffffu32 }
+
+/// RGBA (r low byte, a high byte) of one texel. Returns 0 outside the image.
+pub fn texel(d: [u8], v: u32, ti: u32, level: u32, x: u32, y: u32) -> u32 {
+    let t = texture(d, v, ti)
+    if !t.found || t.width == 0u32 || t.height == 0u32 { return 0u32 }
+    let levels = texture_levels(t)
+    if level >= levels || levels > 7u32 { return 0u32 }
+    let sw = t.width >> level
+    let sh = t.height >> level
+    let lw = if level >= 16u32 || sw < 1u32 { 1u32 } else { sw }
+    let lh = if level >= 16u32 || sh < 1u32 { 1u32 } else { sh }
+    if x >= lw || y >= lh { return 0u32 }
+    let direct = texture_direct(t)
+    let bytes_per: u64 = if direct { 4u64 } else { 1u64 }
+    let off = t.pixels_at.to_u64()
+    for k in 0u32..level {
+        let kw = t.width >> k
+        let kh = t.height >> k
+        let pw = if k >= 16u32 || kw < 1u32 { 1u32 } else { kw }
+        let ph = if k >= 16u32 || kh < 1u32 { 1u32 } else { kh }
+        off += pw.to_u64() * ph.to_u64() * bytes_per
+    }
+    off += (y.to_u64() * lw.to_u64() + x.to_u64()) * bytes_per
+    if !has(d, off, bytes_per) { return 0u32 }
+    if direct { return ru32(d, off) }
+    let index = d[off].to_u64()
+    if t.palette_at == NONE { return 0u32 }
+    let po = t.palette_at.to_u64() + index * 4u64
+    ru32(d, po)
+}
+
+pub fn camera(d: [u8], v: u32, i: u32) -> Camera {
+    let ven = venue(d, v)
+    if !ven.found || i >= ven.camera_count { return Camera {} }
+    let at = ven.cameras_at.to_u64() + i.to_u64() * CAMERA_SIZE
+    if !has(d, at, CAMERA_SIZE) { return Camera {} }
+    let word = ru32(d, at + 12u64)
+    Camera {
+        found: true,
+        kind: ru32(d, at),
+        control: ru32(d, at + 4u64),
+        flags: ru32(d, at + 8u64),
+        key_count: word & 0xffu32,
+        key_flags: word >> 8u32,
+        orbit_angle: rf32(d, at + 16u64),
+        step_time: rf32(d, at + 20u64),
+        step_num: rf32(d, at + 24u64),
+        final_rot_time: rf32(d, at + 28u64),
+        step_dir_x: rf32(d, at + 32u64),
+        step_dir_y: rf32(d, at + 36u64),
+        step_dir_z: rf32(d, at + 40u64),
+        gpu: rf32(d, at + 44u64),
+    }
+}
+
+pub fn camera_key(d: [u8], v: u32, ci: u32, ki: u32) -> CameraKey {
+    let ven = venue(d, v)
+    if !ven.found || ci >= ven.camera_count || ki >= 4u32 { return CameraKey {} }
+    let at = ven.cameras_at.to_u64() + ci.to_u64() * CAMERA_SIZE
+    if !has(d, at, CAMERA_SIZE) { return CameraKey {} }
+    let word = ru32(d, at + 12u64)
+    let count = word & 0xffu32
+    if ki >= count { return CameraKey {} }
+    let k = at + 48u64 + ki.to_u64() * 56u64
+    CameraKey {
+        found: true,
+        pos_x: rf32(d, k),
+        pos_y: rf32(d, k + 4u64),
+        pos_z: rf32(d, k + 8u64),
+        quat_x: rf32(d, k + 12u64),
+        quat_y: rf32(d, k + 16u64),
+        quat_z: rf32(d, k + 20u64),
+        quat_w: rf32(d, k + 24u64),
+        fov: rf32(d, k + 28u64),
+        offset_x: rf32(d, k + 32u64),
+        offset_y: rf32(d, k + 36u64),
+        lockto: ru32(d, k + 40u64),
+        locktobone: ru32(d, k + 44u64),
+        lookat: ru32(d, k + 48u64),
+        lookatbone: ru32(d, k + 52u64),
+        flags: (word >> (8u32 + 2u32 * ki)) & 3u32,
+    }
+}
+
+pub fn group(d: [u8], v: u32, gi: u32) -> Group {
+    let ven = venue(d, v)
+    if !ven.found || gi >= ven.group_count { return Group {} }
+    let at = ven.groups_at.to_u64() + gi.to_u64() * GROUP_SIZE
+    if !has(d, at, GROUP_SIZE) { return Group {} }
+    let first = ru32(d, at)
+    let count = ru32(d, at + 4u64)
+    if first + count > ven.camera_count { return Group {} }
+    Group { found: true, first: first, count: count }
+}
+
+pub fn waypoint(d: [u8], v: u32, i: u32) -> Waypoint {
+    let ven = venue(d, v)
+    if !ven.found || i >= ven.waypoint_count { return Waypoint {} }
+    let at = ven.waypoints_at.to_u64() + i.to_u64() * WAYPOINT_SIZE
+    if !has(d, at, WAYPOINT_SIZE) { return Waypoint {} }
+    Waypoint {
+        found: true,
+        key: ru32(d, at),
+        x: rf32(d, at + 4u64),
+        y: rf32(d, at + 8u64),
+        z: rf32(d, at + 12u64),
+        angle_x: rf32(d, at + 16u64),
+        angle_y: rf32(d, at + 20u64),
+        angle_z: rf32(d, at + 24u64),
+    }
+}
+
+pub fn song(d: [u8], i: u32) -> Song {
+    if !header_ok(d) || i >= ru32(d, 12u64) { return Song {} }
+    let at = ru32(d, 16u64).to_u64() + i.to_u64() * SONG_SIZE
+    if !has(d, at, SONG_SIZE) { return Song {} }
+    Song {
+        found: true,
+        key: ru32(d, at),
+        notes_at: ru32(d, at + 4u64),
+        notes_count: ru32(d, at + 8u64),
+        beats_at: ru32(d, at + 12u64),
+        beats_count: ru32(d, at + 16u64),
+    }
+}
+
+pub fn find_song(d: [u8], key: u32) -> u32 {
+    if !header_ok(d) { return NONE }
+    for i in 0u32..ru32(d, 12u64) {
+        if song(d, i).key == key { return i }
+    }
+    NONE
+}
+
+pub fn note(d: [u8], si: u32, i: u32) -> Note {
+    let s = song(d, si)
+    if !s.found || i >= s.notes_count { return Note {} }
+    let at = s.notes_at.to_u64() + i.to_u64() * 12u64
+    if !has(d, at, 12u64) { return Note {} }
+    Note { found: true, time: ri32(d, at), note: ri32(d, at + 4u64), length: ri32(d, at + 8u64) }
+}
+
+pub fn beat(d: [u8], si: u32, i: u32) -> i32 {
+    let s = song(d, si)
+    if !s.found || i >= s.beats_count { return 0i32 }
+    ri32(d, s.beats_at.to_u64() + i.to_u64() * 4u64)
+}
+
+
+// --- lighting, crowd and song extra (GH3L, stage.bin version 2) ---------
+
+fn extra_header_ok(d: [u8]) -> bool {
+    if !header_ok(d) || version_of(d) != VERSION2 { return false }
+    let e = extra_at(d)
+    if !has(d, e, 32u64) || ru32(d, e) != EXTRA_MAGIC { return false }
+    if ru32(d, e + 4u64) != 3u32 { return false }
+    let vcount = ru32(d, e + 8u64)
+    if vcount != ru32(d, 8u64) { return false }
+    let vtab = ru32(d, e + 12u64).to_u64()
+    if vtab > d.len() || vcount.to_u64() * VENUE_EXTRA_SIZE > d.len() - vtab { return false }
+    let scount = ru32(d, e + 16u64)
+    if scount != ru32(d, 12u64) { return false }
+    let stab = ru32(d, e + 20u64).to_u64()
+    if stab > d.len() || scount.to_u64() * SONG_EXTRA_SIZE > d.len() - stab { return false }
+    true
+}
+
+pub fn has_extra(d: [u8]) -> bool { extra_header_ok(d) }
+
+pub fn venue_extra(d: [u8], v: u32) -> VenueExtra {
+    if !extra_header_ok(d) || v >= ru32(d, 8u64) { return VenueExtra {} }
+    let e = extra_at(d)
+    let vtab = ru32(d, e + 12u64).to_u64()
+    let at = vtab + v.to_u64() * VENUE_EXTRA_SIZE
+    if !has(d, at, VENUE_EXTRA_SIZE) { return VenueExtra {} }
+    VenueExtra {
+        found: true,
+        lights_at: ru32(d, at),
+        lights_count: ru32(d, at + 4u64),
+        snapshots_at: ru32(d, at + 8u64),
+        snapshots_count: ru32(d, at + 12u64),
+        mapping_at: ru32(d, at + 16u64),
+        markers_at: ru32(d, at + 20u64),
+        markers_count: ru32(d, at + 24u64),
+        peds_at: ru32(d, at + 28u64),
+        peds_count: ru32(d, at + 32u64),
+        ambient_default: rf32(d, at + 36u64),
+        ambient_factor: rf32(d, at + 40u64),
+        saturate: rf32(d, at + 44u64),
+        weight0: rf32(d, at + 48u64),
+        weight1: rf32(d, at + 52u64),
+        weight2: rf32(d, at + 56u64),
+        weight3: rf32(d, at + 60u64),
+        ambient_weight: rf32(d, at + 64u64),
+    }
+}
+
+pub fn snapshot(d: [u8], v: u32, i: u32) -> Snapshot {
+    let ve = venue_extra(d, v)
+    if !ve.found || i >= ve.snapshots_count { return Snapshot {} }
+    let at = ve.snapshots_at.to_u64() + i.to_u64() * SNAPSHOT_SIZE
+    if !has(d, at, SNAPSHOT_SIZE) { return Snapshot {} }
+    Snapshot {
+        found: true,
+        name: ru32(d, at),
+        lights_at: ru32(d, at + 4u64),
+        lights_count: ru32(d, at + 8u64),
+        housings_at: ru32(d, at + 12u64),
+        housings_count: ru32(d, at + 16u64),
+    }
+}
+
+fn light_state_at(d: [u8], at: u64) -> LightState {
+    if !has(d, at, LIGHT_STATE_SIZE) { return LightState {} }
+    LightState {
+        found: true,
+        name: ru32(d, at),
+        kind: ru32(d, at + 4u64),
+        group: ru32(d, at + 8u64),
+        px: rf32(d, at + 12u64),
+        py: rf32(d, at + 16u64),
+        pz: rf32(d, at + 20u64),
+        dx: rf32(d, at + 24u64),
+        dy: rf32(d, at + 28u64),
+        dz: rf32(d, at + 32u64),
+        r: d[at + 36u64].to_u32(),
+        g: d[at + 37u64].to_u32(),
+        b: d[at + 38u64].to_u32(),
+        intensity: rf32(d, at + 40u64),
+        attenstart: rf32(d, at + 44u64),
+        attenend: rf32(d, at + 48u64), weight: rf32(d, at + 52u64),
+    }
+}
+
+/// Light `i` of snapshot `si` of venue `v`.
+pub fn snapshot_light(d: [u8], v: u32, si: u32, i: u32) -> LightState {
+    let s = snapshot(d, v, si)
+    if !s.found || i >= s.lights_count { return LightState {} }
+    light_state_at(d, s.lights_at.to_u64() + i.to_u64() * LIGHT_STATE_SIZE)
+}
+
+fn housing_state_at(d: [u8], at: u64) -> HousingState {
+    if !has(d, at, HOUSING_STATE_SIZE) { return HousingState {} }
+    HousingState {
+        found: true,
+        name: ru32(d, at),
+        voltype: ru32(d, at + 4u64),
+        px: rf32(d, at + 8u64),
+        py: rf32(d, at + 12u64),
+        pz: rf32(d, at + 16u64),
+        dx: rf32(d, at + 20u64),
+        dy: rf32(d, at + 24u64),
+        dz: rf32(d, at + 28u64),
+        startradius: rf32(d, at + 32u64),
+        endradius: rf32(d, at + 36u64),
+        innerradius: rf32(d, at + 40u64),
+        range: rf32(d, at + 44u64),
+        density: rf32(d, at + 48u64),
+        vr: d[at + 52u64].to_u32(),
+        vg: d[at + 53u64].to_u32(),
+        vb: d[at + 54u64].to_u32(),
+        pr: d[at + 56u64].to_u32(),
+        pg: d[at + 57u64].to_u32(),
+        pb: d[at + 58u64].to_u32(),
+    }
+}
+
+pub fn snapshot_housing(d: [u8], v: u32, si: u32, i: u32) -> HousingState {
+    let s = snapshot(d, v, si)
+    if !s.found || i >= s.housings_count { return HousingState {} }
+    housing_state_at(d, s.housings_at.to_u64() + i.to_u64() * HOUSING_STATE_SIZE)
+}
+
+/// Snapshot list (offset, count) for a mood row (0..8) and performance column (0..2).
+pub fn mapping(d: [u8], v: u32, mood: u32, perf: u32) -> Group {
+    let ve = venue_extra(d, v)
+    if !ve.found || mood >= 9u32 || perf >= 3u32 { return Group {} }
+    let at = ve.mapping_at.to_u64() + (mood * 3u32 + perf).to_u64() * 8u64
+    if !has(d, at, 8u64) { return Group {} }
+    let first = ru32(d, at)
+    let count = ru32(d, at + 4u64)
+    if first.to_u64() > d.len() || count.to_u64() * 4u64 > d.len() - first.to_u64() { return Group {} }
+    Group { found: true, first: first, count: count }
+}
+
+/// Snapshot index k of a mapping list (Group.first is an absolute byte offset).
+pub fn mapping_snapshot(d: [u8], g: Group, k: u32) -> u32 {
+    if !g.found || k >= g.count { return 0u32 }
+    let at = g.first.to_u64() + k.to_u64() * 4u64
+    if !has(d, at, 4u64) { return 0u32 }
+    ru32(d, at)
+}
+
+pub fn marker(d: [u8], v: u32, i: u32) -> Marker {
+    let ve = venue_extra(d, v)
+    if !ve.found || i >= ve.markers_count { return Marker {} }
+    let at = ve.markers_at.to_u64() + i.to_u64() * MARKER_SIZE
+    if !has(d, at, MARKER_SIZE) { return Marker {} }
+    Marker { found: true, x: rf32(d, at), y: rf32(d, at + 4u64), z: rf32(d, at + 8u64),
+        yaw: rf32(d, at + 12u64), model: ru32(d, at + 16u64), seed: ru32(d, at + 20u64) }
+}
+
+pub fn ped(d: [u8], v: u32, i: u32) -> Ped {
+    let ve = venue_extra(d, v)
+    if !ve.found || i >= ve.peds_count { return Ped {} }
+    let at = ve.peds_at.to_u64() + i.to_u64() * PED_SIZE
+    if !has(d, at, PED_SIZE) { return Ped {} }
+    Ped { found: true, x: rf32(d, at), y: rf32(d, at + 4u64), z: rf32(d, at + 8u64),
+        yaw: rf32(d, at + 12u64), role: ru32(d, at + 16u64) & 255u32, env: ru32(d, at + 16u64) >> 8u32, seed: ru32(d, at + 20u64) }
+}
+
+pub fn song_extra(d: [u8], si: u32) -> SongExtra {
+    if !extra_header_ok(d) || si >= ru32(d, 12u64) { return SongExtra {} }
+    let e = extra_at(d)
+    let stab = ru32(d, e + 20u64).to_u64()
+    let at = stab + si.to_u64() * SONG_EXTRA_SIZE
+    if !has(d, at, SONG_EXTRA_SIZE) { return SongExtra {} }
+    SongExtra { found: true, notes_at: ru32(d, at), notes_count: ru32(d, at + 4u64), singer: ru32(d, at + 8u64) }
+}
+
+pub fn light_note(d: [u8], si: u32, i: u32) -> LightNote {
+    let se = song_extra(d, si)
+    if !se.found || i >= se.notes_count { return LightNote {} }
+    let at = se.notes_at.to_u64() + i.to_u64() * LIGHT_NOTE_SIZE
+    if !has(d, at, LIGHT_NOTE_SIZE) { return LightNote {} }
+    LightNote { found: true, time: ri32(d, at), note: ri32(d, at + 4u64), length: ri32(d, at + 8u64),
+        param: ri32(d, at + 12u64) }
+}
+
+// --- tests --------------------------------------------------------------
+
+
+fn w8(mut d: Vec<u8>, v: u32) { d.push((v & 255u32).to_u8()) }
+fn w16(mut d: Vec<u8>, v: u32) { w8(mut d, v & 255u32); w8(mut d, (v >> 8u32) & 255u32) }
+fn w32(mut d: Vec<u8>, v: u32) {
+    for k in 0u32..4u32 { d.push(((v >> (k * 8u32)) & 255u32).to_u8()) }
+}
+fn wi32(mut d: Vec<u8>, v: i32) { w32(mut d, v.to_u32()) }
+fn wf32(mut d: Vec<u8>, v: f32) { w32(mut d, std.f32.to_bits(v)) }
+
+/// A 1-venue stage.bin with 1 leaf, 3 vertices, 1 triangle, 2 textures, 1 camera,
+/// 1 group, 1 waypoint and 1 song with 2 notes and 1 beat.
+fn make_stage() -> Vec<u8> {
+    let d = Vec.new<u8>()
+    // header (20)
+    w32(mut d, MAGIC)
+    w32(mut d, VERSION)
+    w32(mut d, 1u32)
+    w32(mut d, 1u32)
+    w32(mut d, 1588u32) // songs_at
+    // venue (64) at 20
+    w32(mut d, 0xaaaabbbbu32)
+    w32(mut d, 84u32)    // leaves_at
+    w32(mut d, 1u32)
+    w32(mut d, 132u32)   // vertices_at
+    w32(mut d, 3u32)
+    w32(mut d, 204u32)   // triangles_at
+    w32(mut d, 1u32)
+    w32(mut d, 212u32)   // textures_at
+    w32(mut d, 2u32)
+    w32(mut d, 1276u32)  // cameras_at
+    w32(mut d, 1u32)
+    w32(mut d, 1548u32)  // groups_at
+    w32(mut d, 1u32)
+    w32(mut d, 1556u32)  // waypoints_at
+    w32(mut d, 1u32)
+    w32(mut d, 0u32)
+    // leaf (48) at 84
+    wf32(mut d, 1.0f32); wf32(mut d, 2.0f32); wf32(mut d, 3.0f32); wf32(mut d, 10.0f32)
+    w32(mut d, 0u32); w32(mut d, 3u32); w32(mut d, 0u32); w32(mut d, 1u32)
+    w32(mut d, 0u32); w32(mut d, DYNAMIC); w32(mut d, 0x11223344u32); w32(mut d, 0x00050109u32)
+    // vertices (3 * 24) at 132
+    for i in 0u32..3u32 {
+        wf32(mut d, i.to_f32() + 1.0f32); wf32(mut d, 2.5f32); wf32(mut d, 3.5f32)
+        wf32(mut d, 0.25f32); wf32(mut d, 0.75f32)
+        w8(mut d, 10u32 + i); w8(mut d, 20u32 + i); w8(mut d, 30u32 + i); w8(mut d, 40u32 + i)
+    }
+    // triangle (8) at 204
+    w16(mut d, 0u32); w16(mut d, 1u32); w16(mut d, 2u32); w16(mut d, 0u32)
+    // texture table (2 * 16) at 212
+    w32(mut d, 1268u32); w32(mut d, 244u32); w16(mut d, 2u32); w16(mut d, 2u32); w32(mut d, 1u32)
+    w32(mut d, 1272u32); w32(mut d, NONE); w16(mut d, 1u32); w16(mut d, 1u32)
+    w32(mut d, TEX_DIRECT | 1u32)
+    // palette at 244 (1024 bytes)
+    for i in 0u32..256u32 {
+        if i == 0u32 { w8(mut d, 10u32); w8(mut d, 20u32); w8(mut d, 30u32); w8(mut d, 40u32) }
+        else if i == 1u32 { w8(mut d, 1u32); w8(mut d, 2u32); w8(mut d, 3u32); w8(mut d, 4u32) }
+        else if i == 2u32 { w8(mut d, 5u32); w8(mut d, 6u32); w8(mut d, 7u32); w8(mut d, 8u32) }
+        else { w32(mut d, 0u32) }
+    }
+    // texture 0 pixels at 1268 (2x2 indices: 0,1 / 2,0)
+    w8(mut d, 0u32); w8(mut d, 1u32); w8(mut d, 2u32); w8(mut d, 0u32)
+    // texture 1 direct RGBA at 1272
+    w32(mut d, 0x44332211u32)
+    // camera (272) at 1276
+    w32(mut d, TYPE_MID)
+    w32(mut d, 0x12345678u32)
+    w32(mut d, CAM_USE_HANDCAM)
+    w32(mut d, 1u32 | (3u32 << 8u32))
+    for i in 0u32..8u32 {
+        if i == 0u32 { wf32(mut d, 50.0f32) }
+        else if i == 7u32 { wf32(mut d, 77.5f32) }
+        else { wf32(mut d, 0.0f32) }
+    }
+    // key: 10 floats + 4 u32
+    wf32(mut d, 1.5f32); wf32(mut d, 2.5f32); wf32(mut d, 3.5f32)
+    wf32(mut d, 0.1f32); wf32(mut d, 0.2f32); wf32(mut d, 0.3f32); wf32(mut d, 0.9f32)
+    wf32(mut d, 54.0f32); wf32(mut d, -0.25f32); wf32(mut d, 0.5f32)
+    w32(mut d, TARGET_GUITARIST); w32(mut d, BONE_GUITAR_NECK)
+    w32(mut d, TARGET_VOCALIST); w32(mut d, BONE_CHEST)
+    // 3 unused keys (56 bytes each = 168)
+    for i in 0u64..168u64 { w8(mut d, 0u32) }
+    // group at 1548
+    w32(mut d, 0u32); w32(mut d, 1u32)
+    // waypoint (32) at 1556
+    w32(mut d, 0x55667788u32)
+    wf32(mut d, 7.0f32); wf32(mut d, 8.0f32); wf32(mut d, 9.0f32)
+    wf32(mut d, 0.0f32); wf32(mut d, 1.5f32); wf32(mut d, 0.0f32)
+    w32(mut d, 0u32)
+    // song table (24) at 1588
+    w32(mut d, 0x99aabbccu32); w32(mut d, 1612u32); w32(mut d, 2u32)
+    w32(mut d, 1636u32); w32(mut d, 1u32); w32(mut d, 0u32)
+    // notes (2 * 12) at 1612
+    wi32(mut d, 1000i32); wi32(mut d, 79i32); wi32(mut d, 250i32)
+    wi32(mut d, 2000i32); wi32(mut d, 77i32); wi32(mut d, 0i32)
+    // beat (4) at 1636
+    wi32(mut d, 500i32)
+    d
+}
+
+fn truncate(d: [u8], n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0u64..n { if i < d.len() { out.push(d[i]) } }
+    out
+}
+
+fn close(a: f32, b: f32) -> bool { a - b < 0.001f32 && b - a < 0.001f32 }
+
+test "reads the stage.bin layout" {
+    let d = make_stage()
+    assert valid(d)
+    assert venue_count(d) == 1u32 && song_count(d) == 1u32
+    let v = venue(d, 0u32)
+    assert v.found && v.key == 0xaaaabbbbu32 && v.leaf_count == 1u32
+    assert v.vertex_count == 3u32 && v.triangle_count == 1u32
+    assert v.texture_count == 2u32
+    let l = leaf(d, 0u32, 0u32)
+    assert l.found && close(l.sphere_r, 10.0f32) && l.vertex_count == 3u32
+    assert l.texture == 0u32 && l.flags == DYNAMIC && l.name == 0x11223344u32
+    assert l.vertex_start == 0u32 && l.triangle_start == 0u32
+    let p = vertex(d, 0u32, 1u32)
+    assert p.found && close(p.x, 2.0f32) && close(p.y, 2.5f32) && close(p.v, 0.75f32)
+    assert p.r == 11u32 && p.g == 21u32 && p.b == 31u32 && p.a == 41u32
+    let t = triangle(d, 0u32, 0u32)
+    assert t.found && t.a == 0u32 && t.b == 1u32 && t.c == 2u32
+    let tx = texture(d, 0u32, 0u32)
+    assert tx.found && tx.width == 2u32 && tx.height == 2u32
+    assert !texture_direct(tx) && texture_levels(tx) == 1u32
+    assert texel(d, 0u32, 0u32, 0u32, 0u32, 0u32) == 0x281e140au32
+    assert texel(d, 0u32, 0u32, 0u32, 1u32, 0u32) == 0x04030201u32
+    assert texel(d, 0u32, 0u32, 0u32, 0u32, 1u32) == 0x08070605u32
+    let direct = texture(d, 0u32, 1u32)
+    assert direct.found && texture_direct(direct) && direct.palette_at == NONE
+    assert texel(d, 0u32, 1u32, 0u32, 0u32, 0u32) == 0x44332211u32
+    assert texel(d, 0u32, 0u32, 0u32, 9u32, 0u32) == 0u32
+}
+
+test "reads cameras, groups, waypoints and songs" {
+    let d = make_stage()
+    let c = camera(d, 0u32, 0u32)
+    assert c.found && c.kind == TYPE_MID && c.control == 0x12345678u32
+    assert c.flags == CAM_USE_HANDCAM && c.key_count == 1u32 && c.key_flags == 3u32
+    assert close(c.orbit_angle, 50.0f32) && close(c.gpu, 77.5f32)
+    let k = camera_key(d, 0u32, 0u32, 0u32)
+    assert k.found && close(k.pos_x, 1.5f32) && close(k.pos_z, 3.5f32)
+    assert close(k.quat_w, 0.9f32) && close(k.fov, 54.0f32)
+    assert close(k.offset_x, -0.25f32) && close(k.offset_y, 0.5f32)
+    assert k.lockto == TARGET_GUITARIST && k.locktobone == BONE_GUITAR_NECK
+    assert k.lookat == TARGET_VOCALIST && k.lookatbone == BONE_CHEST
+    assert k.flags == (KEY_LOOKAT | KEY_OFFSET)
+    assert !camera_key(d, 0u32, 0u32, 1u32).found
+    let g = group(d, 0u32, 0u32)
+    assert g.found && g.first == 0u32 && g.count == 1u32
+    let w = waypoint(d, 0u32, 0u32)
+    assert w.found && w.key == 0x55667788u32 && close(w.y, 8.0f32) && close(w.angle_y, 1.5f32)
+    let s = song(d, 0u32)
+    assert s.found && s.key == 0x99aabbccu32 && s.notes_count == 2u32 && s.beats_count == 1u32
+    assert find_song(d, 0x99aabbccu32) == 0u32 && find_song(d, 1u32) == NONE
+    let n0 = note(d, 0u32, 0u32)
+    let n1 = note(d, 0u32, 1u32)
+    assert n0.found && n0.time == 1000i32 && n0.note == 79i32 && n0.length == 250i32
+    assert n1.found && n1.time == 2000i32 && n1.note == 77i32 && n1.length == 0i32
+    assert beat(d, 0u32, 0u32) == 500i32
+}
+
+test "bounds checks return defaults on bad data" {
+    let d = make_stage()
+    let short = truncate(d, 50u64)
+    assert !valid(short)
+    assert venue_count(short) == 0u32
+    assert !venue(short, 0u32).found
+    assert !leaf(d, 0u32, 1u32).found
+    assert !vertex(d, 0u32, 3u32).found
+    assert !triangle(d, 0u32, 1u32).found
+    assert !texture(d, 0u32, 2u32).found
+    assert texel(d, 0u32, 0u32, 0u32, 0u32, 0u32) != 0u32
+    assert !group(d, 0u32, 1u32).found
+    assert !waypoint(d, 0u32, 1u32).found
+    assert !song(d, 1u32).found
+    assert !note(d, 0u32, 2u32).found
+    assert beat(d, 0u32, 1u32) == 0i32
+    assert !camera_key(d, 0u32, 0u32, 1u32).found
+    assert !camera(d, 0u32, 1u32).found
+}

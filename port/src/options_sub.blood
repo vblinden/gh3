@@ -1,0 +1,492 @@
+namespace gh3.qb
+
+// The options category sub-screens: the disc's
+// create_audio_settings_menu, create_video_settings_menu,
+// create_controller_settings_menu, create_data_settings_menu and
+// create_cheats_menu run in MenuState.sub_vm. The scripts build and handle every row themselves; this
+// file adds what the unported CBaseMenu/flow-manager piece did: entering from
+// the options menu, moving focus between the menu's focusable children,
+// launching pad handlers, calling the script by name when its handlers were
+// replaced, and mapping the few actions that would need the flow manager to a
+// hint. docs/OPTIONS.md lists what is wired and what is still missing.
+
+/// Enter sub-screen `kind` in MenuState.sub_vm. User option tags are copied
+/// from the main menu VM before the create script runs, because global tags
+/// live in each Vm. Returns false if the script stops.
+pub fn menu_enter_sub(mut s: MenuState, blob: [u8], art: [u8], kind: u32) -> bool {
+    if !s.built || s.vm.error != OK || kind == SUB_NONE { return false }
+    if kind == SUB_ROCKERS { return rockers_enter(mut s, blob, art) }
+    // Keep what the old sub-screen changed (a band name written by
+    // confirm_band_name, a deleted band, a purchase) before rebuilding the
+    // VM: the per-frame sync runs before input, not between an input step and
+    // the rebuild it returns.
+    if s.sub_built && s.sub_vm.error == OK {
+        copy_tag_store(mut s.vm, s.sub_vm)
+        if s.sub_kind == SUB_CHEATS { sync_cheat_globals(mut s.vm, s.sub_vm) }
+    }
+    s.sub_built = false
+    gh3.qb.init(mut s.sub_vm, blob)
+    if s.sub_vm.error != OK { return false }
+    if kind == SUB_STORE {
+        store_ensure_tags(mut s)
+        s.sub_vm.store_shift = true
+    }
+    copy_tag_store(mut s.sub_vm, s.vm)
+    if kind == SUB_CHEATS { sync_cheat_globals(mut s.sub_vm, s.vm) }
+    gh3.menuscript.add_textures(mut s.sub_vm, art)
+    gh3.qb.add_element(mut s.sub_vm, gh3.qb.qbkey("root_window"))
+    let ck = gh3.qb.qbkey("current_band")
+    let _ = gh3.qb.set_global(mut s.sub_vm, ck, gh3.qb.int(s.band.to_i32()))
+    let _ = gh3.qb.set_global(mut s.vm, ck, gh3.qb.int(s.band.to_i32()))
+    if kind == SUB_CHOOSE_BAND || kind == SUB_MANAGE_BAND || kind == SUB_ENTER_BAND_NAME {
+        // options_select_manage_band sets options_for_manage_band = 1 for
+        // MANAGE BAND; create_options_menu starts it at 0, which the store
+        // picker uses (confirm_band_name branches on it).
+        let for_store = s.band_mode == BAND_MODE_STORE
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("options_for_manage_band"),
+            gh3.qb.int(if for_store { 0i32 } else { 1i32 }))
+        // The port navigates with menu_step_sub; the scripts' own flow-manager
+        // calls stop at its menu_flow_locked check.
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("menu_flow_locked"), gh3.qb.int(1i32))
+    }
+    if kind == SUB_CONFIRM_DELETE || kind == SUB_CREDITS {
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("menu_flow_locked"), gh3.qb.int(1i32))
+    }
+    if kind == SUB_STORE {
+        let from_career = s.store_from_career
+        s.store_from_picker = s.band_mode == BAND_MODE_STORE
+        // The 3D scene is drawn by gh3.storedraw from band.bin and the script
+        // state below (docs/STORE3D.md); these flags keep the unported
+        // zone/viewport/camera helper scripts on create_store_menu's early exits.
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("isMenuMusicOn"), gh3.qb.int(1i32))
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("store_view_cam_created"), gh3.qb.int(1i32))
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("store_view_cam_created1"), gh3.qb.int(1i32))
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("options_for_manage_band"), gh3.qb.int(0i32))
+        // options_menu_flow set_store_came_from_options sets game_mode
+        // p1_career and calls progression_pop_current before store_fs runs;
+        // the career hub's select_the_store (set_store_came_from_p1_career)
+        // keeps the active band and difficulty and sets store_came_from.
+        let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("game_mode"), gh3.qb.name(gh3.qb.qbkey("p1_career")))
+        if from_career {
+            let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("current_difficulty"),
+                diff_value(s.career.difficulty))
+            let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("current_difficulty2"),
+                diff_value(s.career.difficulty))
+            gh3.qb.spawn(mut s.sub_vm, blob, gh3.qb.qbkey("set_store_came_from_p1_career"))
+        } else {
+            let _ = gh3.qb.set_global(mut s.sub_vm, gh3.qb.qbkey("store_came_from"), gh3.qb.name(gh3.qb.qbkey("options")))
+        }
+        gh3.qb.spawn(mut s.sub_vm, blob, gh3.qb.qbkey("progression_pop_current"))
+        if s.sub_vm.error != OK { return false }
+        s.store_screen = STORE_HUB
+        s.sub_focus = 0u32
+    }
+    let script = sub_create_script(kind)
+    if script.len() == 0u64 { return false }
+    gh3.qb.spawn(mut s.sub_vm, blob, gh3.qb.qbkey(script))
+    if s.sub_vm.error != OK { return false }
+    s.sub_kind = kind
+    s.sub_built = true
+    s.sub = MENU_OPTION_SUB
+    s.sub_focus = 0u32
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    // new_menu launches focus before the rows exist; lay the rows out and run
+    // focus again now that the menu has its children (the original queue
+    // delivered both later). Enter band name has no menu; it launches its
+    // own focus on ebn_marker from the script.
+    let menu = gh3.qb.qbkey(sub_menu_id(kind))
+    if kind == SUB_CONTROLLER {
+        // create_controller_settings_menu marks Calibrate Whammy not focusable
+        // when IsGuitarController($primary_controller) is false. Standard
+        // pads/keyboards report false (only a guitar-identified pad or
+        // controller >= 2 reports true), yet the port's GuitarGetAnalogueInfo
+        // maps every pad's axes, so keep the row focusable and give it the
+        // normal unfocused colour. docs/OPTIONS.md notes this.
+        let wr = gh3.qb.qbkey("cs_calibrate_whammy_menu_item")
+        if gh3.qb.element_exists(s.sub_vm, wr) {
+            gh3.qb.set_focusable(mut s.sub_vm, wr, true)
+            gh3.qb.arg(mut s.sub_vm, gh3.qb.qbkey("id"), gh3.qb.name(wr))
+            gh3.qb.spawn(mut s.sub_vm, blob, gh3.qb.qbkey("retail_menu_unfocus"))
+        }
+    }
+    if kind == SUB_STORE { gh3.qb.store_layout_hub(mut s.sub_vm) }
+    else if kind != SUB_ENTER_BAND_NAME && kind != SUB_CREDITS { gh3.qb.layout_menu(mut s.sub_vm, menu) }
+    if kind != SUB_ENTER_BAND_NAME && kind != SUB_CREDITS {
+        menu_launch_event(mut s.sub_vm, blob, "focus", menu)
+    }
+    if s.sub_vm.error != OK {
+        s.sub_built = false
+        s.sub_kind = SUB_NONE
+        return false
+    }
+    copy_tag_store(mut s.vm, s.sub_vm)
+    if kind == SUB_CHEATS { sync_cheat_globals(mut s.vm, s.sub_vm) }
+    true
+}
+
+/// Leave the sub-screen without touching options_vm (its focus and highlight
+/// stay intact) and carry changed script tags back to the main menu VM.
+pub fn menu_exit_sub(mut s: MenuState) {
+    if s.sub_built {
+        copy_tag_store(mut s.vm, s.sub_vm)
+        if s.sub_kind == SUB_CHEATS { sync_cheat_globals(mut s.vm, s.sub_vm) }
+    }
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.calib_return = SUB_NONE
+    s.sub_focus = 0u32
+    s.sub = MENU_OPTIONS
+    s.band_mode = BAND_MODE_MANAGE
+    s.store_from_picker = false
+    s.store_from_career = false
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    s.cheats = cheat_state(s.vm)
+}
+
+/// Copy the script global tag store from one VM to another so settings the
+/// sub-screens change (volumes, toggles) survive leaving and rebuilding.
+pub fn menu_sync_sub_tags(mut s: MenuState) {
+    if s.sub_built && s.sub_vm.error == OK {
+        copy_tag_store(mut s.vm, s.sub_vm)
+        if s.sub_kind == SUB_CHEATS { sync_cheat_globals(mut s.vm, s.sub_vm) }
+    }
+    s.cheats = cheat_state(s.vm)
+}
+
+/// Copy the global tags between VMs. Run-time string values (the band name
+/// typed on the screen keyboard is an RSTRING in the tag store) name a slot
+/// of the source VM's string table, so they are interned again in `dst`.
+fn copy_tag_store(mut dst: Vm, src: Vm) {
+    dst.tag_count = src.tag_count
+    for i in 0u32..src.tag_count {
+        let t = src.global_tags[i.to_u64()]
+        let v = if t.value.kind == RSTRING {
+            let tmp: [u8; 128] = [0u8; 128]
+            let n = if t.value.b > RSTRING_SLOT { RSTRING_SLOT } else { t.value.b }
+            for k in 0u32..n {
+                tmp[k.to_u64()] = src.rstr_buf[(t.value.a * RSTRING_SLOT + k).to_u64()]
+            }
+            gh3.qb.alloc_rstring(mut dst, tmp[0u64..n.to_u64()], n)
+        } else { t.value }
+        dst.global_tags[i.to_u64()] = GlobalTag { section: t.section, key: t.key, value: v }
+    }
+}
+
+/// The cheats screen keeps its ON/OFF flags and the tuning globals its
+/// pad_choose handlers change in script globals, not tags. The original's
+/// script globals are process-wide; carry these across the per-VM split the
+/// same way the tag store is carried, so a toggle survives Back and re-entry.
+fn copy_global(mut dst: Vm, src: Vm, key: u32) {
+    let v = gh3.qb.global_value(src, key)
+    if v.kind != 0u32 { let _ = gh3.qb.set_global(mut dst, key, v) }
+}
+
+fn sync_cheat_globals(mut dst: Vm, src: Vm) {
+    copy_global(mut dst, src, qbkey("Cheat_AirGuitar"))
+    copy_global(mut dst, src, qbkey("cheat_performancemode"))
+    copy_global(mut dst, src, qbkey("Cheat_Hyperspeed"))
+    copy_global(mut dst, src, qbkey("cheat_nofail"))
+    copy_global(mut dst, src, qbkey("cheat_easyexpert"))
+    copy_global(mut dst, src, qbkey("Cheat_PrecisionMode"))
+    copy_global(mut dst, src, qbkey("Cheat_LargeGems"))
+    copy_global(mut dst, src, qbkey("check_time_early"))
+    copy_global(mut dst, src, qbkey("check_time_late"))
+    copy_global(mut dst, src, qbkey("gem_start_scale1"))
+    copy_global(mut dst, src, qbkey("gem_start_scale2"))
+    copy_global(mut dst, src, qbkey("gem_end_scale1"))
+    copy_global(mut dst, src, qbkey("gem_end_scale2"))
+    copy_global(mut dst, src, qbkey("whammy_top_width1"))
+    copy_global(mut dst, src, qbkey("whammy_top_width2"))
+}
+
+/// Which sub-screen an options row opens, or SUB_NONE for the categories
+/// that are still hints (options_menu_flow.qb.q actions, option order from
+/// create_options_menu).
+pub fn option_sub_kind(index: u32) -> u32 {
+    if index == 0u32 { SUB_AUDIO }
+    else if index == 1u32 { SUB_VIDEO }
+    else if index == 2u32 { SUB_CONTROLLER }
+    else if index == 3u32 { SUB_CHOOSE_BAND }
+    else if index == 4u32 { SUB_DATA }
+    else if index == 5u32 { SUB_VIDEOS }
+    else if index == 6u32 { SUB_STORE }
+    else if index == 7u32 { SUB_ROCKERS }
+    else if index == 8u32 { SUB_CHEATS }
+    else { SUB_NONE }
+}
+
+fn sub_create_script(kind: u32) -> str {
+    if kind == SUB_AUDIO { "create_audio_settings_menu" }
+    else if kind == SUB_VIDEO { "create_video_settings_menu" }
+    else if kind == SUB_CONTROLLER { "create_controller_settings_menu" }
+    else if kind == SUB_DATA { "create_data_settings_menu" }
+    else if kind == SUB_VIDEOS { "create_bonus_videos_menu" }
+    else if kind == SUB_CHEATS { "create_cheats_menu" }
+    else if kind == SUB_CHOOSE_BAND { "create_choose_band_menu" }
+    else if kind == SUB_MANAGE_BAND { "create_manage_band_menu" }
+    else if kind == SUB_ENTER_BAND_NAME { "create_enter_band_name_menu" }
+    else if kind == SUB_CONFIRM_DELETE { "create_confirm_band_delete_menu" }
+    else if kind == SUB_STORE { "create_store_menu" }
+    else if kind == SUB_CREDITS { "create_credits_menu" }
+    else { "" }
+}
+
+fn sub_menu_id(kind: u32) -> str {
+    if kind == SUB_AUDIO { "as_vmenu" }
+    else if kind == SUB_VIDEO { "vs_vmenu" }
+    else if kind == SUB_CONTROLLER { "cs_vmenu" }
+    else if kind == SUB_DATA { "cds_vmenu" }
+    else if kind == SUB_VIDEOS { "mbv_vmenu" }
+    else if kind == SUB_CHEATS { "cheats_vmenu" }
+    else if kind == SUB_CHOOSE_BAND { "vmenu_choose_band" }
+    else if kind == SUB_MANAGE_BAND { "mb_vmenu" }
+    else if kind == SUB_CONFIRM_DELETE { "cbd_warning_vmenu" }
+    else if kind == SUB_STORE { "ms_vmenu" }
+    else if kind == SUB_CALIB_LAG { "cl_vmenu" }
+    else if kind == SUB_CREDITS { "mc_vmenu" }
+    else { "" }
+}
+
+/// Direct focusable children of `menu` in creation order; returns the count
+/// and puts the element ids in `out`.
+fn focus_children(vm: Vm, menu: u32, mut out: [u32; 32]) -> u32 {
+    let n = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == menu && !e.hidden {
+            let f = gh3.qb.focusable(vm, e.id)
+            if f {
+                if n < 32u32 { out[n.to_u64()] = e.id }
+                n += 1u32
+            }
+        }
+    }
+    n
+}
+
+fn sub_focus_id(s: MenuState) -> u32 {
+    let list: [u32; 32] = [0u32; 32]
+    let n = focus_children(s.sub_vm, gh3.qb.qbkey(sub_menu_id(s.sub_kind)), mut list)
+    if n == 0u32 || s.sub_focus >= n { return 0u32 }
+    list[s.sub_focus.to_u64()]
+}
+
+fn sub_hint(mut s: MenuState) {
+    s.hint_item = 1u32
+    s.hint_ms = HINT_MS
+}
+
+fn audio_locked(vm: Vm) -> bool {
+    number(gh3.qb.global_value(vm, gh3.qb.qbkey("audio_settings_locked"))) != 0.0
+}
+
+fn element_text_is(vm: Vm, blob: [u8], id: u32, text: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    if e.kind != KIND_TEXT || e.text_len == 0u32 { return false }
+    let t = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = text
+    if t.len() != want.len() { return false }
+    for i in 0u64..t.len() {
+        if t[i] != want[i] { return false }
+    }
+    true
+}
+
+fn child_id(vm: Vm, parent: u32, want: u32) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && e.id == want { return true }
+    }
+    false
+}
+
+/// Move focus among the vmenu's direct focusable children (wrapping, as the
+/// un-no_wrap new_menu menus do): launch unfocus on the old row and focus on
+/// the new one so the script's own handlers move colours/highlights.
+fn sub_move_focus(mut s: MenuState, blob: [u8], up: bool) -> u32 {
+    let list: [u32; 32] = [0u32; 32]
+    let n = focus_children(s.sub_vm, gh3.qb.qbkey(sub_menu_id(s.sub_kind)), mut list)
+    if n == 0u32 { return SUB_STEP_NONE }
+    let old = s.sub_focus
+    let target = if up { if old == 0u32 { n - 1u32 } else { old - 1u32 } }
+        else { (old + 1u32) % n }
+    if target == old { return SUB_STEP_NONE }
+    let old_id = if old < n { list[old.to_u64()] } else { 0u32 }
+    if old_id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "unfocus", old_id) }
+    let new_id = list[target.to_u64()]
+    if new_id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "focus", new_id) }
+    s.sub_focus = target
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    SUB_STEP_MOVE
+}
+
+/// Handle one input edge on the open sub-screen. Returns SUB_STEP_BACK when
+/// Back leaves the sub-screen (the caller shows the options menu again),
+/// SUB_STEP_ACCEPT after an action, SUB_STEP_MOVE after a focus move.
+pub fn menu_step_sub(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !s.built || !s.sub_built || s.sub != MENU_OPTION_SUB || s.sub_vm.error != OK { return SUB_STEP_NONE }
+    if s.sub_kind >= SUB_CALIB_LAG && s.sub_kind <= SUB_CALIB_STAR { return calib_step(mut s, blob, press) }
+    if s.sub_kind == SUB_CHEATS && cheats_zoom_active(s.sub_vm) { return cheats_step_zoom(mut s, blob, press) }
+    if s.sub_kind == SUB_VIDEOS { return video_step(mut s, blob, press) }
+    if s.sub_kind == SUB_CREDITS {
+        if (press & INPUT_BACK) != 0u32 { return SUB_STEP_BACK_CREDITS }
+        // scrolling_list_add_item destroys credits_list_container at endoflist
+        // and calls the flow manager, which is locked here as in other subs.
+        if !gh3.qb.element_exists(s.sub_vm, qbkey("credits_list_container")) {
+            return SUB_STEP_BACK_CREDITS
+        }
+        return SUB_STEP_NONE
+    }
+    if s.sub_kind == SUB_ROCKERS {
+        if (press & INPUT_BACK) != 0u32 { return SUB_STEP_BACK }
+        return SUB_STEP_NONE
+    }
+    if s.sub_kind == SUB_ENTER_BAND_NAME { return band_enter_name_step(mut s, blob, press) }
+    if s.sub_kind == SUB_CONFIRM_DELETE { return band_delete_step(mut s, blob, press) }
+    if s.sub_kind == SUB_STORE { return menu_step_store(mut s, blob, press) }
+    if (press & INPUT_BACK) != 0u32 {
+        if s.sub_kind == SUB_AUDIO && audio_locked(s.sub_vm) {
+            // menu_audio_settings_press_back: unfocus, refocus the menu,
+            // remove the highlight and clear audio_settings_locked.
+            let row = sub_focus_id(s)
+            if row != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", row) }
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_NONE
+        }
+        if s.sub_kind == SUB_MANAGE_BAND { return SUB_STEP_BACK_CHOOSE }
+        return SUB_STEP_BACK
+    }
+    if (press & INPUT_UP) != 0u32 {
+        if s.sub_kind == SUB_AUDIO && audio_locked(s.sub_vm) {
+            let row = sub_focus_id(s)
+            if row != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", row) }
+            return SUB_STEP_NONE
+        }
+        return sub_move_focus(mut s, blob, true)
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        if s.sub_kind == SUB_AUDIO && audio_locked(s.sub_vm) {
+            let row = sub_focus_id(s)
+            if row != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", row) }
+            return SUB_STEP_NONE
+        }
+        return sub_move_focus(mut s, blob, false)
+    }
+    if s.sub_kind == SUB_CONTROLLER && (press & INPUT_RIGHT) != 0u32 {
+        let row = sub_focus_id(s)
+        if row == qbkey("cs_calibrate_whammy_menu_item") {
+            // The disc's controller menu has no star-power row although the
+            // flow action and handler exist; Right opens it from that row.
+            if calib_open(mut s, blob, SUB_CONTROLLER, SUB_CALIB_STAR) { return SUB_STEP_ACCEPT }
+        }
+        return SUB_STEP_NONE
+    }
+    if !accept_pressed(press) { return SUB_STEP_NONE }
+    return sub_accept(mut s, blob)
+}
+
+fn sub_accept(mut s: MenuState, blob: [u8]) -> u32 {
+    let id = sub_focus_id(s)
+    if id == 0u32 { return SUB_STEP_NONE }
+    if s.sub_kind == SUB_CHOOSE_BAND { return band_choose_accept(mut s) }
+    if s.sub_kind == SUB_MANAGE_BAND { return band_manage_accept(mut s) }
+    if s.sub_kind == SUB_AUDIO {
+        if id == qbkey("as_band") || id == qbkey("as_guitar") || id == qbkey("as_sfx") {
+            if audio_locked(s.sub_vm) { return SUB_STEP_NONE }
+            // menu_audio_settings_lock_selection: waits one game frame, then
+            // focuses the row with pad_up/pad_down handlers and locks.
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_ACCEPT
+        }
+        if id == qbkey("as_stereo") {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_ACCEPT
+        }
+        return SUB_STEP_NONE
+    }
+    if s.sub_kind == SUB_VIDEO {
+        if element_text_is(s.sub_vm, blob, id, "Widescreen") {
+            // menu_video_settings_select_widescreen: flips the tag, check
+            // texture and SetScreen state.
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_ACCEPT
+        }
+        if element_text_is(s.sub_vm, blob, id, "Calibrate Lag") {
+            if calib_open(mut s, blob, SUB_VIDEO, SUB_CALIB_LAG) { return SUB_STEP_ACCEPT }
+            return SUB_STEP_NONE
+        }
+        // Progressive Scan is not created on PAL.
+        sub_hint(mut s)
+        return SUB_STEP_ACCEPT
+    }
+    if s.sub_kind == SUB_CONTROLLER {
+        if id == qbkey("lefty_flip_p1_se") || id == qbkey("lefty_flip_p2_se") {
+            // controller_settings_menu_choose_lefty_flip_p1/p2: flips the
+            // user_options tag, check texture and p1 pad inversion.
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_ACCEPT
+        }
+        if id == qbkey("cs_calibrate_whammy_menu_item") {
+            if calib_open(mut s, blob, SUB_CONTROLLER, SUB_CALIB_WHAMMY) { return SUB_STEP_ACCEPT }
+            return SUB_STEP_NONE
+        }
+        sub_hint(mut s)
+        return SUB_STEP_ACCEPT
+    }
+    if s.sub_kind == SUB_DATA {
+        if child_id(s.sub_vm, id, qbkey("ds_autosave")) {
+            // menu_data_settings_toggle_autosave: flips autosave, morphs the
+            // check mark and writes the user_options tag.
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_ACCEPT
+        }
+        // SAVE GAME / LOAD GAME go to the memcard flow through the flow
+        // manager, which is not ported.
+        sub_hint(mut s)
+        return SUB_STEP_ACCEPT
+    }
+    if s.sub_kind == SUB_CHEATS {
+        if id == qbkey("Cheat_EnterCheat_Text") {
+            // enter_new_cheat -> options_enter_new_cheat_fs -> cheats_zoomin_guitar
+            if cheats_enter_zoom(mut s, blob) { return SUB_STEP_ACCEPT }
+            return SUB_STEP_NONE
+        }
+        if cheat_row(id) {
+            // toggle_cheat / toggle_hyperspeed: run the disc's own pad_choose
+            // handler. It changes the cheat's script global, the row text and
+            // the tune globals; a locked row only rewrites 'locked'. The
+            // handler also calls show_cheat_warning, whose bare names resolve
+            // to the cheat globals through Script::Resolve, showing the warning
+            // pill when No Fail or Easy Expert is ON.
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_ACCEPT
+        }
+        return SUB_STEP_NONE
+    }
+    SUB_STEP_NONE
+}
+
+/// The seven cheat rows create_cheats_menu gives a pad_choose toggle handler.
+fn cheat_row(id: u32) -> bool {
+    id == qbkey("Cheat_NoFail_Text") || id == qbkey("Cheat_AirGuitar_Text") ||
+        id == qbkey("Cheat_Hyperspeed_Text") || id == qbkey("Cheat_PerformanceMode_Text") ||
+        id == qbkey("Cheat_EasyExpert_Text") || id == qbkey("Cheat_PrecisionMode_Text") ||
+        id == qbkey("Cheat_LargeGems_Text")
+}

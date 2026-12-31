@@ -1,0 +1,139 @@
+namespace gh3.raster
+
+// Benchmarks: `blood bench -k raster` from port/. One step is one frame's work
+// on one thread at 960x540. Results: docs/RASTER.md.
+
+/// A 256x256 checker with a gradient, as RGBA texels.
+priv fn checker() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(262144u64)
+    for y in 0u32..256u32 {
+        for x in 0u32..256u32 {
+            let dark = (((x >> 4u32) + (y >> 4u32)) & 1u32) * 96u32
+            out.push_u32_le(rgba(x, y, 200u32 - dark, 255))
+        }
+    }
+    out
+}
+
+/// A screen-filling quad with some perspective.
+priv fn screen_quad() -> [ClipVertex; 4] {
+    [
+        at(960.0, 540.0, 0.0, 0.0, 2.0, 0.0, 0.0, WHITE),
+        at(960.0, 540.0, 960.0, 0.0, 2.0, 4.0, 0.0, WHITE),
+        at(960.0, 540.0, 0.0, 540.0, 1.0, 0.0, 3.0, WHITE),
+        at(960.0, 540.0, 960.0, 540.0, 1.0, 4.0, 3.0, WHITE),
+    ]
+}
+
+/// Right triangles with `leg` pixel legs scattered over the screen at varying
+/// depths and colours.
+priv fn scatter(count: u32, leg: f32) -> Vec<ClipVertex> {
+    let out: Vec<ClipVertex> = Vec.with_capacity(count.to_u64() * 3u64)
+    for i in 0u32..count {
+        let x = ((i * 397u32) % 912u32).to_f32()
+        let y = ((i * 211u32) % 492u32).to_f32()
+        let d = 1.0 + ((i * 17u32) % 101u32).to_f32() / 25.0
+        let c = rgba(64u32 + i % 128u32, 128, 192u32 - i % 128u32, 128)
+        out.push(at(960.0, 540.0, x, y, d, 0.0, 0.0, c))
+        out.push(at(960.0, 540.0, x + leg, y, d + 0.5, 0.25, 0.0, WHITE))
+        out.push(at(960.0, 540.0, x, y + leg, d, 0.0, 0.25, c))
+    }
+    out
+}
+
+priv fn frame(mut b: std.perf.Bencher, flags: u32, quad: bool, count: u32, leg: f32) -> u64 {
+    let data = checker()
+    let tex = if (flags & 0x80000000u32) != 0u32 { untextured() } else { texture_rgba(256, 256, 0) }
+    let s = state()
+    s.flags = flags & 0x7fffffffu32
+    let t = target(960, 540)
+    let fb = words(518400, 0)
+    let z = floats(518400)
+    let q = screen_quad()
+    let tris = scatter(count, leg)
+    let sum = 0u64
+    while b.step() {
+        clear(mut fb, 0xff000000u32)
+        clear_depth(mut z)
+        if quad {
+            let _ = triangle(t, mut fb, mut z, s, tex, data, q[0u64], q[1u64], q[2u64])
+            let _ = triangle(t, mut fb, mut z, s, tex, data, q[1u64], q[3u64], q[2u64])
+        }
+        for i in 0u64..count.to_u64() {
+            let _ = triangle(t, mut fb, mut z, s, tex, data, tris[i * 3u64], tris[i * 3u64 + 1u64], tris[i * 3u64 + 2u64])
+        }
+        sum = sum.wrapping_add(fb[270u64 * 960u64 + 480u64].to_u64())
+    }
+    sum
+}
+
+// "tris": 2000 triangles of 1152 pixels, about 4.4 screens of overdraw.
+// "small": 40000 triangles of 18 pixels. "scene": the quad and the 2000.
+pub fn bench_raster_clear_only(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC, false, 0, 0.0) }
+pub fn bench_raster_quad_flat(mut b: std.perf.Bencher) -> u64 { frame(mut b, 0x80000000u32, true, 0, 0.0) }
+pub fn bench_raster_quad_nearest(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC, true, 0, 0.0) }
+pub fn bench_raster_quad_bilinear(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC | BILINEAR, true, 0, 0.0) }
+pub fn bench_raster_quad_bilinear_alpha(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC | BILINEAR | ALPHA, true, 0, 0.0) }
+pub fn bench_raster_tris_nearest(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC, false, 2000, 48.0) }
+pub fn bench_raster_tris_bilinear(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC | BILINEAR, false, 2000, 48.0) }
+pub fn bench_raster_small_nearest(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC, false, 40000, 6.0) }
+pub fn bench_raster_scene_nearest(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC, true, 2000, 48.0) }
+pub fn bench_raster_scene_bilinear(mut b: std.perf.Bencher) -> u64 { frame(mut b, TCC | BILINEAR, true, 2000, 48.0) }
+
+/// An indexed 256x256 checker with a gradient, as stage.bin stores textures:
+/// 1024-byte palette followed by 8-bit texels.
+priv fn checker_indexed() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1024u64 + 65536u64)
+    for i in 0u32..256u32 {
+        out.push_u32_le(rgba(i, 255u32 - i, (i * 7u32) & 255u32, 255u32))
+    }
+    for y in 0u32..256u32 {
+        for x in 0u32..256u32 {
+            out.push(((x ^ y) & 255u32).to_u8())
+        }
+    }
+    out
+}
+
+/// Screen quad with a vertex colour gradient (not flat white).
+priv fn screen_quad_grad() -> [ClipVertex; 4] {
+    [
+        at(960.0, 540.0, 0.0, 0.0, 2.0, 0.0, 0.0, rgba(20, 40, 60, 128)),
+        at(960.0, 540.0, 960.0, 0.0, 2.0, 4.0, 0.0, rgba(120, 100, 40, 128)),
+        at(960.0, 540.0, 0.0, 540.0, 1.0, 0.0, 3.0, rgba(100, 120, 80, 128)),
+        at(960.0, 540.0, 960.0, 540.0, 1.0, 4.0, 3.0, rgba(128, 128, 128, 128)),
+    ]
+}
+
+priv fn stage_frame(mut b: std.perf.Bencher, flags: u32, grad: bool) -> u64 {
+    let data = checker_indexed()
+    let tex = texture_indexed(256, 256, 1024, 0)
+    let s = state()
+    s.flags = TCC | AFFINE_COLOUR | flags
+    s.aref = 1
+    let t = target(960, 540)
+    let fb = words(518400, 0)
+    let z = floats(518400)
+    let q = if grad {
+        let g = screen_quad_grad()
+        [g[0u64], g[1u64], g[2u64], g[3u64]]
+    } else {
+        let w = screen_quad()
+        [w[0u64], w[1u64], w[2u64], w[3u64]]
+    }
+    let sum = 0u64
+    while b.step() {
+        clear(mut fb, 0xff000000u32)
+        clear_depth(mut z)
+        let _ = triangle(t, mut fb, mut z, s, tex, data, q[0u64], q[1u64], q[2u64])
+        let _ = triangle(t, mut fb, mut z, s, tex, data, q[1u64], q[3u64], q[2u64])
+        sum = sum.wrapping_add(fb[270u64 * 960u64 + 480u64].to_u64())
+    }
+    sum
+}
+
+pub fn bench_raster_stage_white(mut b: std.perf.Bencher) -> u64 { stage_frame(mut b, 0u32, false) }
+pub fn bench_raster_stage_white_atest(mut b: std.perf.Bencher) -> u64 { stage_frame(mut b, ALPHA_TEST, false) }
+pub fn bench_raster_stage_grad(mut b: std.perf.Bencher) -> u64 { stage_frame(mut b, 0u32, true) }
+pub fn bench_raster_stage_grad_atest(mut b: std.perf.Bencher) -> u64 { stage_frame(mut b, ALPHA_TEST, true) }
+pub fn bench_raster_stage_alpha(mut b: std.perf.Bencher) -> u64 { stage_frame(mut b, ALPHA_TEST | NO_ZWRITE | ALPHA, true) }

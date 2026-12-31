@@ -1,0 +1,511 @@
+namespace gh3.qb
+
+// Engine commands the career and reward scripts call (CFUNCS ids 188..204,
+// in the order of tools/build_qb.py CFUNCS). Movie commands share the movie
+// player at ids 151..187; branches kept at ids 100+ are unreachable old
+// placeholders for commands that now route to movie_command. docs/CAREER.md
+// lists what is real state and what is a safe no-op (sound bank/pak manager).
+
+/// CFuncs::ScriptStringLength: the byte length of `string` into `str_len`.
+fn cmd_string_length(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let si = arg_since(vm, base, qbkey("string"))
+    if si == vm.arg_count || !is_text(vm.args[si.to_u64()].value) {
+        fail_with(mut vm, ERR_TYPE, qbkey("string"))
+        return
+    }
+    let v = vm.args[si.to_u64()].value
+    set_param(mut vm, t, d, qbkey("str_len"), int(text_value_len(vm, v).to_i32()))
+    let _ = blob
+}
+
+
+// --- career character/guitar/venue/stats screens' native shell commands ---
+
+/// Find the instrument struct with `desc_id == id` in the `musician_instrument`
+/// array. Returns (found, struct).
+fn instrument_by_id(mut vm: Vm, blob: [u8], id: u32) -> (bool, Value) {
+    let gi = global_index(vm, qbkey("musician_instrument"))
+    if gi == vm.global_count { return (false, Value {}) }
+    let arr = vm.globals[gi.to_u64()].value
+    if arr.kind != ARRAY { return (false, Value {}) }
+    for i in 0u32..arr.b {
+        let e = deref(mut vm, item(vm, blob, arr.a + i).value)
+        let (has, did) = field_of(vm, blob, e, qbkey("desc_id"))
+        if has && did.kind == NAME && did.a == id { return (true, e) }
+    }
+    (false, Value {})
+}
+
+fn value_text_eq(mut vm: Vm, blob: [u8], a: Value, b: Value) -> bool {
+    let n = text_value_len(vm, a)
+    if n != text_value_len(vm, b) { return false }
+    for i in 0u32..n {
+        let x = text_value_byte(vm, blob, a, i)
+        let y = text_value_byte(vm, blob, b, i)
+        if x >= 'a' && x <= 'z' { x -= 32u8 }
+        if y >= 'a' && y <= 'z' { y -= 32u8 }
+        if x != y { return false }
+    }
+    true
+}
+
+fn copy_text_to_rstring(mut vm: Vm, blob: [u8], v: Value) -> Value {
+    let n = text_value_len(vm, v)
+    if n > 64u32 { n = 64u32 }
+    let tmp: [u8; 64] = [0u8; 64]
+    for i in 0u32..n { tmp[i.to_u64()] = text_value_byte(vm, blob, v, i) }
+    alloc_rstring(mut vm, tmp[0u64..n.to_u64()], n)
+}
+
+fn make_array_values(mut vm: Vm, vals: [Value; 128], n: u32) -> bool {
+    if n == 0u32 { return false }
+    if !reserve(mut vm, n) { return false }
+    let at = vm.heap_top
+    for i in 0u32..n { vm.heap[(at + i).to_u64()] = Field { key: 0u32, value: vals[i.to_u64()] } }
+    vm.heap_top = at + n
+    true
+}
+
+/// GuitarFuncs::Scriptselect_guitar_build_brand_array 0x2d4188: unique brand
+/// names of the available instruments (by musician_instrument name), returned
+/// as `gs_available_brands`, and the current player's brand index.
+fn cmd_guitar_brands(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let ni = arg_since(vm, base, qbkey("gs_available_instruments"))
+    if ni == vm.arg_count || vm.args[ni.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, qbkey("gs_available_instruments"))
+        return
+    }
+    let avail = global_value(vm, vm.args[ni.to_u64()].value.a)
+    if avail.kind != ARRAY { fail_with(mut vm, ERR_TYPE, qbkey("gs_available_instruments")); return }
+    let pi = arg_since(vm, base, qbkey("player"))
+    let player = if pi < vm.arg_count && is_number(vm.args[pi.to_u64()].value) {
+        number(vm.args[pi.to_u64()].value).to_i32()
+    } else { 1i32 }
+    let ps = if player == 2i32 { qbkey("player2_status") } else { qbkey("player1_status") }
+    let (has_cur, cur) = field_of(vm, blob, global_value(vm, ps), qbkey("instrument_id"))
+    let cur_id = if has_cur && cur.kind == NAME { cur.a } else { 0u32 }
+    let items: [Value; 128] = [Value {}; 128]
+    let texts: [Value; 128] = [Value {}; 128]
+    let n = 0u32
+    let cur_brand = 0u32
+    for i in 0u32..avail.b {
+        let idv = deref(mut vm, item(vm, blob, avail.a + i).value)
+        if idv.kind != NAME { continue }
+        let (found, instr) = instrument_by_id(mut vm, blob, idv.a)
+        if !found { continue }
+        let (has_name, namev) = field_of(vm, blob, instr, qbkey("name"))
+        if !has_name { continue }
+        let namev = deref(mut vm, namev)
+        let idx = n
+        for j in 0u32..n {
+            if value_text_eq(mut vm, blob, texts[j.to_u64()], namev) { idx = j; break }
+        }
+        if idx == n && n < 128u32 {
+            texts[n.to_u64()] = namev
+            items[n.to_u64()] = copy_text_to_rstring(mut vm, blob, namev)
+            n += 1u32
+        }
+        if cur_id != 0u32 && idv.a == cur_id { cur_brand = idx }
+    }
+    if make_array_values(mut vm, items, n) {
+        set_param(mut vm, t, d, qbkey("gs_available_brands"), Value { kind: ARRAY, a: HEAP + vm.heap_top - n, b: n })
+    } else {
+        set_param(mut vm, t, d, qbkey("gs_available_brands"), Value { kind: ARRAY, a: 0u32, b: 0u32 })
+    }
+    let gkey = if player == 2i32 { qbkey("gs_selected_brand_p2") } else { qbkey("gs_selected_brand_p1") }
+    let _ = set_global(mut vm, gkey, int(cur_brand.cast_signed()))
+}
+
+/// GuitarFuncs::Scriptselect_guitar_build_finish_array 0x2d4538: the available
+/// instruments of `brand` (case-insensitive musician_instrument name), as an
+/// array of desc_id names in `gs_available_finishes`.
+fn cmd_guitar_finishes(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let bi = arg_since(vm, base, qbkey("brand"))
+    let ni = arg_since(vm, base, qbkey("gs_available_instruments"))
+    if bi == vm.arg_count || ni == vm.arg_count || vm.args[ni.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, qbkey("brand"))
+        return
+    }
+    let brand = deref(mut vm, vm.args[bi.to_u64()].value)
+    let avail = global_value(vm, vm.args[ni.to_u64()].value.a)
+    if avail.kind != ARRAY { fail_with(mut vm, ERR_TYPE, qbkey("gs_available_instruments")); return }
+    let items: [Value; 128] = [Value {}; 128]
+    let n = 0u32
+    for i in 0u32..avail.b {
+        let idv = deref(mut vm, item(vm, blob, avail.a + i).value)
+        if idv.kind != NAME { continue }
+        let (found, instr) = instrument_by_id(mut vm, blob, idv.a)
+        if !found { continue }
+        let (has_name, namev) = field_of(vm, blob, instr, qbkey("name"))
+        if !has_name { continue }
+        if value_text_eq(mut vm, blob, deref(mut vm, namev), brand) && n < 128u32 {
+            items[n.to_u64()] = name(idv.a)
+            n += 1u32
+        }
+    }
+    if make_array_values(mut vm, items, n) {
+        set_param(mut vm, t, d, qbkey("gs_available_finishes"), Value { kind: ARRAY, a: HEAP + vm.heap_top - n, b: n })
+    } else {
+        set_param(mut vm, t, d, qbkey("gs_available_finishes"), Value { kind: ARRAY, a: 0u32, b: 0u32 })
+    }
+}
+
+/// GuitarFuncs::Scriptproj_gh3c_build_gs_available_guitar_array_last_loop
+/// 0x2d3b80: map each available instrument desc_id to its index in
+/// `musician_instrument` (the array of integers in `array`).
+fn cmd_guitar_indices(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let ni = arg_since(vm, base, qbkey("guitar_select_available_instruments"))
+    if ni == vm.arg_count || vm.args[ni.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, qbkey("guitar_select_available_instruments"))
+        return
+    }
+    let avail = global_value(vm, vm.args[ni.to_u64()].value.a)
+    if avail.kind != ARRAY { fail_with(mut vm, ERR_TYPE, qbkey("guitar_select_available_instruments")); return }
+    let gi = global_index(vm, qbkey("musician_instrument"))
+    if gi == vm.global_count { fail_with(mut vm, ERR_NO_GLOBAL, qbkey("musician_instrument")); return }
+    let instruments = vm.globals[gi.to_u64()].value
+    if instruments.kind != ARRAY { fail_with(mut vm, ERR_TYPE, qbkey("musician_instrument")); return }
+    let items: [Value; 128] = [Value {}; 128]
+    let n = 0u32
+    for i in 0u32..avail.b {
+        let idv = deref(mut vm, item(vm, blob, avail.a + i).value)
+        if idv.kind != NAME { continue }
+        for j in 0u32..instruments.b {
+            let e = deref(mut vm, item(vm, blob, instruments.a + j).value)
+            let (has, did) = field_of(vm, blob, e, qbkey("desc_id"))
+            if has && did.kind == NAME && did.a == idv.a && n < 128u32 {
+                items[n.to_u64()] = int(j.cast_signed())
+                n += 1u32
+            }
+        }
+    }
+    if make_array_values(mut vm, items, n) {
+        set_param(mut vm, t, d, qbkey("array"), Value { kind: ARRAY, a: HEAP + vm.heap_top - n, b: n })
+    } else {
+        set_param(mut vm, t, d, qbkey("array"), Value { kind: ARRAY, a: 0u32, b: 0u32 })
+    }
+}
+
+/// CFuncs::ScriptOnExitRun: attach the callback script to the calling script
+/// frame (CScript's on-exit slot); `leave` starts it when that script returns.
+/// A `params` struct, if given, is passed to the callback.
+fn cmd_on_exit_run(mut vm: Vm, t: u64, d: u64, base: u32) {
+    let script = 0u32
+    let params = Value {}
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == K_PARAMS && f.value.kind == STRUCT { params = f.value }
+        else if script == 0u32 && f.value.kind == NAME { script = f.value.a }
+    }
+    if script != 0u32 {
+        vm.threads[t].frames[d].on_exit = script
+        vm.threads[t].on_exit_params = params
+    }
+    vm.threads[t].flag = script != 0u32
+}
+
+fn cmd_get_single_tag(mut vm: Vm, t: u64, d: u64, oid: u32, base: u32) {
+    let key = 0u32
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.value.kind == NAME && f.key == 0u32 { key = f.value.a; break }
+    }
+    if key == 0u32 { fail_with(mut vm, ERR_TYPE, qbkey("getsingletag")); return }
+    if oid == 0u32 { fail_with(mut vm, ERR_NO_ELEMENT, 0u32); return }
+    if key == K_ID {
+        set_param(mut vm, t, d, K_ID, name(oid))
+    } else {
+        let v = tag(vm, oid, key)
+        if v.kind == NONE && key == K_ID { set_param(mut vm, t, d, K_ID, name(oid)) }
+        else { set_param(mut vm, t, d, key, v) }
+    }
+}
+
+pub fn career_command(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32, id: u32) {
+    if id == 100u32 {
+        // CFuncs PlayMovie: state only, no PSS movie player. The requested
+        // movie checksum and a count are kept for the host/movie hook.
+        let mi = arg_since(vm, base, qbkey("movie"))
+        let movie = if mi < vm.arg_count { vm.args[mi.to_u64()].value } else { Value {} }
+        let key = if movie.kind == NAME { movie.a } else if is_text(movie) {
+            let n = text_value_len(vm, movie)
+            let tmp: [u8; 128] = [0u8; 128]
+            let m = if n > 128u32 { 128u32 } else { n }
+            for i in 0u32..m { tmp[i.to_u64()] = text_value_byte(vm, blob, movie, i) }
+            extend_crc(0xffffffffu32, tmp[0u64..m.to_u64()])
+        } else { 0u32 }
+        vm.last_movie = key
+        vm.movie_plays += 1u32
+        vm.threads[t].flag = true
+    } else if id == 101u32 {
+        // CFuncs IsMoviePlaying: the player is absent, so nothing plays. This
+        // makes PlayMovieAndWait finish its wait loop immediately.
+        vm.threads[t].flag = false
+    } else if id == 102u32 || id == 103u32 || id == 104u32 {
+        // PauseMovie / KillMovie / ResumeMovie: no player.
+        vm.threads[t].flag = true
+    } else if id == 0u32 {
+        cmd_string_length(mut vm, blob, t, d, base)
+    } else if id == 1u32 {
+        // PermuteArray: the caller frame is this thread's top frame.
+        let ai = arg_since(vm, base, qbkey("array"))
+        let ni = arg_since(vm, base, qbkey("newarrayname"))
+        if ai == vm.arg_count || ni == vm.arg_count || vm.args[ni.to_u64()].value.kind != NAME {
+            fail_with(mut vm, ERR_TYPE, qbkey("newarrayname"))
+            return
+        }
+        let a = deref(mut vm, vm.args[ai.to_u64()].value)
+        if a.kind != ARRAY {
+            fail_with(mut vm, ERR_TYPE, qbkey("array"))
+            return
+        }
+        let n = a.b
+        let name = vm.args[ni.to_u64()].value.a
+        if n == 0u32 {
+            set_param(mut vm, t, d, name, Value { kind: ARRAY, a: 0u32, b: 0u32 })
+            return
+        }
+        if !reserve(mut vm, n * 2u32) { return }
+        let tmp = vm.heap_top
+        let out = tmp + n
+        for i in 0u32..n { vm.heap[(tmp + i).to_u64()] = item(vm, blob, a.a + i) }
+        for i in 0u32..n {
+            let pick = i + rnd(mut vm, false, n - i)
+            let f = vm.heap[(tmp + pick).to_u64()]
+            vm.heap[(tmp + pick).to_u64()] = vm.heap[(tmp + i).to_u64()]
+            vm.heap[(tmp + i).to_u64()] = f
+            vm.heap[(out + i).to_u64()] = f
+        }
+        vm.heap_top = out + n
+        set_param(mut vm, t, d, name, Value { kind: ARRAY, a: HEAP + out, b: n })
+    } else if id == 2u32 {
+        // CFuncs StopSoundsByBuss: no sound bank.
+        vm.threads[t].flag = true
+    } else if id == 3u32 {
+        // CFuncs GameIsPaused.
+        vm.threads[t].flag = vm.paused
+    } else if id == 4u32 {
+        // CFuncs c_PauseGame.
+        vm.paused = true
+        vm.threads[t].flag = true
+    } else if id == 110u32 {
+        // CFuncs GetDisplaySettings: the fields the movie path reads.
+        let wide = number(global_tag(vm, qbkey("user_options"), qbkey("ps2_widescreen"))) != 0.0
+        set_param(mut vm, t, d, qbkey("widescreen"), int(if wide { 1i32 } else { 0i32 }))
+        set_param(mut vm, t, d, qbkey("progressive"), int(if vm.progressive { 1i32 } else { 0i32 }))
+        set_param(mut vm, t, d, qbkey("aspect"), int(0i32))
+    } else if id == 111u32 {
+        // CFuncs GetButtonsPressed: no held buttons reach this hook; the movie
+        // path waits for `makes != 0` and does nothing.
+        set_param(mut vm, t, d, qbkey("makes"), int(0i32))
+    } else if id == 5u32 {
+        // CFuncs RequireParams: every named parameter in the `all` list must
+        // be set in the caller's frame.
+        let ok = true
+        let ai = arg_since(vm, base, qbkey("all"))
+        let list = if ai < vm.arg_count { deref(mut vm, vm.args[ai.to_u64()].value) } else { Value {} }
+        if list.kind == ARRAY {
+            for i in 0u32..list.b {
+                let it = deref(mut vm, item(vm, blob, list.a + i).value)
+                if it.kind != NAME { continue }
+                let found = false
+                for p in 0u32..vm.threads[t].frames[d].count {
+                    if vm.threads[t].frames[d].params[p.to_u64()].key == it.a { found = true }
+                }
+                if !found { ok = false }
+            }
+        }
+        vm.threads[t].flag = ok
+    } else if id == 113u32 {
+        // CFuncs notcd: the retail PS2 build runs from the disc.
+        vm.threads[t].flag = false
+    } else if id == 6u32 {
+        // updateatoms: progression atoms are not simulated.
+        vm.threads[t].flag = true
+    } else if id == 7u32 {
+        // CFuncs GetGameProfileSetting: no profile system.
+        set_param(mut vm, t, d, qbkey("game_setting"), int(0i32))
+        vm.threads[t].flag = false
+    } else if id == 8u32 {
+        // CFuncs GetLowerCaseString: lowercase the first string into
+        // `lowercasestring` (the mirror of GetUpperCaseString).
+        let (ok, src) = find_string_arg(vm, base)
+        if !ok {
+            fail_with(mut vm, ERR_TYPE, qbkey("lowercasestring"))
+            return
+        }
+        if vm.rstr_count >= RSTRING_SLOTS {
+            fail_with(mut vm, ERR_FULL, qbkey("lowercasestring"))
+            return
+        }
+        let slot = vm.rstr_count
+        let p = 0u32
+        let i = 0u32
+        while i < src.b && vm.error == OK {
+            let c = string_byte(vm, blob, src, i)
+            if c >= 'A' && c <= 'Z' { c += 32u8 }
+            p = rstr_put(mut vm, slot, p, c)
+            i += 1u32
+        }
+        if vm.error != OK { return }
+        let (s, l) = rstr_commit(mut vm, p)
+        set_param(mut vm, t, d, qbkey("lowercasestring"), Value { kind: RSTRING, a: s, b: l })
+    } else if id == 9u32 {
+        // CFuncs MangleChecksums: combine two symbol names into `checksum`.
+        let ai = anon_since(vm, base, 0u32)
+        let bi = anon_since(vm, base, 1u32)
+        let a = if ai < vm.arg_count { vm.args[ai.to_u64()].value } else { Value {} }
+        let b = if bi < vm.arg_count { vm.args[bi.to_u64()].value } else { Value {} }
+        let ab = if a.kind == NAME { a.a } else { 0u32 }
+        let bb = if b.kind == NAME { b.a } else { 0u32 }
+        set_param(mut vm, t, d, qbkey("checksum"), name(ab ^ (bb.wrapping_mul(0x9e3779b1u32))))
+    } else if id == 10u32 {
+        // CFuncs MathPow: a^b as `result` (or flag false on bad args).
+        let ai = anon_since(vm, base, 0u32)
+        let bi = anon_since(vm, base, 1u32)
+        if ai == vm.arg_count || bi == vm.arg_count ||
+            !is_number(vm.args[ai.to_u64()].value) || !is_number(vm.args[bi.to_u64()].value) {
+            vm.threads[t].flag = false
+        } else {
+            let x = number(vm.args[ai.to_u64()].value)
+            let y = number(vm.args[bi.to_u64()].value)
+            set_param(mut vm, t, d, qbkey("result"), float(std.f32.exp(y * std.f32.ln(x))))
+        }
+    } else if id == 11u32 {
+        // CFuncs Atan2: atan2(y, x) in degrees or radians? Not reached by the
+        // career screens; fail loudly rather than guess a unit.
+        fail_with(mut vm, ERR_UNSUPPORTED, qbkey("Atan2"))
+    } else if id == 12u32 {
+        // StopStream / SetPakManCurrentBlock: no streams or pak manager.
+        vm.threads[t].flag = true
+    } else if id == 13u32 {
+        // SetPakManCurrentBlock: no pak manager; remember nothing.
+        vm.threads[t].flag = true
+    } else if id == 14u32 {
+        // GetProgressionGlobals: the disc uses the get_progression_globals
+        // script; nothing calls this spelling on the career path.
+        vm.threads[t].flag = false
+    } else if id == 15u32 {
+        // Front::ScriptResolveScreenElementID 0x1477f8: resolve a simple or
+        // nested `{ <base> child = ... }` id descriptor into `resolved_id`.
+        let ai = arg_since(vm, base, K_ID)
+        let out = 0u32
+        if ai < vm.arg_count {
+            let v = deref(mut vm, vm.args[ai.to_u64()].value)
+            if v.kind == NAME && element_exists(vm, v.a) {
+                out = v.a
+            } else if v.kind == STRUCT {
+                let ei = resolve_descriptor(mut vm, blob, v, 0u32, false)
+                if ei < element_count(vm) { out = element_at(vm, ei).id }
+            }
+        }
+        if out != 0u32 {
+            set_param(mut vm, t, d, qbkey("resolved_id"), name(out))
+            vm.threads[t].flag = true
+        } else {
+            vm.threads[t].flag = false
+            fail_with(mut vm, ERR_NO_ELEMENT, 0u32)
+        }
+    } else if id == 124u32 {
+        // `domorph <props>` on the script's bound element (the object-less
+        // member call Obj::CObject::CallMemberFunction 0x1b6d30 uses):
+        // battle_fly_in_anim's wait_and_show_ready calls it.
+        let oid = vm.threads[t].object_id
+        let ei = element_index(vm, oid)
+        if ei == vm.screen.count {
+            fail_with(mut vm, ERR_NO_ELEMENT, oid)
+            return
+        }
+        set_morph(mut vm, blob, ei, base, true)
+        if !morph_complete(vm, oid) {
+            vm.threads[t].wait.kind = WAIT_MORPH
+            vm.threads[t].wait.id = oid
+        }
+    } else if id == 16u32 {
+        // CFuncs::ScriptMathMin: min(a, b) into `min`, int if both int.
+        let ai = arg_since(vm, base, qbkey("a"))
+        let bi = arg_since(vm, base, qbkey("b"))
+        if ai == vm.arg_count || bi == vm.arg_count ||
+            !is_number(vm.args[ai.to_u64()].value) || !is_number(vm.args[bi.to_u64()].value) {
+            fail_with(mut vm, ERR_TYPE, qbkey("min"))
+            return
+        }
+        let a = vm.args[ai.to_u64()].value
+        let b = vm.args[bi.to_u64()].value
+        if a.kind == INT && b.kind == INT {
+            let av = a.a.cast_signed()
+            let bv = b.a.cast_signed()
+            set_param(mut vm, t, d, qbkey("min"), int(if av < bv { av } else { bv }))
+        } else {
+            let av = number(a)
+            let bv = number(b)
+            set_param(mut vm, t, d, qbkey("min"), float(if av < bv { av } else { bv }))
+        }
+    } else if id == 125u32 {
+        // PlayMovieAndWait command hook (build_qb maps the script name to this
+        // CFUNC while the PSS player is absent): record the request and return.
+        let mi = arg_since(vm, base, qbkey("movie"))
+        let movie = if mi < vm.arg_count { vm.args[mi.to_u64()].value } else { Value {} }
+        let key = if movie.kind == NAME { movie.a } else if is_text(movie) {
+            let n = text_value_len(vm, movie)
+            let tmp: [u8; 128] = [0u8; 128]
+            let m = if n > 128u32 { 128u32 } else { n }
+            for i in 0u32..m { tmp[i.to_u64()] = text_value_byte(vm, blob, movie, i) }
+            extend_crc(0xffffffffu32, tmp[0u64..m.to_u64()])
+        } else { 0u32 }
+        vm.last_movie = key
+        vm.movie_plays += 1u32
+        vm.threads[t].flag = true
+    } else if id == 17u32 {
+        // CFuncs load_songqpak: songs are not loaded into a pak manager; the
+        // beat-game screen only waits for the current song's pak.
+        vm.threads[t].flag = true
+    } else if id == 18u32 {
+        // GuitarFuncs::Scriptget_song_rhythm_track_cfunc 0x2d02a0: song_struct's
+        // rhythm_track into `rhythm_track`; 0 when the song is not found.
+        let si = arg_since(vm, base, qbkey("song"))
+        let song = if si < vm.arg_count && vm.args[si.to_u64()].value.kind == NAME {
+            vm.args[si.to_u64()].value.a
+        } else { 0u32 }
+        let found = 0i32
+        for i in 0u32..gh3.songs.COUNT {
+            if qbkey(gh3.songs.name(i)) == song {
+                found = if gh3.songs.rhythm_track(i) { 1i32 } else { 0i32 }
+                break
+            }
+        }
+        set_param(mut vm, t, d, qbkey("rhythm_track"), int(found))
+        vm.threads[t].flag = true
+    } else if id == 19u32 {
+        cmd_guitar_brands(mut vm, blob, t, d, base)
+    } else if id == 20u32 {
+        cmd_guitar_finishes(mut vm, blob, t, d, base)
+    } else if id == 21u32 {
+        cmd_guitar_indices(mut vm, blob, t, d, base)
+    } else if id == 22u32 {
+        // Obj::Progression::ScriptSetProgressionDifficulty: the port's career
+        // rules read current_difficulty directly; state-only success here.
+        vm.threads[t].flag = true
+    } else if id == 23u32 || id == 24u32 {
+        // CFuncs DisplayLoadingScreen / hideloadingscreen: the 2D renderer
+        // draws loading_screen_container while present; the calls mark the
+        // script lifecycle (create waits five gameframes, destroy fades and
+        // removes it) so the game knows when to show and dismiss it.
+        if id == 23u32 { vm.loading_display += 1u32 } else { vm.loading_hide += 1u32 }
+        vm.threads[t].flag = true
+    } else if id == 25u32 {
+        cmd_on_exit_run(mut vm, t, d, base)
+    } else if id == 26u32 {
+        // Bare getsingletag {tag} on the bound element.
+        let oid = vm.threads[t].object_id
+        cmd_get_single_tag(mut vm, t, d, oid, base)
+    } else if id == 27u32 || id == 28u32 || id == 29u32 || id == 30u32 ||
+        id == 31u32 || id == 32u32 || id == 33u32 {
+        // ccam_waitmorph, ccam_freeze, SetPS2DOFZ, ScreenFX_RemoveFXInstance,
+        // SetShadowDirFromLight, ShowStencilShadow, HideStencilShadow: 3D
+        // camera/light state only in the port.
+        vm.threads[t].flag = true
+    } else {
+        fail_with(mut vm, ERR_UNSUPPORTED, id + 188u32)
+    }
+}

@@ -1,0 +1,86 @@
+namespace gh3.menuaudio
+
+// Menu, options and store sound events. The QB scripts call SoundEvent;
+// SoundEventFast (hud_gameplay.blood) records only the last event key and a
+// count in the VM (`Vm.last_sound`, `Vm.sound_events`). The game drains that
+// record after each tick and plays the matching SFX.WAD samples from the
+// generated table in menu_audio_meta.blood at the event's volume and bus dB.
+// `generic_menu_up_or_down_sound` emits two events (scroll then scroll_add),
+// which is the one multi-event sequence the menus use; `handle` plays both.
+
+const NO_SOUND: u32 = 0xffffffffu32
+
+/// Queued game sounds: ids and raw gains (1000 = as recorded before the
+/// User_Sfx option), with a private PRNG for choosing event sounds.
+@repr(C)
+pub struct Queue {
+    pub sfx: [u32; 16] = [0u32; 16],
+    pub gain: [u32; 16] = [0u32; 16],
+    pub n: u32 = 0u32,
+    pub seed: u32 = 0x9e3779b9u32,
+}
+
+fn event_start(i: u32) -> u32 { gh3.menu_sfx.EVENT_START[i.to_u64()] }
+fn event_end(i: u32) -> u32 { gh3.menu_sfx.EVENT_START[i.to_u64() + 1u64] }
+
+fn event_index(key: u32) -> i32 {
+    for i in 0u32..gh3.menu_sfx.EVENT_COUNT {
+        if gh3.menu_sfx.EVENT_KEYS[i.to_u64()] == key { return i.to_i32() }
+    }
+    -1i32
+}
+
+fn amp(db: f32) -> f32 {
+    if db <= -100.0f32 { return 0.0f32 }
+    let v = std.f32.exp(0.115525f32 * db)
+    if v > 4.0f32 { 4.0f32 } else { v }
+}
+
+fn next_random(mut q: Queue) -> u32 {
+    q.seed = q.seed ^ (q.seed << 13u32)
+    q.seed = q.seed ^ (q.seed >> 17u32)
+    q.seed = q.seed ^ (q.seed << 5u32)
+    q.seed
+}
+
+fn push(mut q: Queue, id: u32, percent: u32, db10: i32) {
+    if id == NO_SOUND || q.n >= 16u32 { return }
+    let db = db10.to_f32() / 10.0f32
+    let gain = (percent.to_f32() * 10.0f32 * amp(db)).to_u32()
+    q.sfx[q.n.to_u64()] = id
+    q.gain[q.n.to_u64()] = gain
+    q.n += 1u32
+}
+
+/// Play sound event `key` (a QbKey). Picks one of its sounds at random like
+/// the original randomness; returns true if the event is in the table.
+pub fn play_event(mut q: Queue, key: u32) -> bool {
+    let ei = event_index(key)
+    if ei < 0i32 { return false }
+    let e = ei.to_u32()
+    let lo = event_start(e)
+    let hi = event_end(e)
+    if hi <= lo { return false }
+    let pick = if hi - lo > 1u32 { lo + next_random(mut q) % (hi - lo) } else { lo }
+    let ci = pick.to_u64()
+    push(mut q, gh3.menu_sfx.CHOICE_SFX[ci], gh3.menu_sfx.CHOICE_VOL[ci], gh3.menu_sfx.CHOICE_DB10[ci])
+    true
+}
+
+/// Drain the sound events a VM emitted since `seen`. A reinitialized VM
+/// (sound_events back at 0) starts fresh. Returns the new seen count.
+pub fn drain(mut q: Queue, vm: gh3.qb.Vm, seen: u32) -> u32 {
+    let cur = vm.sound_events
+    let s = if cur < seen { 0u32 } else { seen }
+    if cur == s { return s }
+    let delta = cur - s
+    let last = vm.last_sound
+    let scroll_add = gh3.qb.qbkey("ui_sfx_scroll_add")
+    if last == scroll_add && delta >= 2u32 {
+        let _ = play_event(mut q, gh3.qb.qbkey("ui_sfx_scroll"))
+        let _ = play_event(mut q, scroll_add)
+    } else if last != 0u32 {
+        let _ = play_event(mut q, last)
+    }
+    cur
+}

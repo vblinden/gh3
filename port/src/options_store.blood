@@ -1,0 +1,382 @@
+namespace gh3.qb
+
+// The store behind OPTIONS -> THE STORE: the disc's own create_store_menu
+// (menu/menu_store.qb.q) and its category menus run in MenuState.sub_vm,
+// wired in the same sub-screen framework as the options category screens.
+// docs/OPTIONS.md has the flow, the data and what is still left out.
+
+/// Which store screen `sub_vm` is showing while `sub_kind == SUB_STORE`.
+pub const STORE_HUB: u32 = 0u32
+pub const STORE_SONGS: u32 = 1u32
+pub const STORE_VIDEOS: u32 = 2u32
+pub const STORE_GUITARS: u32 = 3u32
+pub const STORE_FINISHES: u32 = 4u32
+pub const STORE_CHARACTERS: u32 = 5u32
+pub const STORE_OUTFITS: u32 = 6u32
+pub const STORE_STYLES: u32 = 7u32
+
+const STORE_HUB_ROWS: u32 = 7u32
+
+// The five career band tag sections store cash lives in (band%i_info_p1_career).
+const BAND_TAGS: [str; 5] = [
+    "band1_info_p1_career",
+    "band2_info_p1_career",
+    "band3_info_p1_career",
+    "band4_info_p1_career",
+    "band5_info_p1_career",
+]
+
+/// Add a store tag only when it is not there yet (a fresh store; existing
+/// tags, such as band names entered in MANAGE BAND or a loaded save, win).
+fn store_tag(mut vm: Vm, section: u32, key: u32, v: Value) {
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == section && vm.global_tags[i.to_u64()].key == key {
+            return
+        }
+    }
+    if vm.tag_count == MAX_TAG_FIELDS {
+        fail_with(mut vm, ERR_FULL, key)
+        return
+    }
+    vm.global_tags[vm.tag_count.to_u64()] = GlobalTag { section: section, key: key, value: v }
+    vm.tag_count += 1u32
+}
+
+/// Put the store's starting global tags into `vm` from the campaign tables:
+/// the new-save state of every store item (unlocked / unlocked_for_purchase)
+/// and a band's cash. This is the store part of guitar_globaltags's
+/// setup_unlocks / setup_character_tags / setup_store_tags / setup_bandtags,
+/// which build hundreds of career/song tags the store does not read.
+pub fn store_init_tags(mut vm: Vm) {
+    for i in 0u32..gh3.campaign.ITEMS {
+        let k = i.to_u64()
+        let section = qbkey(gh3.campaign.ITEM_ID[k])
+        let kind = gh3.campaign.ITEM_KIND[k]
+        let owned = gh3.campaign.ITEM_OWNED[k]
+        let sale = gh3.campaign.ITEM_FOR_SALE[k]
+        store_tag(mut vm, section, qbkey("unlocked"), int(owned.cast_signed()))
+        if kind == gh3.campaign.KIND_GUITAR || kind == gh3.campaign.KIND_GUITAR_FINISH ||
+            kind == gh3.campaign.KIND_BASS || kind == gh3.campaign.KIND_BASS_FINISH ||
+            kind == gh3.campaign.KIND_SECRET_GUITAR || kind == gh3.campaign.KIND_SECRET_BASS ||
+            kind == gh3.campaign.KIND_CHARACTER {
+            store_tag(mut vm, section, qbkey("unlocked_for_purchase"), int(sale.cast_signed()))
+        }
+    }
+    // guitar_globaltags setup_achievement_tags: the store's cash update calls
+    // Achievement_CheckBuyAchievements, which reads these counters.
+    let ach = qbkey("achievement_info")
+    let ach_keys: [str; 20] = [
+        "ranked_matches_played", "ranked_matches_won", "ranked_consecutive_won_as_host",
+        "ranked_consecutive_won_as_client", "ranked_matches_won_as_host",
+        "ranked_matches_won_as_client", "ranked_matches_won_with_standard_controller",
+        "player_matches_played", "player_matches_won", "player_matches_won_as_host",
+        "player_matches_won_as_client", "total_notes_in_career_mode",
+        "total_cash_in_career_mode", "total_points_in_career_mode",
+        "total_points_in_career_mode_easy", "total_points_in_career_mode_medium",
+        "total_points_in_career_mode_hard", "total_points_in_career_mode_expert",
+        "hendrix_achievement_lefty_on", "hendrix_achievement_lefty_off",
+    ]
+    for k in 0u64..ach_keys.len() {
+        store_tag(mut vm, ach, qbkey(ach_keys[k]), int(0i32))
+    }
+    // seed_band_tags already wrote the full default_bandtags for every band
+    // (cash, name, band_unique_id, ...); these only fill a gap when
+    // store_init_tags is called on a VM that was not seeded.
+    for b in 0u64..BAND_TAGS.len() {
+        let section = qbkey(BAND_TAGS[b])
+        store_tag(mut vm, section, qbkey("cash"), int(gh3.campaign.START_CASH.cast_signed()))
+        store_tag(mut vm, section, qbkey("name"), Value { kind: STRING, a: 0u32, b: 0u32 })
+        store_tag(mut vm, section, qbkey("first_play"), int(1i32))
+    }
+    // guitar_globaltags setup_bandtags runs push_bandtags, which first writes
+    // player1/2_character_params from player1/2_status (defaults in guitar.qb.q:
+    // axel, outfit 1, style 1, Instrument_Les_Paul_Black). progression_pop_current
+    // reads these sections back in pop_bandtags.
+    let default_guitar = qbkey(gh3.campaign.ITEM_ID[gh3.campaign.DEFAULT_GUITAR])
+    for p in 0u64..2u64 {
+        let section = if p == 0u64 { qbkey("player1_character_params") } else { qbkey("player2_character_params") }
+        store_tag(mut vm, section, qbkey("character_id"), name(qbkey("axel")))
+        store_tag(mut vm, section, qbkey("instrument_id"), name(default_guitar))
+        store_tag(mut vm, section, qbkey("style"), int(1i32))
+        store_tag(mut vm, section, qbkey("outfit"), int(1i32))
+    }
+    seed_character_guitar_tags(mut vm)
+    seed_career_venue_tags(mut vm)
+}
+
+fn append_text_to_key(c: u32, text: str) -> u32 {
+    let b: [u8] = text
+    extend_crc(c, b)
+}
+
+fn char_guitar_tag_section(profile: str, player: u32) -> u32 {
+    let c = append_text_to_key(qbkey("character_"), profile)
+    c = append_text_to_key(c, if player == 1u32 { "_player_1_guitar_tags" } else { "_player_2_guitar_tags" })
+    c
+}
+
+/// guitar_globaltags setup_characterguitar_tags for every profile: the
+/// default current select guitar is the profile's musician_instrument (or
+/// Instrument_Les_Paul_Black for a profile without one), the bass
+/// Instrument_LP_VBRST, instrument guitar, outfit/style 1.
+fn seed_character_guitar_tags(mut vm: Vm) {
+    let default_guitar = qbkey(gh3.campaign.ITEM_ID[gh3.campaign.DEFAULT_GUITAR])
+    let default_bass = qbkey(gh3.campaign.ITEM_ID[gh3.campaign.DEFAULT_BASS])
+    for pi in 0u32..gh3.campaign.PROFILES {
+        let ii = gh3.campaign.PROFILE_INSTRUMENT[pi.to_u64()]
+        let guitar = if ii < gh3.campaign.INSTRUMENTS {
+            qbkey(gh3.campaign.INSTRUMENT_ID[ii.to_u64()])
+        } else { default_guitar }
+        for p in 1u32..=2u32 {
+            let sec = char_guitar_tag_section(gh3.campaign.PROFILE_ID[pi.to_u64()], p)
+            store_tag(mut vm, sec, qbkey("current_selected_guitar"), name(guitar))
+            store_tag(mut vm, sec, qbkey("current_selected_bass"), name(default_bass))
+            store_tag(mut vm, sec, qbkey("current_instrument"), name(qbkey("guitar")))
+            store_tag(mut vm, sec, qbkey("current_outfit"), int(1i32))
+            store_tag(mut vm, sec, qbkey("current_style"), int(1i32))
+        }
+    }
+}
+
+fn career_band_venue_section(band: u32, diff: u32, zone: str) -> u32 {
+    let c = append_text_to_key(qbkey("p1_career_band"), if band == 1u32 { "1" } else if band == 2u32 { "2" }
+        else if band == 3u32 { "3" } else if band == 4u32 { "4" } else { "5" })
+    c = append_text_to_key(c, "_")
+    c = append_text_to_key(c, if diff == 0u32 { "easy" } else if diff == 1u32 { "medium" }
+        else if diff == 2u32 { "hard" } else { "expert" })
+    append_text_to_key(c, zone)
+}
+
+/// guitar_globaltags setup_venuetags for the career modes: every band and
+/// difficulty has one tag per career tier venue, locked except the tier 1
+/// venue (matching setup_venuetags' default and tier1 unlocked tag). Only the
+/// active difficulty/band is read by create_select_venue_menu.
+fn seed_career_venue_tags(mut vm: Vm) {
+    let tier1 = gh3.campaign.VENUE_ZONE[gh3.campaign.TIER_VENUE[gh3.campaign.tier(gh3.campaign.SETLIST_CAREER, 0u32).to_u64()].to_u64()]
+    for b in 1u32..=gh3.campaign.CAREER_BANDS {
+        for d in 0u32..4u32 {
+            for t in 0u32..8u32 {
+                let vi = gh3.campaign.TIER_VENUE[gh3.campaign.tier(gh3.campaign.SETLIST_CAREER, t).to_u64()]
+                let zone = gh3.campaign.VENUE_ZONE[vi.to_u64()]
+                let sec = career_band_venue_section(b, d, zone)
+                let unlocked = if zone == tier1 { 1i32 } else { 0i32 }
+                store_tag(mut vm, sec, qbkey("unlocked"), int(unlocked))
+            }
+        }
+    }
+}
+
+/// Initialise the store tags in the main VM once (the sub VM is rebuilt on
+/// every store entry and gets a copy in menu_enter_sub). A VM whose band cash
+/// tag already exists was seeded by the career path or loaded from a save;
+/// leave its tags alone (docs/CAREER.md).
+pub fn store_ensure_tags(mut s: MenuState) {
+    if !s.store_tags {
+        // Fills only the tags that are missing; saves, career and band names
+        // already in the tag store are kept (store_init_tags/store_tag).
+        store_init_tags(mut s.vm)
+        s.store_tags = true
+    }
+}
+
+fn store_destroy_screen_script(screen: u32) -> str {
+    if screen == STORE_HUB { "destroy_store_menu" }
+    else if screen == STORE_SONGS { "destroy_store_songs_menu" }
+    else if screen == STORE_VIDEOS { "destroy_store_videos_menu" }
+    else if screen == STORE_GUITARS { "destroy_store_guitars_menu" }
+    else if screen == STORE_FINISHES { "destroy_store_guitar_finishes_menu" }
+    else if screen == STORE_CHARACTERS { "destroy_store_characters_menu" }
+    else if screen == STORE_OUTFITS { "destroy_store_outfits_menu" }
+    else if screen == STORE_STYLES { "destroy_store_styles_menu" }
+    else { "" }
+}
+
+fn store_create_screen_script(screen: u32) -> str {
+    if screen == STORE_HUB { "create_store_menu" }
+    else if screen == STORE_SONGS { "create_store_songs_menu" }
+    else if screen == STORE_VIDEOS { "create_store_videos_menu" }
+    else if screen == STORE_GUITARS { "create_store_guitars_menu" }
+    else if screen == STORE_FINISHES { "create_store_guitar_finishes_menu" }
+    else if screen == STORE_CHARACTERS { "create_store_characters_menu" }
+    else if screen == STORE_OUTFITS { "create_store_outfits_menu" }
+    else if screen == STORE_STYLES { "create_store_styles_menu" }
+    else { "" }
+}
+
+fn store_focus_holder(screen: u32) -> u32 {
+    if screen == STORE_SONGS { qbkey("store_songs_menu_holder") }
+    else if screen == STORE_VIDEOS { qbkey("store_videos_menu_holder") }
+    else if screen == STORE_GUITARS || screen == STORE_FINISHES { qbkey("store_guitar_name_container") }
+    else if screen == STORE_CHARACTERS || screen == STORE_OUTFITS || screen == STORE_STYLES {
+        qbkey("character_name_text")
+    } else { 0u32 }
+}
+
+/// Hub rows are the direct focusable text children of ms_vmenu in creation
+/// order: GUITARS, FINISHES, SONGS, CHARACTERS, OUTFITS, STYLES, VIDEOS.
+fn store_hub_ids(vm: Vm) -> (u32, [u32; 8]) {
+    let ids: [u32; 8] = [0u32; 8]
+    let n = 0u32
+    let parent = qbkey("ms_vmenu")
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && e.kind == KIND_TEXT && !e.hidden {
+            if n < 8u32 { ids[n.to_u64()] = e.id }
+            n += 1u32
+        }
+    }
+    (n, ids)
+}
+
+fn store_vmenu_id(screen: u32) -> u32 {
+    if screen == STORE_HUB { qbkey("ms_vmenu") }
+    else if screen == STORE_SONGS { qbkey("ss_vmenu") }
+    else if screen == STORE_VIDEOS { qbkey("sv_vmenu") }
+    else if screen == STORE_GUITARS { qbkey("sg_vmenu") }
+    else if screen == STORE_FINISHES { qbkey("sgf_vmenu") }
+    else { qbkey("cs_vmenu") }
+}
+
+/// Lay out a store screen's vmenu. layout_menu starts the first row box at the
+/// menu position; the disc's menus put the rows one half row lower (checked
+/// against the hub's script hilite_pos bars and the PS2 store capture), so
+/// shift the rows down by half the first row's scaled height.
+pub fn store_layout_screen(mut vm: Vm, screen: u32) {
+    let menu = store_vmenu_id(screen)
+    if !gh3.qb.element_exists(vm, menu) { return }
+    gh3.qb.layout_menu(mut vm, menu)
+    gh3.qb.shift_first_child_half_y(mut vm, menu)
+}
+
+pub fn store_layout_hub(mut vm: Vm) { store_layout_screen(mut vm, STORE_HUB) }
+
+fn store_start_screen(mut s: MenuState, blob: [u8], screen: u32) -> bool {
+    // Leave the previous screen with its destroy script, then create the new
+    // one (store_fs / store_*_fs create/destroy in options_menu_flow.qb.q).
+    if screen != s.store_screen {
+        let old = store_destroy_screen_script(s.store_screen)
+        if old.len() > 0u64 {
+            gh3.qb.spawn(mut s.sub_vm, blob, qbkey(old))
+            if s.sub_vm.error != OK { return false }
+        }
+    }
+    let script = store_create_screen_script(screen)
+    if script.len() == 0u64 { return false }
+    // No menu music is played here; mark it on so create_store_menu's
+    // spawnscriptnow {Menu_Music_On} takes its early return even after the
+    // songs menu's Menu_Music_Off cleared the flag.
+    let _ = gh3.qb.set_global(mut s.sub_vm, qbkey("isMenuMusicOn"), int(1i32))
+    gh3.qb.spawn(mut s.sub_vm, blob, qbkey(script))
+    if s.sub_vm.error != OK { return false }
+    s.store_screen = screen
+    s.sub_vm.store_menu = store_vmenu_id(screen)
+    store_layout_screen(mut s.sub_vm, screen)
+    if screen == STORE_HUB {
+        let menu = qbkey("ms_vmenu")
+        menu_launch_event(mut s.sub_vm, blob, "focus", menu)
+        // A second focus after rows exist is needed when the menu had no
+        // focusable child during new_menu's own focus call; launching it again
+        // is harmless if the first one already focused the row.
+        s.sub_focus = 0u32
+    }
+    s.sub_vm.error == OK
+}
+
+/// Launch the focused row's script event (pad_up/down/left/right/choose).
+fn store_launch(mut s: MenuState, blob: [u8], event: str, target: u32) {
+    if target == 0u32 || !gh3.qb.element_exists(s.sub_vm, target) { return }
+    menu_launch_event(mut s.sub_vm, blob, event, target)
+}
+
+/// Handle one input edge while the store is open.
+pub fn menu_step_store(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !s.built || !s.sub_built || s.sub_kind != SUB_STORE || s.sub_vm.error != OK { return SUB_STEP_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        if s.store_screen == STORE_HUB {
+            // store_fs go_back -> store_maybe_autosave -> go_back_to_where_you
+            // _came_from: store_came_from is options, so back to the band
+            // picker (options_choose_band_for_store_fs). Direct test entry
+            // (menu_enter_sub(SUB_STORE) without the picker) leaves to options.
+            if s.store_from_picker { return SUB_STEP_BACK_STORE_PICKER }
+            if s.store_from_career { return SUB_STEP_BACK_CAREER }
+            return SUB_STEP_BACK
+        }
+        // Leave the category menu and rebuild the store hub.
+        if !store_start_screen(mut s, blob, STORE_HUB) { return SUB_STEP_NONE }
+        return SUB_STEP_MOVE
+    }
+    if s.store_screen == STORE_HUB {
+        let (n, ids) = store_hub_ids(s.sub_vm)
+        if n == 0u32 { return SUB_STEP_NONE }
+        let count = if n > STORE_HUB_ROWS { STORE_HUB_ROWS } else { n }
+        if (press & INPUT_UP) != 0u32 || (press & INPUT_DOWN) != 0u32 {
+            let old = if s.sub_focus < count { s.sub_focus } else { 0u32 }
+            let next = if (press & INPUT_UP) != 0u32 {
+                if old == 0u32 { count - 1u32 } else { old - 1u32 }
+            } else { (old + 1u32) % count }
+            if next != old {
+                menu_launch_event(mut s.sub_vm, blob, "unfocus", ids[old.to_u64()])
+                menu_launch_event(mut s.sub_vm, blob, "focus", ids[next.to_u64()])
+            }
+            s.sub_focus = next
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+        }
+        if accept_pressed(press) {
+            let row = s.sub_focus
+            let screen = if row == 0u32 { STORE_GUITARS }
+                else if row == 1u32 { STORE_FINISHES }
+                else if row == 2u32 { STORE_SONGS }
+                else if row == 3u32 { STORE_CHARACTERS }
+                else if row == 4u32 { STORE_OUTFITS }
+                else if row == 5u32 { STORE_STYLES }
+                else if row == 6u32 { STORE_VIDEOS } else { STORE_HUB }
+            if screen == STORE_HUB { return SUB_STEP_NONE }
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            if !store_start_screen(mut s, blob, screen) { return SUB_STEP_NONE }
+            s.sub_focus = 0u32
+            return SUB_STEP_ACCEPT
+        }
+        return SUB_STEP_NONE
+    }
+    // Category screen: one element holds the handlers; the script keeps the
+    // selected item index in its tags/globals and moves it itself.
+    let holder = store_focus_holder(s.store_screen)
+    if holder == 0u32 || !gh3.qb.element_exists(s.sub_vm, holder) { return SUB_STEP_NONE }
+    if (press & INPUT_LEFT) != 0u32 {
+        store_launch(mut s, blob, "pad_left", holder)
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+    }
+    if (press & INPUT_RIGHT) != 0u32 {
+        store_launch(mut s, blob, "pad_right", holder)
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+    }
+    if (press & INPUT_UP) != 0u32 {
+        store_launch(mut s, blob, "pad_up", holder)
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        store_launch(mut s, blob, "pad_down", holder)
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+    }
+    if accept_pressed(press) {
+        store_launch(mut s, blob, "pad_choose", holder)
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        if s.sub_vm.error != OK { return SUB_STEP_NONE }
+        // Buying changes tags and the on-screen price tag through the script.
+        gh3.qb.menu_sync_sub_tags(mut s)
+        return SUB_STEP_ACCEPT
+    }
+    SUB_STEP_NONE
+}

@@ -1,0 +1,865 @@
+namespace gh3.qb
+
+// The gameplay HUD updates ported from `GuitarFuncs`: update_score_fast's
+// UpdateScoreFastInit / UpdateScoreFastPerFrame and the C helpers they call.
+// Names, addresses and formulas follow docs/HUDSCRIPT.md and decomp/gh3.s. The
+// element arrays are the VM's equivalents of GuitarFuncs::gHUD* and the
+// per-player caches; they hold screen element ids (0 when the element is
+// absent), not C++ pointers.
+
+@repr(C) @derive(Copy)
+pub struct HudGame {
+    score_text: [u32; 2] = [0u32; 2],
+    note_digits: [u32; 8] = [0u32; 8],
+    counter_icon: [u32; 2] = [0u32; 2],
+    rock_bg_green: [u32; 2] = [0u32; 2],
+    rock_bg_red: [u32; 2] = [0u32; 2],
+    rock_bg_yellow: [u32; 2] = [0u32; 2],
+    rock_lights_red: [u32; 2] = [0u32; 2],
+    rock_lights_green: [u32; 2] = [0u32; 2],
+    rock_lights_yellow: [u32; 2] = [0u32; 2],
+    rock_needle: [u32; 2] = [0u32; 2],
+    rock_tube: [u32; 12] = [0u32; 12],
+    rock_tube_full: [u32; 12] = [0u32; 12],
+    score_light_noway: [u32; 10] = [0u32; 10],
+    score_light_half: [u32; 10] = [0u32; 10],
+    score_light_all: [u32; 10] = [0u32; 10],
+    score_nixie_a: [u32; 12] = [0u32; 12],
+    score_nixie_b: [u32; 12] = [0u32; 12],
+    last_score: [i32; 2] = [0i32; 2],
+    last_star: [f32; 2] = [0.0f32; 2],
+    last_health: [f32; 2] = [0.0f32; 2],
+    last_run: [i32; 2] = [0i32; 2],
+    last_mult: [i32; 2] = [0i32; 2],
+    counter_moved: [u32; 2] = [0u32; 2],
+}
+
+const KID_HUD2D_NOTE_STREAK_TEXT_1: u32 = 0x2306de50u32
+const KID_HUD2D_NOTE_STREAK_TEXT_2: u32 = 0xba0f8feau32
+const KID_HUD2D_NOTE_STREAK_TEXT_3: u32 = 0xcd08bf7cu32
+const KID_HUD2D_NOTE_STREAK_TEXT_4: u32 = 0x536c2adfu32
+const KID_HUD2D_ROCK_TUBE_1: u32 = 0xad9ad666u32
+const KID_HUD2D_ROCK_TUBE_2: u32 = 0x349387dcu32
+const KID_HUD2D_ROCK_TUBE_3: u32 = 0x4394b74au32
+const KID_HUD2D_ROCK_TUBE_4: u32 = 0xddf022e9u32
+const KID_HUD2D_ROCK_TUBE_5: u32 = 0xaaf7127fu32
+const KID_HUD2D_ROCK_TUBE_6: u32 = 0x33fe43c5u32
+const KID_HUD2D_SCORE_LIGHT_UNLIT_1: u32 = 0x87717220u32
+const KID_HUD2D_SCORE_LIGHT_UNLIT_2: u32 = 0x1e78239au32
+const KID_HUD2D_SCORE_LIGHT_UNLIT_3: u32 = 0x697f130cu32
+const KID_HUD2D_SCORE_LIGHT_UNLIT_4: u32 = 0xf71b86afu32
+const KID_HUD2D_SCORE_LIGHT_UNLIT_5: u32 = 0x801cb639u32
+const KID_HUD2D_SCORE_LIGHT_HALFLIT_1: u32 = 0xc10ac328u32
+const KID_HUD2D_SCORE_LIGHT_HALFLIT_2: u32 = 0x58039292u32
+const KID_HUD2D_SCORE_LIGHT_HALFLIT_3: u32 = 0x2f04a204u32
+const KID_HUD2D_SCORE_LIGHT_HALFLIT_4: u32 = 0xb16037a7u32
+const KID_HUD2D_SCORE_LIGHT_HALFLIT_5: u32 = 0xc6670731u32
+const KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_1: u32 = 0x9cef6ec5u32
+const KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_2: u32 = 0x05e63f7fu32
+const KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_3: u32 = 0x72e10fe9u32
+const KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_4: u32 = 0xec859a4au32
+const KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_5: u32 = 0x9b82aadcu32
+const KID_HUD2D_SCORE_NIXIE_1A: u32 = 0x4e0bccd1u32
+const KID_HUD2D_SCORE_NIXIE_2A: u32 = 0x65269f12u32
+const KID_HUD2D_SCORE_NIXIE_2B: u32 = 0xfc2fcea8u32
+const KID_HUD2D_SCORE_NIXIE_3A: u32 = 0x7c3dae53u32
+const KID_HUD2D_SCORE_NIXIE_4A: u32 = 0x337c3894u32
+const KID_HUD2D_SCORE_NIXIE_4B: u32 = 0xaa75692eu32
+const KID_HUD2D_SCORE_NIXIE_6B: u32 = 0x98430bacu32
+const KID_HUD2D_SCORE_NIXIE_8B: u32 = 0x06c02622u32
+const KID_G_FLASH_RED_GOING_P1: u32 = 0xb04f3555u32
+const KID_G_FLASH_RED_GOING_P2: u32 = 0x294664efu32
+
+const MULTIPLIERS: [u32; 6] = [1u32, 2u32, 3u32, 4u32, 6u32, 8u32]
+
+// --- small helpers -------------------------------------------------------
+
+fn elem_index(vm: Vm, id: u32) -> u32 {
+    if id == 0u32 { vm.screen.count } else { element_index(vm, id) }
+}
+
+fn elem_present(vm: Vm, id: u32) -> bool { id != 0u32 && element_index(vm, id) != vm.screen.count }
+
+fn lookup(vm: Vm, key: u32) -> u32 {
+    if element_index(vm, key) == vm.screen.count { 0u32 } else { key }
+}
+
+fn global_any(vm: Vm, key: u32) -> Value {
+    let i = global_index(vm, key)
+    if i == vm.global_count { Value {} } else { vm.globals[i.to_u64()].value }
+}
+
+/// Script::GetFloat / Script::GetInteger return 0 for a missing or non-number
+/// global.
+fn global_num(vm: Vm, key: u32) -> f32 {
+    let v = global_any(vm, key)
+    if v.kind == INT || v.kind == FLOAT { number(v) } else { 0.0f32 }
+}
+
+fn global_int(vm: Vm, key: u32) -> i32 { global_num(vm, key).to_i32() }
+
+fn global_name_key(vm: Vm, key: u32) -> u32 {
+    let v = global_any(vm, key)
+    if v.kind == NAME { v.a } else { 0u32 }
+}
+
+fn is_coop(vm: Vm) -> bool {
+    let g = global_name_key(vm, K_GAME_MODE)
+    g == K_P2_CAREER || g == K_P2_COOP
+}
+
+fn is_faceoff(vm: Vm) -> bool {
+    let g = global_name_key(vm, K_GAME_MODE)
+    g == K_P2_FACEOFF || g == K_P2_PRO_FACEOFF
+}
+
+fn player_struct(mut vm: Vm, p: u32) -> Value {
+    let key = if p == 0u32 { K_PLAYER1_STATUS } else { K_PLAYER2_STATUS }
+    let v = global_any(vm, key)
+    if v.kind == NAME { return global(mut vm, v.a) }
+    v
+}
+
+/// CStruct::GetFloat/GetInteger of a field of player_status[p], 0 if absent.
+fn player_num(vm: Vm, blob: [u8], p: u32, key: u32) -> f32 {
+    let key_g = if p == 0u32 { K_PLAYER1_STATUS } else { K_PLAYER2_STATUS }
+    let v = global_any(vm, key_g)
+    let s = v
+    if s.kind == NAME {
+        // A name that points at a global struct is handled by reading that
+        // global; this is rare for player_status.
+        let gi = global_index(vm, s.a)
+        if gi == vm.global_count { return 0.0f32 }
+        s = vm.globals[gi.to_u64()].value
+    }
+    let (found, f) = field_of(vm, blob, s, key)
+    if !found { return 0.0f32 }
+    if is_number(f) { number(f) } else { 0.0f32 }
+}
+
+fn global_struct_field_num(vm: Vm, blob: [u8], global_key: u32, field_key: u32) -> f32 {
+    let g = global_any(vm, global_key)
+    let s = g
+    if s.kind == NAME {
+        let gi = global_index(vm, s.a)
+        if gi == vm.global_count { return 0.0f32 }
+        s = vm.globals[gi.to_u64()].value
+    }
+    let (found, v) = field_of(vm, blob, s, field_key)
+    if found && is_number(v) { number(v) } else { 0.0f32 }
+}
+
+fn set_elem_alpha(mut vm: Vm, id: u32, a: f32, now: bool) {
+    let i = elem_index(vm, id)
+    if i == vm.screen.count { return }
+    let e = vm.screen.elements[i.to_u64()]
+    set_alpha(mut e, a, now)
+    vm.screen.elements[i.to_u64()] = e
+}
+
+fn set_elem_scale(mut vm: Vm, id: u32, sx: f32, sy: f32, now: bool) {
+    let i = elem_index(vm, id)
+    if i == vm.screen.count { return }
+    let e = vm.screen.elements[i.to_u64()]
+    set_scale(mut e, sx, sy, false, now)
+    vm.screen.elements[i.to_u64()] = e
+}
+
+fn set_elem_rot(mut vm: Vm, id: u32, deg: f32, now: bool) {
+    let i = elem_index(vm, id)
+    if i == vm.screen.count { return }
+    let e = vm.screen.elements[i.to_u64()]
+    set_rot(mut e, deg, false, now)
+    vm.screen.elements[i.to_u64()] = e
+}
+
+fn set_elem_texture(mut vm: Vm, id: u32, texture: u32) {
+    let i = elem_index(vm, id)
+    if i == vm.screen.count { return }
+    let e = vm.screen.elements[i.to_u64()]
+    e.texture = texture
+    vm.screen.elements[i.to_u64()] = e
+}
+
+fn set_elem_tag_float(mut vm: Vm, id: u32, key: u32, v: f32) {
+    let i = elem_index(vm, id)
+    if i == vm.screen.count { return }
+    let _ = write_tag(mut vm, i, key, float(v))
+}
+
+/// Write a decimal integer into an element's runtime text slot, update its
+/// measured dims, and return the digit count. Matches the C's sprintf("%d")
+/// followed by CTextElement::SetText's dims update.
+fn set_elem_text_int(mut vm: Vm, blob: [u8], id: u32, value: i32) -> u32 {
+    let i = elem_index(vm, id)
+    if i == vm.screen.count { return 0u32 }
+    let slot = i * TEXT_SLOT
+    let tmp: [u8; 16] = [48u8; 16]
+    let neg = value < 0i32
+    let x = if neg { -value } else { value }
+    let n = 0u32
+    if x == 0i32 {
+        tmp[15u64] = '0'
+        n = 1u32
+    } else {
+        while x > 0i32 && n < 15u32 {
+            tmp[(15u32 - n).to_u64()] = (48i32 + (x % 10i32)).to_u8()
+            x = x / 10i32
+            n += 1u32
+        }
+    }
+    if neg && n < 15u32 {
+        tmp[(15u32 - n).to_u64()] = '-'
+        n += 1u32
+    }
+    for k in 0u32..n {
+        vm.screen.text_store[(slot + k).to_u64()] = tmp[(16u32 - n + k).to_u64()]
+    }
+    let e = vm.screen.elements[i.to_u64()]
+    e.text_kind = TEXT_RUNTIME
+    e.text_a = slot
+    e.text_b = n
+    update_text_dims(mut e, vm, blob)
+    vm.screen.elements[i.to_u64()] = e
+    n
+}
+
+// --- spawning from C functions ------------------------------------------
+
+fn script_row(vm: Vm, blob: [u8], script: u32) -> u32 {
+    let i = 0u32
+    while i < vm.layout.script_count && rd(blob, vm.layout.scripts + i.to_u64() * 12u64) != script { i += 1u32 }
+    i
+}
+
+/// Script::SpawnScript from a C function. `params` is a STRUCT of the spawned
+/// script's parameters. Returns false if the script is not in the blob or no
+/// thread is free.
+fn start_script_struct(mut vm: Vm, blob: [u8], script: u32, params: Value, sid: u32) -> bool {
+    if vm.error != OK { return false }
+    let index = script_row(vm, blob, script)
+    if index == vm.layout.script_count {
+        fail_with(mut vm, ERR_NO_SCRIPT, script)
+        return false
+    }
+    let ti = MAX_THREADS
+    for t in 0u32..MAX_THREADS {
+        if !vm.threads[t.to_u64()].active {
+            ti = t
+            break
+        }
+    }
+    if ti == MAX_THREADS {
+        fail_with(mut vm, ERR_FULL, script)
+        return false
+    }
+    let t = ti.to_u64()
+    vm.threads[t].active = true
+    vm.threads[t].script = script
+    vm.threads[t].spawn_id = sid
+    vm.threads[t].depth = 0u32
+    vm.threads[t].sp = 0u32
+    vm.threads[t].wait = Wait {}
+    enter(mut vm, blob, t, index, vm.arg_count)
+    // Copy the fields of the params struct into the new frame's parameters.
+    if params.kind == STRUCT {
+        for k in 0u32..params.b {
+            let f = item(vm, blob, params.a + k)
+            let v = if f.value.kind == GLOBALREF { global(mut vm, f.value.a) } else { f.value }
+            set_param(mut vm, t, 0u64, f.key, v)
+        }
+    }
+    run(mut vm, blob, t)
+    true
+}
+
+/// Run a script named in the blob with up to two parameters.
+fn start_script_2(mut vm: Vm, blob: [u8], script: u32, k1: u32, v1: Value, k2: u32, v2: Value, sid: u32) -> bool {
+    let base = vm.arg_count
+    if k1 != 0u32 { arg(mut vm, k1, v1) }
+    if k2 != 0u32 { arg(mut vm, k2, v2) }
+    let s = pack(mut vm, base, STRUCT)
+    start_script_struct(mut vm, blob, script, s, sid)
+}
+
+fn start_script_1(mut vm: Vm, blob: [u8], script: u32, k1: u32, v1: Value, sid: u32) -> bool {
+    start_script_2(mut vm, blob, script, k1, v1, 0u32, Value {}, sid)
+}
+
+fn start_script_0(mut vm: Vm, blob: [u8], script: u32, sid: u32) -> bool {
+    start_script_struct(mut vm, blob, script, Value {}, sid)
+}
+
+// --- element lookup ------------------------------------------------------
+
+fn update_nixie(mut vm: Vm, base: u32) {
+    let i = arg_since(vm, base, K_PLAYER)
+    let p = if i < vm.arg_count { number(vm.args[i.to_u64()].value).to_i32() } else { 0i32 }
+    let idx = p - 1i32
+    if idx < 0i32 || idx >= 2i32 { return }
+    let u = idx.to_u32()
+    vm.hud.last_run[u.to_u64()] = -1i32
+    vm.hud.last_mult[u.to_u64()] = -1i32
+}
+
+fn update_score_fast_init(mut vm: Vm, blob: [u8], base: u32) {
+    let i = arg_since(vm, base, K_PLAYER_STATUS)
+    let ps = 0u32
+    if i < vm.arg_count && vm.args[i.to_u64()].value.kind == NAME { ps = vm.args[i.to_u64()].value.a }
+    let p = if ps == K_PLAYER1_STATUS { 0u32 } else if ps == K_PLAYER2_STATUS { 1u32 } else {
+        fail_with(mut vm, ERR_UNSUPPORTED, K_PLAYER_STATUS)
+        return
+    }
+    let pi = p.to_u64()
+    vm.hud.last_score[pi] = -1i32
+    vm.hud.last_star[pi] = -1.0f32
+    vm.hud.last_health[pi] = -1.0f32
+    vm.hud.last_run[pi] = -1i32
+    vm.hud.last_mult[pi] = -1i32
+    vm.hud.counter_moved[pi] = 0u32
+    // ExtendCrc appends the bytes of the player text (p1/p2).
+    let pbytes: [u8] = if p == 0u32 { "p1" } else { "p2" }
+    let score_id = lookup(vm, extend_crc(K_HUD2D_SCORE_TEXT, pbytes))
+    vm.hud.score_text[pi] = score_id
+    vm.hud.rock_bg_green[pi] = lookup(vm, extend_crc(K_HUD2D_ROCK_BG_GREEN, pbytes))
+    vm.hud.rock_bg_red[pi] = lookup(vm, extend_crc(K_HUD2D_ROCK_BG_RED, pbytes))
+    vm.hud.rock_bg_yellow[pi] = lookup(vm, extend_crc(K_HUD2D_ROCK_BG_YELLOW, pbytes))
+    vm.hud.rock_needle[pi] = lookup(vm, extend_crc(K_HUD2D_ROCK_NEEDLE, pbytes))
+    vm.hud.rock_lights_red[pi] = lookup(vm, extend_crc(K_HUD2D_ROCK_LIGHTS_RED, pbytes))
+    vm.hud.rock_lights_green[pi] = lookup(vm, extend_crc(K_HUD2D_ROCK_LIGHTS_GREEN, pbytes))
+    vm.hud.rock_lights_yellow[pi] = lookup(vm, extend_crc(K_HUD2D_ROCK_LIGHTS_YELLOW, pbytes))
+    vm.hud.counter_icon[pi] = lookup(vm, extend_crc(K_HUD2D_COUNTER_DRUM_ICON, pbytes))
+    let nd: [u32; 4] = [KID_HUD2D_NOTE_STREAK_TEXT_1, KID_HUD2D_NOTE_STREAK_TEXT_2,
+        KID_HUD2D_NOTE_STREAK_TEXT_3, KID_HUD2D_NOTE_STREAK_TEXT_4]
+    for k in 0u32..4u32 {
+        vm.hud.note_digits[(p * 4u32 + k).to_u64()] = lookup(vm, extend_crc(nd[k.to_u64()], pbytes))
+    }
+    let tubes: [u32; 6] = [KID_HUD2D_ROCK_TUBE_1, KID_HUD2D_ROCK_TUBE_2, KID_HUD2D_ROCK_TUBE_3,
+        KID_HUD2D_ROCK_TUBE_4, KID_HUD2D_ROCK_TUBE_5, KID_HUD2D_ROCK_TUBE_6]
+    let tube_b: [u8] = "tube"
+    let full_b: [u8] = "full"
+    for k in 0u32..6u32 {
+        let parent = extend_crc(tubes[k.to_u64()], pbytes)
+        let slot = (p * 6u32 + k).to_u64()
+        vm.hud.rock_tube[slot] = lookup(vm, extend_crc(parent, tube_b))
+        vm.hud.rock_tube_full[slot] = lookup(vm, extend_crc(parent, full_b))
+    }
+    let unlit: [u32; 5] = [KID_HUD2D_SCORE_LIGHT_UNLIT_1, KID_HUD2D_SCORE_LIGHT_UNLIT_2,
+        KID_HUD2D_SCORE_LIGHT_UNLIT_3, KID_HUD2D_SCORE_LIGHT_UNLIT_4, KID_HUD2D_SCORE_LIGHT_UNLIT_5]
+    let half: [u32; 5] = [KID_HUD2D_SCORE_LIGHT_HALFLIT_1, KID_HUD2D_SCORE_LIGHT_HALFLIT_2,
+        KID_HUD2D_SCORE_LIGHT_HALFLIT_3, KID_HUD2D_SCORE_LIGHT_HALFLIT_4, KID_HUD2D_SCORE_LIGHT_HALFLIT_5]
+    let all: [u32; 5] = [KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_1, KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_2,
+        KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_3, KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_4, KID_HUD2D_SCORE_LIGHT_ALLWAYLIT_5]
+    for k in 0u32..5u32 {
+        let slot = (p * 5u32 + k).to_u64()
+        vm.hud.score_light_noway[slot] = lookup(vm, extend_crc(unlit[k.to_u64()], pbytes))
+        vm.hud.score_light_half[slot] = lookup(vm, extend_crc(half[k.to_u64()], pbytes))
+        vm.hud.score_light_all[slot] = lookup(vm, extend_crc(all[k.to_u64()], pbytes))
+    }
+    let nixie_a: [u32; 6] = [KID_HUD2D_SCORE_NIXIE_1A, KID_HUD2D_SCORE_NIXIE_2A, KID_HUD2D_SCORE_NIXIE_3A,
+        KID_HUD2D_SCORE_NIXIE_4A, 0u32, 0u32]
+    let nixie_b: [u32; 6] = [0u32, KID_HUD2D_SCORE_NIXIE_2B, 0u32, KID_HUD2D_SCORE_NIXIE_4B,
+        KID_HUD2D_SCORE_NIXIE_6B, KID_HUD2D_SCORE_NIXIE_8B]
+    for k in 0u32..6u32 {
+        let slot = (p * 6u32 + k).to_u64()
+        vm.hud.score_nixie_a[slot] = if nixie_a[k.to_u64()] != 0u32 { lookup(vm, extend_crc(nixie_a[k.to_u64()], pbytes)) } else { 0u32 }
+        vm.hud.score_nixie_b[slot] = if nixie_b[k.to_u64()] != 0u32 { lookup(vm, extend_crc(nixie_b[k.to_u64()], pbytes)) } else { 0u32 }
+    }
+    if is_faceoff(vm) {
+        fail_with(mut vm, ERR_UNSUPPORTED, K_P2_FACEOFF)
+    }
+}
+
+// --- GetCurrentMultiplierFast 0x2b17b0 -----------------------------------
+
+/// Returns (multiplier, star_power_used ? 1 : 0). Spawns the note counter and
+/// streak scripts at the same run thresholds as the original.
+fn get_current_multiplier_fast(mut vm: Vm, blob: [u8], p: u32) -> (i32, u32) {
+    let run = player_num(vm, blob, p, K_CURRENT_RUN).to_i32()
+    let coop = is_coop(vm)
+    let slot = p
+    if coop {
+        slot = 0u32
+        // In co-op the disc sums both players' current_run.
+        run = player_num(vm, blob, 0u32, K_CURRENT_RUN).to_i32() + player_num(vm, blob, 1u32, K_CURRENT_RUN).to_i32()
+    }
+    let mult = 4i32
+    if run < 10i32 { mult = 1i32 } else if run < 20i32 { mult = 2i32 } else if run < 30i32 { mult = 3i32 }
+    let used = player_num(vm, blob, p, K_STAR_POWER_USED).to_i32()
+    let star = 0u32
+    if used == 1i32 {
+        mult *= 2i32
+        star = 1u32
+    }
+    if run >= 25i32 {
+        let slot_i = slot.to_u64()
+        let player_no = slot + 1u32
+        if vm.hud.counter_moved[slot_i] == 0u32 {
+            vm.hud.counter_moved[slot_i] = 1u32
+            let _ = start_script_2(mut vm, blob, K_HUD_MOVE_NOTE_SCOREBAR,
+                K_PLAYER, int(player_no.to_i32()), K_IN, int(1i32), 0u32)
+        } else {
+            let dial = 1u32
+            if run % 1000i32 == 0i32 { dial = 4u32 }
+            else if run % 100i32 == 0i32 { dial = 3u32 }
+            else if run % 10i32 == 0i32 { dial = 2u32 }
+            let _ = start_script_2(mut vm, blob, K_HUD_FLIP_NOTE_STREAK_NUM,
+                K_PLAYER, int(player_no.to_i32()), K_DIAL_NUM, int(dial.to_i32()), 0u32)
+        }
+        let gm = global_name_key(vm, K_GAME_MODE)
+        let allowed = gm != K_P2_BATTLE && global_int(vm, K_BOSS_BATTLE) == 0i32 &&
+            global_int(vm, K_IS_ATTRACT_MODE) == 0i32 && global_int(vm, K_END_CREDITS) == 0i32
+        if allowed {
+            let fire = run == 50i32 || (run >= 51i32 && run % 100i32 == 0i32)
+            if fire {
+                let _ = start_script_2(mut vm, blob, K_HUD_SHOW_NOTE_STREAK_COMBO,
+                    K_PLAYER, int(player_no.to_i32()), K_COMBO, int(run), 0u32)
+            }
+        }
+    }
+    // Counter digits: only shown once the counter has been moved in.
+    if vm.hud.counter_moved[slot.to_u64()] == 1u32 {
+        let digit: [i32; 4] = [0i32; 4]
+        let v = run
+        if v < 0i32 { v = 0i32 }
+        for k in 0u32..4u32 {
+            digit[k.to_u64()] = v % 10i32
+            v = v / 10i32
+        }
+        for k in 0u32..4u32 {
+            let id = vm.hud.note_digits[(slot * 4u32 + k).to_u64()]
+            if elem_present(vm, id) {
+                let _ = set_elem_text_int(mut vm, blob, id, digit[k.to_u64()])
+            }
+        }
+        let icon = vm.hud.counter_icon[slot.to_u64()]
+        if elem_present(vm, icon) {
+            let alpha = if run / 1000i32 != 0i32 { 0.0f32 } else { 1.0f32 }
+            set_elem_alpha(mut vm, icon, alpha, false)
+        }
+    }
+    (mult, star)
+}
+
+// --- animate_bulbs_up 0x2b2440 -------------------------------------------
+
+fn animate_bulbs_up(mut vm: Vm, blob: [u8], player: u32, step: f32, star: f32, anim_time: f32) {
+    let gm = global_name_key(vm, K_GAME_MODE)
+    if gm == K_P2_BATTLE || global_int(vm, K_BOSS_BATTLE) == 1i32 { return }
+    let pi = player.to_u64()
+    let cached = vm.hud.last_star[pi]
+    let falling = star < cached
+    let old_key = if player == 0u32 { K_OLD_ANIMATE_P1 } else { K_OLD_ANIMATE_P2 }
+    if !falling {
+        let old_v = global_num(vm, old_key)
+        if star < old_v { return }
+    }
+    let _ = set_global(mut vm, old_key, float(star))
+    let small = global_struct_field_num(vm, blob, K_G_HUD_2D_STRUCT_USED, K_SMALL_BULB_SCALE)
+    let _ = anim_time
+    let rem = star
+    for i in 0u32..6u32 {
+        let slot = (player * 6u32 + i).to_u64()
+        let tube = vm.hud.rock_tube[slot]
+        let full = vm.hud.rock_tube_full[slot]
+        if !elem_present(vm, tube) { return }
+        if !elem_present(vm, full) { return }
+        if step <= rem {
+            rem -= step
+            set_elem_scale(mut vm, tube, small * 0.8f32, 3.0f32, false)
+            set_elem_alpha(mut vm, full, 1.0f32, false)
+            set_elem_tag_float(mut vm, full, K_OLD_ALPHA, 1.0f32)
+        } else {
+            let frac = if step > 0.0f32 { rem / step } else { 0.0f32 }
+            rem -= step
+            set_elem_scale(mut vm, tube, small * 0.8f32, frac * 3.0f32, false)
+            set_elem_alpha(mut vm, full, frac, false)
+            if !falling {
+                set_elem_tag_float(mut vm, full, K_OLD_ALPHA, frac)
+            }
+        }
+        if rem < 0.0f32 { rem = 0.0f32 }
+    }
+}
+
+// --- UpdateScoreFastPerFrame 0x2b2a48 ------------------------------------
+
+fn update_score_fast_per_frame(mut vm: Vm, blob: [u8], base: u32) {
+    let ia = arg_since(vm, base, K_PLAYER_STATUS)
+    let ps = 0u32
+    if ia < vm.arg_count && vm.args[ia.to_u64()].value.kind == NAME { ps = vm.args[ia.to_u64()].value.a }
+    let p = if ps == K_PLAYER1_STATUS { 0u32 } else if ps == K_PLAYER2_STATUS { 1u32 } else {
+        fail_with(mut vm, ERR_UNSUPPORTED, K_PLAYER_STATUS)
+        return
+    }
+    let pi = p.to_u64()
+    let coop = is_coop(vm)
+    let faceoff = is_faceoff(vm)
+    // UpdateCurrentSectionName: it only does anything in training, which this
+    // port does not run. In every other game mode it returns immediately.
+    if global_name_key(vm, K_GAME_MODE) == qbkey("training") {
+        fail_with(mut vm, ERR_UNSUPPORTED, qbkey("training"))
+        return
+    }
+
+    // --- score text and its scale ----------------------------------------
+    let score_f = player_num(vm, blob, p, K_SCORE)
+    let score = score_f.to_i32()
+    if score != vm.hud.last_score[pi] {
+        vm.hud.last_score[pi] = score
+        let elem_slot = if coop { 0u64 } else { pi }
+        let id = vm.hud.score_text[elem_slot]
+        if elem_present(vm, id) {
+            let shown = if coop {
+                player_num(vm, blob, 0u32, K_SCORE).to_i32() + player_num(vm, blob, 1u32, K_SCORE).to_i32()
+            } else { score }
+            let len = set_elem_text_int(mut vm, blob, id, shown)
+            let limit = if coop { 6u32 } else { 5u32 }
+            if len > limit {
+                let frame_w = global_struct_field_num(vm, blob, K_G_HUD_2D_STRUCT_USED, K_SCORE_FRAME_WIDTH)
+                let ei = element_index(vm, id)
+                if ei != vm.screen.count {
+                    let w = vm.screen.elements[ei.to_u64()].dims_x
+                    if w > 0.0f32 {
+                        set_elem_scale(mut vm, id, frame_w / w, 1.0f32, false)
+                    }
+                }
+            }
+        }
+    }
+
+    // --- star power tubes ------------------------------------------------
+    let star_idx = if coop { 0u32 } else { p }
+    let star = player_num(vm, blob, star_idx, K_STAR_POWER_AMOUNT)
+    if star != vm.hud.last_star[star_idx.to_u64()] {
+        animate_bulbs_up(mut vm, blob, star_idx, 16.6667f32, star, 0.0f32)
+        vm.hud.last_star[star_idx.to_u64()] = star
+    }
+
+    // --- health and rock meter needle -----------------------------------
+    let health = player_num(vm, blob, p, K_CURRENT_HEALTH)
+    let health_scale = global_num(vm, K_HEALTH_SCALE)
+    let diff = health_scale - health
+    if diff != vm.hud.last_health[pi] {
+        // UpdateTimeInLead returns immediately for one player.
+        if global_int(vm, K_CURRENT_NUM_PLAYERS) != 1i32 {
+            fail_with(mut vm, ERR_UNSUPPORTED, K_CURRENT_NUM_PLAYERS)
+            return
+        }
+        vm.hud.last_health[pi] = diff
+        let needle_slot = if coop { 0u64 } else { pi }
+        let angle = 0.0f32
+        if coop {
+            let d0 = health_scale - player_num(vm, blob, 0u32, K_CURRENT_HEALTH)
+            let d1 = health_scale - player_num(vm, blob, 1u32, K_CURRENT_HEALTH)
+            let avg = (d0 + d1) * 0.5f32
+            angle = if health_scale != 0.0f32 { (avg / health_scale) * -148.0f32 + 74.0f32 } else { 74.0f32 }
+        } else {
+            angle = if health_scale != 0.0f32 { (diff / health_scale) * -84.0f32 + 42.0f32 } else { 42.0f32 }
+        }
+        if !faceoff {
+            set_elem_rot(mut vm, vm.hud.rock_needle[needle_slot], angle, true)
+        }
+        // Rock background and light alphas.
+        let pos_limit = if coop { 24.666668f32 } else { 14.0f32 }
+        let red_limit = if coop { 55.5f32 } else { 31.5f32 }
+        let bg_green = 0.0f32
+        let bg_yellow = 0.0f32
+        let light_green = 0.0f32
+        let light_yellow = 0.0f32
+        let light_red = 0.0f32
+        let flash_red = false
+        if angle > 0.0f32 {
+            if angle < pos_limit {
+                light_yellow = 1.0f32
+            } else {
+                light_green = 1.0f32
+            }
+            let ratio = angle / pos_limit
+            bg_green = if ratio > 1.0f32 { 1.0f32 } else { ratio }
+            bg_yellow = 1.0f32
+        } else if angle < 0.0f32 {
+            if -pos_limit < angle {
+                bg_yellow = std.f32.abs((angle + pos_limit) / -pos_limit)
+            } else {
+                bg_yellow = 0.0f32
+            }
+            if angle <= -red_limit { flash_red = true }
+            if -pos_limit < angle {
+                light_yellow = 1.0f32
+            } else {
+                light_red = 1.0f32
+            }
+        } else {
+            light_yellow = 1.0f32
+            bg_yellow = 1.0f32
+        }
+        set_elem_alpha(mut vm, vm.hud.rock_bg_green[needle_slot], bg_green, false)
+        set_elem_alpha(mut vm, vm.hud.rock_bg_yellow[needle_slot], bg_yellow, false)
+        set_elem_alpha(mut vm, vm.hud.rock_lights_green[needle_slot], light_green, false)
+        set_elem_alpha(mut vm, vm.hud.rock_lights_yellow[needle_slot], light_yellow, false)
+        set_elem_alpha(mut vm, vm.hud.rock_lights_red[needle_slot], light_red, false)
+        let player_no = star_idx + 1u32
+        let flash_key = if star_idx == 0u32 { KID_G_FLASH_RED_GOING_P1 } else { KID_G_FLASH_RED_GOING_P2 }
+        if flash_red {
+            if global_int(vm, flash_key) == 0i32 {
+                if player_no == 1u32 {
+                    let _ = start_script_0(mut vm, blob, K_HUD_FLASH_RED_BG_P1, 0u32)
+                } else {
+                    let _ = start_script_0(mut vm, blob, K_HUD_FLASH_RED_BG_P2, 0u32)
+                }
+            }
+        } else {
+            if global_int(vm, flash_key) == 1i32 {
+                let _ = start_script_1(mut vm, blob, K_HUD_FLASH_RED_BG_KILL,
+                    K_PLAYER, int(player_no.to_i32()), 0u32)
+            }
+        }
+    }
+
+    // --- multiplier, lights and note streak counter ----------------------
+    let run = player_num(vm, blob, p, K_CURRENT_RUN).to_i32()
+    if run != vm.hud.last_run[pi] {
+        vm.hud.last_run[pi] = run
+        let (mult, is_star) = get_current_multiplier_fast(mut vm, blob, p)
+        if mult != vm.hud.last_mult[pi] {
+            vm.hud.last_mult[pi] = mult
+            let light_slot = if coop { 0u64 } else { pi }
+            let first = vm.hud.score_light_noway[light_slot * 5u64]
+            if elem_present(vm, first) {
+                let tex0 = K_LIGHT_0
+                let tex1 = K_LIGHT_1
+                let tex2 = K_LIGHT_2
+                if is_star == 1u32 {
+                    tex0 = K_LIGHT_0_BLUE
+                    tex1 = K_LIGHT_1_BLUE
+                    tex2 = K_LIGHT_2_BLUE
+                } else if mult == 3i32 {
+                    tex0 = K_LIGHT_0_GREEN
+                    tex1 = K_LIGHT_1_GREEN
+                    tex2 = K_LIGHT_2_GREEN
+                } else if mult == 4i32 {
+                    tex0 = K_LIGHT_0_PURPLE
+                    tex1 = K_LIGHT_1_PURPLE
+                    tex2 = K_LIGHT_2_PURPLE
+                }
+                for k in 0u32..5u32 {
+                    let s = light_slot * 5u64 + k.to_u64()
+                    set_elem_texture(mut vm, vm.hud.score_light_noway[s], tex0)
+                    set_elem_texture(mut vm, vm.hud.score_light_half[s], tex1)
+                    set_elem_texture(mut vm, vm.hud.score_light_all[s], tex2)
+                }
+            }
+            // Nixie digits and blue star variants.
+            for k in 0u32..6u32 {
+                let s = light_slot * 6u64 + k.to_u64()
+                let ia_id = vm.hud.score_nixie_a[s]
+                let ib_id = vm.hud.score_nixie_b[s]
+                if MULTIPLIERS[k.to_u64()].to_i32() == mult {
+                    if is_star == 1u32 {
+                        if elem_present(vm, ib_id) { set_elem_alpha(mut vm, ib_id, 1.0f32, false) }
+                        if elem_present(vm, ia_id) { set_elem_alpha(mut vm, ia_id, 0.0f32, false) }
+                    } else {
+                        if elem_present(vm, ia_id) { set_elem_alpha(mut vm, ia_id, 1.0f32, false) }
+                    }
+                } else {
+                    if k != 0u32 && k != 2u32 && elem_present(vm, ib_id) {
+                        set_elem_alpha(mut vm, ib_id, 0.0f32, false)
+                    }
+                    if k != 4u32 && k != 5u32 && elem_present(vm, ia_id) {
+                        set_elem_alpha(mut vm, ia_id, 0.0f32, false)
+                    }
+                }
+            }
+        }
+        // Streak lights (10 bulbs): half lit on tens, full on twenties...
+        let streak = run
+        if coop {
+            streak = player_num(vm, blob, 0u32, K_CURRENT_RUN).to_i32() +
+                player_num(vm, blob, 1u32, K_CURRENT_RUN).to_i32()
+        }
+        let bulbs = 0i32
+        if streak >= 31i32 { bulbs = 10i32 }
+        else if streak >= 21i32 { bulbs = streak - 20i32 }
+        else if streak >= 11i32 { bulbs = streak - 10i32 }
+        else { bulbs = streak }
+        if bulbs < 0i32 { bulbs = 0i32 }
+        let light_slot = if coop { 0u64 } else { pi }
+        let first_half = vm.hud.score_light_half[light_slot * 5u64]
+        if elem_present(vm, first_half) {
+            let full = bulbs / 2i32
+            let odd = bulbs % 2i32 != 0i32
+            if bulbs < 2i32 {
+                for k in 0u32..5u32 {
+                    let s = light_slot * 5u64 + k.to_u64()
+                    set_elem_alpha(mut vm, vm.hud.score_light_half[s], 0.0f32, false)
+                    set_elem_alpha(mut vm, vm.hud.score_light_all[s], 0.0f32, false)
+                }
+            }
+            if odd {
+                let s = light_slot * 5u64 + full.to_u32().to_u64()
+                set_elem_alpha(mut vm, vm.hud.score_light_half[s], 1.0f32, false)
+            }
+            if full > 0i32 {
+                for k in 0i32..full {
+                    let s = light_slot * 5u64 + k.to_u32().to_u64()
+                    set_elem_alpha(mut vm, vm.hud.score_light_all[s], 1.0f32, false)
+                }
+            }
+        }
+    }
+}
+
+// --- ScriptKillPulsateStarPowerBulbs 0x2c9c80 ----------------------------
+
+fn elem_tag_num(vm: Vm, id: u32, key: u32, default_v: f32) -> f32 {
+    let v = tag(vm, id, key)
+    if is_number(v) { return number(v) }
+    default_v
+}
+
+fn kill_pulsate_star_power_bulbs(mut vm: Vm, base: u32) {
+    let ia = arg_since(vm, base, K_PLAYER)
+    let player = if ia < vm.arg_count { number(vm.args[ia.to_u64()].value).to_i32() } else { 0i32 }
+    let idx = player - 1i32
+    if idx < 0i32 || idx >= 2i32 { return }
+    let p = idx.to_u32()
+    for i in 0u32..6u32 {
+        let slot = (p * 6u32 + i).to_u64()
+        let tube = vm.hud.rock_tube[slot]
+        let full = vm.hud.rock_tube_full[slot]
+        if elem_present(vm, tube) {
+            set_elem_alpha(mut vm, tube, elem_tag_num(vm, tube, K_OLD_ALPHA, 1.0f32), true)
+        }
+        if elem_present(vm, full) {
+            set_elem_alpha(mut vm, full, elem_tag_num(vm, full, K_OLD_ALPHA, 1.0f32), true)
+        }
+    }
+    let glow_key = if p == 0u32 { K_HUD2D_ROCK_GLOW_P1 } else { K_HUD2D_ROCK_GLOW_P2 }
+    if elem_present(vm, glow_key) {
+        set_elem_alpha(mut vm, glow_key, 0.0f32, false)
+    }
+}
+
+// --- command entry points ------------------------------------------------
+
+pub fn hud_command(mut vm: Vm, blob: [u8], t: u64, id: u32, base: u32) -> bool {
+    let d = (vm.threads[t].depth - 1u32).to_u64()
+    if id == 0u32 {
+        update_score_fast_init(mut vm, blob, base)
+    } else if id == 1u32 {
+        update_score_fast_per_frame(mut vm, blob, base)
+    } else if id == 2u32 {
+        update_nixie(mut vm, base)
+    } else if id == 3u32 {
+        // wait_for_correct_frame_cfunc 0x2cf5d0
+        let ia = arg_since(vm, base, K_PLAYER)
+        let player = if ia < vm.arg_count { number(vm.args[ia.to_u64()].value).to_i32() } else { 0i32 }
+        let toggle = global_int(vm, K_CURRENT_FRAME_TOGGLE)
+        vm.threads[t].flag = if player == 1i32 { toggle == 1i32 } else { toggle == 0i32 }
+    } else if id == 4u32 {
+        // Front::ScriptGetScreenElementProps 0x1478f8: only `pos` is ported.
+        let e = id_element(mut vm, blob, base)
+        if e == vm.screen.count {
+            fail_with(mut vm, ERR_NO_ELEMENT, 0u32)
+        } else {
+            let el = vm.screen.elements[e.to_u64()]
+            set_param(mut vm, t, d, K_POS, pair(el.current.x, el.current.y))
+        }
+    } else if id == 5u32 {
+        // spawnscriptnow / CFuncs::ScriptSpawnScriptNow 0x25acf8
+        spawn_script_now(mut vm, blob, base)
+    } else if id == 6u32 {
+        // CFuncs::ScriptKillSpawnedScript 0x25b170
+        kill_spawned_script(mut vm, base)
+    } else if id == 7u32 {
+        // SoundEventFast: the VM records the event key for a host; no audio.
+        for i in base..vm.arg_count {
+            let v = vm.args[i.to_u64()].value
+            if v.kind == NAME {
+                vm.last_sound = v.a
+                vm.sound_events += 1u32
+                vm.threads[t].flag = true
+                return true
+            }
+        }
+        vm.threads[t].flag = true
+    } else if id == 8u32 {
+        kill_pulsate_star_power_bulbs(mut vm, base)
+    } else {
+        return false
+    }
+    true
+}
+
+fn spawn_script_now(mut vm: Vm, blob: [u8], base: u32) {
+    // First anonymous argument is the script name.
+    let a = anon_since(vm, base, 0u32)
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return
+    }
+    let script = vm.args[a.to_u64()].value.a
+    let params = Value {}
+    let sid = 0u32
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == K_PARAMS && f.value.kind == STRUCT { params = f.value }
+        else if f.key == K_ID && f.value.kind == NAME { sid = f.value.a }
+    }
+    let _ = start_script_struct(mut vm, blob, script, params, sid)
+}
+
+fn kill_spawned_script(mut vm: Vm, base: u32) {
+    let has_name = false
+    let name = 0u32
+    let has_id = false
+    let id = 0u32
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == K_NAME && f.value.kind == NAME { has_name = true; name = f.value.a }
+        else if f.key == K_ID && f.value.kind == NAME { has_id = true; id = f.value.a }
+    }
+    for t in 0u32..MAX_THREADS {
+        let ti = t.to_u64()
+        if !vm.threads[ti].active { continue }
+        if (has_name && vm.threads[ti].script == name) || (has_id && vm.threads[ti].spawn_id == id) {
+            vm.threads[ti].active = false
+            vm.threads[ti].depth = 0u32
+            vm.threads[ti].wait = Wait {}
+        }
+    }
+}
+
+/// For hosts and tests: replace a top-level field of a global struct
+/// (player1_status.score and the like). Copies the struct into the runtime
+/// pool on first write.
+pub fn set_global_member(mut vm: Vm, blob: [u8], global_key: u32, field_key: u32, v: Value) -> bool {
+    let gi = global_index(vm, global_key)
+    if gi == vm.global_count { return false }
+    let s = vm.globals[gi.to_u64()].value
+    if s.kind == NAME {
+        // A global that names another global struct: write that one.
+        let target = s.a
+        return set_global_member(mut vm, blob, target, field_key, v)
+    }
+    if s.kind != STRUCT { return false }
+    if s.a < HEAP {
+        if !reserve(mut vm, s.b) { return false }
+        let at = vm.heap_top
+        for k in 0u32..s.b {
+            vm.heap[(at + k).to_u64()] = item(vm, blob, s.a + k)
+        }
+        vm.heap_top += s.b
+        s = Value { kind: STRUCT, a: HEAP + at, b: s.b }
+        vm.globals[gi.to_u64()].value = s
+    }
+    let base = s.a - HEAP
+    for k in 0u32..s.b {
+        if vm.heap[(base + k).to_u64()].key == field_key {
+            vm.heap[(base + k).to_u64()].value = v
+            return true
+        }
+    }
+    false
+}

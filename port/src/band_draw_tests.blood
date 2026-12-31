@@ -1,0 +1,162 @@
+namespace gh3.banddraw
+
+// Synthetic data only: the mannequin of band_dummy.blood and hand-made values.
+
+fn close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.001 }
+
+fn still(d: [u8]) -> Vec<gh3.band.Xf> { pose(d, DUMMY_SWAY, 0.25, [], 0.0) }
+
+test "bones compose down the hierarchy" {
+    let d = dummy()
+    assert gh3.band.valid(d)
+    // A quarter of a second is frame 15, halfway between the two sway keys: no lean.
+    let w = still(d)
+    let hand = w[HAND_R.to_u64()]
+    assert close(hand.x, -0.78) && close(hand.y, 1.35) && close(hand.z, 0.0)
+}
+
+test "a clip blends between its keys and turns the children" {
+    let d = dummy()
+    let at_key = locals(d, DUMMY_SWAY, 0.0, [])
+    let halfway = locals(d, DUMMY_SWAY, 0.25, [])
+    let c = CHEST.to_u64()
+    assert close(at_key[c].qz, std.f32.sin(0.06))
+    assert close(halfway[c].qz, 0.0) && close(halfway[c].qw, 1.0)
+    let w = pose(d, DUMMY_SWAY, 0.0, [], 0.0)
+    let head = w[HEAD.to_u64()]
+    assert close(head.x, -0.36 * std.f32.sin(0.12)) && close(head.y, 1.1 + 0.36 * std.f32.cos(0.12))
+}
+
+test "a difference clip turns after the base and can be weighted out" {
+    let d = dummy()
+    let h = 0.70710677f32
+    let base = gh3.band.Xf { qx: h, qy: 0.0, qz: 0.0, qw: h, x: 1.0, y: 2.0, z: 3.0 }
+    let none = layered(d, Layer { clip: DUMMY_TAP, seconds: 0.0, weight: 0.0 }, FINGER_R, base)
+    assert close(none.qx, h) && close(none.qw, h) && close(none.x, 1.0)
+    // Base: y goes to z. Then the difference, 0.9 radians about z, leaves z alone. The other order would not.
+    let full = layered(d, Layer { clip: DUMMY_TAP, seconds: 0.0, weight: 1.0 }, FINGER_R, base)
+    let p = gh3.band.apply(full, gh3.band.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    assert close(p.x, 1.0) && close(p.y, 2.0) && close(p.z, 4.0)
+    let other = layered(d, Layer { clip: DUMMY_TAP, seconds: 0.0, weight: 1.0 }, CHEST, base)
+    assert close(other.qx, h) && close(other.qz, 0.0)
+}
+
+test "both hands reach their targets and take their rotation" {
+    let d = dummy()
+    for seconds in [0.0f32, 0.3f32, 0.5f32] {
+        let w = pose(d, DUMMY_SWAY, seconds, [], 1.0)
+        for i in 0u32..chain_count(d) {
+            let c = chain(d, i)
+            let hand = w[c.palm.to_u64()]
+            let target = w[c.target.to_u64()]
+            assert length(sub(origin(hand), origin(target))) < 0.002
+            assert close(std.f32.abs(hand.qw * target.qw + hand.qx * target.qx + hand.qy * target.qy + hand.qz * target.qz), 1.0)
+            // The bones keep their length.
+            assert close(length(sub(origin(w[c.fore.to_u64()]), origin(w[c.upper.to_u64()]))), 0.3)
+            assert close(length(sub(origin(hand), origin(w[c.fore.to_u64()]))), 0.28)
+        }
+    }
+}
+
+test "the elbow stops at its limit when the target is out of reach" {
+    let d = dummy()
+    let local = locals(d, DUMMY_SWAY, 0.25, [])
+    let grip = GRIP_R.to_u64()
+    let l = local[grip]
+    l.x = -3.0
+    local[grip] = l
+    let w = still(d)
+    world_into(d, local, mut w)
+    solve(d, chain(d, 0u32), 1.0, mut local, w)
+    world_into(d, local, mut w)
+    let upper = sub(origin(w[FORE_R.to_u64()]), origin(w[UPPER_R.to_u64()]))
+    let fore = sub(origin(w[HAND_R.to_u64()]), origin(w[FORE_R.to_u64()]))
+    assert close(dot(upper, fore) / (length(upper) * length(fore)), 0.97)
+}
+
+test "a skinned vertex is shared between its bones by weight" {
+    let d = dummy()
+    let w = still(d)
+    let head = w[HEAD.to_u64()]
+    head.x += 1.0
+    w[HEAD.to_u64()] = head
+    let m = moves(d, w)
+    // One vertex of CHEST and HEAD, half and half, at (0, 1, 0).
+    let v = Vec.new<u8>()
+    vertex(mut v, [0.0, 1.0, 0.0], 0.0, 0.0, 0u32, CHEST, HEAD, 16u32)
+    let mesh = gh3.band.Mesh { texture: 0u32, vertices: 0u64, vertex_count: 1u32, triangles: 0u64, triangle_count: 0u32 }
+    let p = gh3.band.skin(v, mesh, 0u32, m)
+    assert close(p.x, 0.5) && close(p.y, 1.0) && close(p.z, 0.0)
+}
+
+test "a textured triangle lands where the camera puts it, the nearer one in front" {
+    let data = Vec.new<u8>()
+    data.push_u32_le(gh3.raster.rgba(200u32, 100u32, 50u32, 255u32))
+    let tex = gh3.raster.texture_rgba(1u32, 1u32, 0u64)
+    let camera = Camera {
+        eye: gh3.band.Vec3 { x: 0.0, y: 0.0, z: 2.0 }, target: gh3.band.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        fov_y: 1.5707964,
+    }
+    let t = gh3.raster.target(8, 8)
+    let m = view_projection(camera, 1.0, t.near)
+    let fb = Vec.filled<u32>(64u64, 0u32)
+    let z = Vec.filled<f32>(64u64, 0.0)
+    // At distance 2 the view is 4 units tall: a unit is 2 pixels, the middle is (4, 4).
+    let near_colour = gh3.raster.rgba(128u32, 128u32, 128u32, 128u32)
+    let far_colour = gh3.raster.rgba(64u32, 64u32, 64u32, 128u32)
+    for pass in 0u32..2u32 {
+        gh3.raster.clear(mut fb, 0u32)
+        gh3.raster.clear_depth(mut z)
+        for n in 0u32..2u32 {
+            let near = (n == 0u32) == (pass == 0u32)
+            let depth = if near { 0.0f32 } else { -1.0f32 }
+            let colour = if near { near_colour } else { far_colour }
+            let s = if near { 1.0f32 } else { 1.5f32 }
+            let a = gh3.raster.transform(m, gh3.raster.Vertex { x: 0.0, y: s, z: depth, u: 0.0, v: 0.0, rgba: colour })
+            let b = gh3.raster.transform(m, gh3.raster.Vertex { x: 0.0, y: 0.0, z: depth, u: 0.0, v: 1.0, rgba: colour })
+            let c = gh3.raster.transform(m, gh3.raster.Vertex { x: s, y: 0.0, z: depth, u: 1.0, v: 1.0, rgba: colour })
+            let _ = gh3.raster.triangle(t, mut fb, mut z, gh3.raster.state(), tex, data, a, b, c)
+        }
+        assert fb[3u64 * 8u64 + 4u64] == gh3.raster.rgba(200u32, 100u32, 50u32, 255u32)
+        assert fb[0u64] == 0u32
+    }
+}
+
+
+test "pose_blend blends two clips at the endpoints and halfway" {
+    let d = dummy()
+    let pa = pose(d, DUMMY_SWAY, 0.0, [], 0.0)
+    let pb = pose(d, DUMMY_TAP, 0.0, [], 0.0)
+    let p0 = pose_blend(d, DUMMY_SWAY, 0.0, DUMMY_TAP, 0.0, 0.0, [], 0.0)
+    let p1 = pose_blend(d, DUMMY_SWAY, 0.0, DUMMY_TAP, 0.0, 1.0, [], 0.0)
+    let pm = pose_blend(d, DUMMY_SWAY, 0.0, DUMMY_TAP, 0.0, 0.5, [], 0.0)
+    let diff = 0.0f32
+    for b in 0u32..DUMMY_BONES {
+        let a = pa[b.to_u64()]
+        let c = pb[b.to_u64()]
+        let z = p0[b.to_u64()]
+        let o = p1[b.to_u64()]
+        let m = pm[b.to_u64()]
+        assert std.f32.abs(a.x - z.x) < 0.01 && std.f32.abs(a.y - z.y) < 0.01 &&
+            std.f32.abs(a.qx - z.qx) < 0.01 && std.f32.abs(a.qw - z.qw) < 0.01
+        assert std.f32.abs(c.x - o.x) < 0.01 && std.f32.abs(c.y - o.y) < 0.01 &&
+            std.f32.abs(c.qx - o.qx) < 0.01 && std.f32.abs(c.qw - o.qw) < 0.01
+        diff += std.f32.abs(c.x - a.x) + std.f32.abs(c.qx - a.qx)
+        assert std.f32.abs(m.x - (a.x + c.x) * 0.5) < 0.02
+    }
+    assert diff > 0.001
+}
+
+test "the mannequin is drawn" {
+    let d = dummy()
+    let t = gh3.raster.target(96, 108)
+    let fb = Vec.filled<u32>(10368u64, 0u32)
+    let z = Vec.filled<f32>(10368u64, 0.0)
+    let w = pose(d, DUMMY_SWAY, 0.25, [], 1.0)
+    let camera = Camera {
+        eye: gh3.band.Vec3 { x: 0.0, y: 0.9, z: 3.0 }, target: gh3.band.Vec3 { x: 0.0, y: 0.9, z: 0.0 }, fov_y: 0.7,
+    }
+    assert draw(t, mut fb, mut z, gh3.raster.state(), d, moves(d, w), camera) > 100u32
+    assert fb[54u64 * 96u64 + 48u64] != 0u32
+    assert fb[0u64] == 0u32
+}

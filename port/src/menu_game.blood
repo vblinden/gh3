@@ -1,0 +1,591 @@
+namespace gh3.qb
+
+// The main menu as the game drives it: the disc's create_main_menu through
+// gh3.menuscript, the menu's focus items (Up/Down, focus/unfocus handlers) and
+// the sub-screens behind the menu. docs/MENUFLOW.md describes the choices.
+//
+// This file sits in gh3.qb so it can call the VM's LaunchEvent path
+// (Obj::ScriptLaunchEvent), which the script namespace keeps private.
+
+pub const MENU_MAIN: u32 = 0u32
+pub const MENU_SONGS: u32 = 1u32
+pub const MENU_OPTIONS: u32 = 2u32
+pub const MENU_OPTION_SUB: u32 = 3u32
+/// The career difficulty and setlist screens (career.blood, docs/CAREER.md).
+pub const MENU_CAREER_DIFF: u32 = 4u32
+pub const MENU_CAREER_SETLIST: u32 = 5u32
+/// Any career flow screen not shown in the main-menu phase (newspaper, cash
+/// reward, encore/boss confirmation, fail and song-ended screens).
+pub const MENU_CAREER_RESULT: u32 = 6u32
+/// Quickplay's original flow screens (difficulty, setlist, result).
+pub const MENU_QUICKPLAY_DIFF: u32 = 7u32
+pub const MENU_QUICKPLAY_SETLIST: u32 = 8u32
+pub const MENU_QUICKPLAY_RESULT: u32 = 9u32
+
+/// Options category sub-screens built from the disc's create scripts.
+pub const SUB_NONE: u32 = 0u32
+pub const SUB_AUDIO: u32 = 1u32
+pub const SUB_VIDEO: u32 = 2u32
+pub const SUB_CONTROLLER: u32 = 3u32
+pub const SUB_DATA: u32 = 4u32
+pub const SUB_VIDEOS: u32 = 5u32
+/// The real create_top_rockers_menu {for_options = 1} screen.
+pub const SUB_ROCKERS: u32 = 6u32
+/// The real create_cheats_menu screen.
+pub const SUB_CHEATS: u32 = 7u32
+/// MANAGE BAND and the manage-band screen opened for an existing band.
+pub const SUB_CHOOSE_BAND: u32 = 8u32
+pub const SUB_MANAGE_BAND: u32 = 9u32
+/// The store hub and its category screens.
+pub const SUB_STORE: u32 = 10u32
+/// Band name entry (create_enter_band_name_menu) and the delete confirm
+/// popup (create_confirm_band_delete_menu) of the MANAGE BAND / THE STORE
+/// band flows.
+pub const SUB_ENTER_BAND_NAME: u32 = 11u32
+pub const SUB_CONFIRM_DELETE: u32 = 12u32
+/// The options CREDITS screen (create_credits_menu), opened from VIDEOS row 0.
+pub const SUB_CREDITS: u32 = 16u32
+/// The career flow VM (sub_vm) running the disc's career/reward scripts.
+pub const SUB_CAREER: u32 = 17u32
+/// The same sub_vm running the disc's co-op career scripts (docs/CAREER.md).
+pub const SUB_COOP_CAREER: u32 = 18u32
+/// The sub_vm running the disc's quickplay flow scripts (docs/QUICKPLAY.md).
+pub const SUB_QUICKPLAY: u32 = 19u32
+
+/// Which band flow the choose band / enter band name screen is in.
+/// MANAGE: OPTIONS -> MANAGE BAND (new band); RENAME: manager band Rename;
+/// STORE: OPTIONS -> THE STORE band picker (new band from there).
+pub const BAND_MODE_MANAGE: u32 = 0u32
+pub const BAND_MODE_RENAME: u32 = 1u32
+pub const BAND_MODE_STORE: u32 = 2u32
+/// The calibration screens opened from VIDEO and CONTROLLER.
+pub const SUB_CALIB_LAG: u32 = 13u32
+pub const SUB_CALIB_WHAMMY: u32 = 14u32
+pub const SUB_CALIB_STAR: u32 = 15u32
+
+/// Results of one sub-screen input step.
+pub const SUB_STEP_NONE: u32 = 0u32
+pub const SUB_STEP_BACK: u32 = 1u32
+pub const SUB_STEP_ACCEPT: u32 = 2u32
+pub const SUB_STEP_MOVE: u32 = 3u32
+/// Choose band on an existing band: the caller builds SUB_MANAGE_BAND.
+pub const SUB_STEP_OPEN_MANAGE: u32 = 4u32
+/// Manage band Back: the caller rebuilds SUB_CHOOSE_BAND.
+pub const SUB_STEP_BACK_CHOOSE: u32 = 5u32
+/// Choose band on an empty slot (or Rename): the caller builds
+/// SUB_ENTER_BAND_NAME with s.band_mode set.
+pub const SUB_STEP_OPEN_ENTER: u32 = 6u32
+/// A band name was entered (new band from MANAGE BAND): back to choose band.
+pub const SUB_STEP_ENTER_TO_CHOOSE: u32 = 7u32
+/// A band was renamed: back to manage band.
+pub const SUB_STEP_ENTER_TO_MANAGE: u32 = 8u32
+/// A new band was named from the STORE picker: open the store.
+pub const SUB_STEP_ENTER_TO_STORE: u32 = 9u32
+/// Back from enter band name: rebuild choose band in s.band_mode.
+pub const SUB_STEP_BACK_TO_CHOOSE: u32 = 10u32
+/// Back from the delete confirm (NO): rebuild manage band.
+pub const SUB_STEP_BACK_TO_MANAGE: u32 = 11u32
+/// Manage band Delete: build SUB_CONFIRM_DELETE.
+pub const SUB_STEP_OPEN_DELETE: u32 = 12u32
+/// Delete confirmed (YES): back to choose band.
+pub const SUB_STEP_DELETE_TO_CHOOSE: u32 = 13u32
+/// The STORE picker chose an existing band: open the store with s.band.
+pub const SUB_STEP_OPEN_STORE: u32 = 14u32
+/// The store hub Back: back to the choose band picker for the store.
+pub const SUB_STEP_BACK_STORE_PICKER: u32 = 15u32
+/// The store hub Back for the store opened from the career hub: rebuild the
+/// career character hub flow screen.
+pub const SUB_STEP_BACK_CAREER: u32 = 18u32
+/// VIDEOS row 0 (CREDITS): the caller builds SUB_CREDITS.
+pub const SUB_STEP_OPEN_CREDITS: u32 = 16u32
+/// Back (or the credits list finishing) leaves credits for VIDEOS.
+pub const SUB_STEP_BACK_CREDITS: u32 = 17u32
+
+pub const ACT_NONE: u32 = 0u32
+pub const ACT_QUICKPLAY: u32 = 1u32
+pub const ACT_OPTIONS: u32 = 2u32
+pub const ACT_NOT_PORTED: u32 = 3u32
+pub const ACT_CAREER: u32 = 4u32
+pub const ACT_COOP_CAREER: u32 = 5u32
+
+/// Results of one options-menu input step.
+pub const OPT_NONE: u32 = 0u32
+pub const OPT_BACK: u32 = 1u32
+pub const OPT_ACCEPT: u32 = 2u32
+
+/// The nine categories create_options_menu lists (menu_options.qb.q).
+pub const OPTION_COUNT: u32 = 9u32
+
+const INPUT_START: u32 = 1u32 << 8u32
+const INPUT_UP: u32 = 1u32 << 9u32
+const INPUT_DOWN: u32 = 1u32 << 10u32
+const INPUT_LEFT: u32 = 1u32 << 11u32
+const INPUT_RIGHT: u32 = 1u32 << 12u32
+const INPUT_ACCEPT: u32 = 1u32 << 13u32
+const INPUT_BACK: u32 = 1u32 << 14u32
+/// Input bit 31 is the bot, bit 30 blind; the menu only looks at the keys.
+const HINT_MS: f32 = 1500.0
+
+/// Menu state kept in Game: the main menu VM and the separate options menu
+/// VM (each ~385 KB), and where we are.
+@repr(C)
+pub struct MenuState {
+    pub vm: Vm = Vm {},
+    /// The options menu's own VM: create_options_menu, anim_float and the
+    /// focus handlers run there so the main menu keeps its VM, focus and
+    /// highlight. Rebuilt when OPTIONS is chosen again.
+    pub options_vm: Vm = Vm {},
+    /// The script menu was built and is in a usable state.
+    pub built: bool = false,
+    /// create_options_menu built in options_vm and its menu is shown.
+    pub options_built: bool = false,
+    /// The options category sub-screen's VM (rebuilt on every entry) and which
+    /// of create_audio/video/controller/data_settings_menu is shown.
+    pub sub_vm: Vm = Vm {},
+    pub sub_built: bool = false,
+    pub sub_kind: u32 = SUB_NONE,
+    /// Which options sub-screen a calibration screen returns to.
+    pub calib_return: u32 = SUB_NONE,
+    /// The values of the cheats and tuning globals in `vm`, for gameplay.
+    pub cheats: CheatState = CheatState {},
+    /// Focused child index among the sub-screen vmenu's focusable children
+    /// (and the focused hub row in the store).
+    pub sub_focus: u32 = 0u32,
+    /// The band slot (1..CAREER_BANDS) last chosen in the choose band menu;
+    /// the manage band screen shows its name. The script global current_band.
+    pub band: u32 = 1u32,
+    /// Which band flow is open (BAND_MODE_*).
+    pub band_mode: u32 = BAND_MODE_MANAGE,
+    /// The store was opened from the band picker (its Back returns there).
+    pub store_from_picker: bool = false,
+    /// The store was opened from the career character hub (Back rebuilds the
+    /// career hub flow screen).
+    pub store_from_career: bool = false,
+    /// The store's store_init_tags ran on the main VM's tags.
+    pub store_tags: bool = false,
+    /// Which store screen sub_vm shows while sub_kind == SUB_STORE.
+    pub store_screen: u32 = 0u32,
+    /// Building was attempted with a non-empty qb blob (do not retry errors).
+    pub tried: bool = false,
+    pub sub: u32 = MENU_MAIN,
+    /// Last selected venue level key (`$current_level` / `g_last_venue_selected`),
+    /// remembered across career, co-op and quickplay; 0 = none yet.
+    pub level: u32 = 0u32,
+    /// Index among the focusable children of vmenu_main_menu.
+    pub focus: u32 = 0u32,
+    /// Focused row of the options menu (0..8), kept in step with the script's
+    /// global menu_options_current_index (1..9).
+    pub option: u32 = 0u32,
+    /// Focus item + 1 whose "not yet ported" hint is showing, or 0.
+    pub hint_item: u32 = 0u32,
+    pub hint_ms: f32 = 0.0f32,
+    /// Single-player career screens, rules and last result.
+    pub career: gh3.career.CareerState = gh3.career.CareerState {},
+    /// Co-op career state, rules and last result.
+    pub coop: gh3.coopcareer.CoopState = gh3.coopcareer.CoopState {},
+    /// Quickplay state, rules and last result.
+    pub quickplay: gh3.quickplay.QuickplayState = gh3.quickplay.QuickplayState {},
+}
+
+pub fn menu_init(mut s: MenuState) {
+    s.built = false
+    s.options_built = false
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.calib_return = SUB_NONE
+    s.cheats = CheatState {}
+    s.sub_focus = 0u32
+    s.band = 1u32
+    s.band_mode = BAND_MODE_MANAGE
+    s.store_from_picker = false
+    s.store_from_career = false
+    s.store_tags = false
+    s.store_screen = 0u32
+    s.tried = false
+    s.sub = MENU_MAIN
+    s.level = 0u32
+    s.focus = 0u32
+    s.option = 0u32
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    gh3.career.init(mut s.career)
+    gh3.coopcareer.init(mut s.coop)
+    gh3.quickplay.init(mut s.quickplay)
+}
+
+/// The focusable text items under vmenu_main_menu, in the order the menu
+/// script made them: CAREER, CO-OP CAREER, QUICKPLAY, MULTIPLAYER, TRAINING,
+/// OPTIONS and DEBUG MENU (PS2 with enable_button_cheats = 1).
+pub fn menu_item_count(vm: Vm) -> u32 {
+    let parent = qbkey("vmenu_main_menu")
+    let n = 0u32
+    for i in 0u32..vm.screen.count {
+        let e = vm.screen.elements[i.to_u64()]
+        if e.parent == parent && e.kind == KIND_TEXT && e.focusable && !e.hidden { n += 1u32 }
+    }
+    n
+}
+
+pub fn menu_item_id(vm: Vm, index: u32) -> u32 {
+    let parent = qbkey("vmenu_main_menu")
+    let seen = 0u32
+    for i in 0u32..vm.screen.count {
+        let e = vm.screen.elements[i.to_u64()]
+        if e.parent == parent && e.kind == KIND_TEXT && e.focusable && !e.hidden {
+            if seen == index { return e.id }
+            seen += 1u32
+        }
+    }
+    0u32
+}
+
+pub fn menu_item_name(index: u32) -> str {
+    if index == 0u32 { "CAREER" }
+    else if index == 1u32 { "CO-OP CAREER" }
+    else if index == 2u32 { "QUICKPLAY" }
+    else if index == 3u32 { "MULTIPLAYER" }
+    else if index == 4u32 { "TRAINING" }
+    else if index == 5u32 { "OPTIONS" }
+    else if index == 6u32 { "DEBUG MENU" }
+    else { "" }
+}
+
+/// The action pad_choose selects for a menu item (main_menu_flow.qb.q).
+pub fn menu_action(index: u32) -> u32 {
+    if index == 0u32 { ACT_CAREER }
+    else if index == 1u32 { ACT_COOP_CAREER }
+    else if index == 2u32 { ACT_QUICKPLAY }
+    else if index == 5u32 { ACT_OPTIONS }
+    else { ACT_NOT_PORTED }
+}
+
+pub fn option_label(index: u32) -> str {
+    if index == 0u32 { "AUDIO" }
+    else if index == 1u32 { "VIDEO" }
+    else if index == 2u32 { "CONTROLLER" }
+    else if index == 3u32 { "MANAGE BAND" }
+    else if index == 4u32 { "SAVE / LOAD" }
+    else if index == 5u32 { "VIDEOS" }
+    else if index == 6u32 { "THE STORE" }
+    else if index == 7u32 { "TOP ROCKERS" }
+    else if index == 8u32 { "CHEATS" }
+    else { "" }
+}
+
+/// Front::ScriptLaunchEvent via Obj::ScriptLaunchEvent (0x1dc168): run the
+/// matching event_handlers on `target`. The script thread argument is only
+/// used by a CFunc handler; use an inactive thread with a depth so `command`
+/// has one to read, then restore it.
+pub fn menu_launch_event(mut vm: Vm, blob: [u8], event: str, target: u32) {
+    menu_launch_event_data(mut vm, blob, event, target, Value {})
+}
+
+/// The same with `data` struct fields merged into the handler parameters
+/// (pad events carry `device_num`).
+pub fn menu_launch_event_data(mut vm: Vm, blob: [u8], event: str, target: u32, data: Value) {
+    if vm.error != OK || target == 0u32 { return }
+    let ev = qbkey(event)
+    vm.last_event = ev
+    vm.last_event_target = target
+    vm.events += 1u32
+    let t = (MAX_THREADS - 1u32).to_u64()
+    let old_depth = vm.threads[t].depth
+    let old_flag = vm.threads[t].flag
+    vm.threads[t].depth = 1u32
+    launch_event(mut vm, blob, t, ev, target, data, 0u32)
+    vm.threads[t].depth = old_depth
+    vm.threads[t].flag = old_flag
+}
+
+/// Set up the VM and run the disc's setup_user_option_tags + create_main_menu.
+/// returns false when there is no qb blob or the script stops.
+pub fn menu_build(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    s.built = false
+    if blob.len() == 0u64 { return false }
+    s.tried = true
+    let ok = gh3.menuscript.build(mut s.vm, blob, art)
+    if !ok || s.vm.error != OK { return false }
+    s.built = true
+    s.sub = MENU_MAIN
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.sub_focus = 0u32
+    s.band = gh3.qb.number(gh3.qb.global_value(s.vm, qbkey("current_band"))).to_u32()
+    if s.band < 1u32 { s.band = 1u32 }
+    s.band_mode = BAND_MODE_MANAGE
+    s.store_from_picker = false
+    s.store_from_career = false
+    s.store_tags = false
+    s.store_screen = 0u32
+    s.focus = 0u32
+    s.option = 0u32
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    s.cheats = cheat_state(s.vm)
+    gh3.quickplay.ensure_tags(mut s.vm)
+    // create_main_menu ends with LaunchEvent focus vmenu_main_menu, which
+    // focuses the first focusable item (CAREER). Make sure it happened.
+    if gh3.qb.menu_item_count(s.vm) > 0u32 && s.vm.events == 0u32 {
+        let first = menu_item_id(s.vm, 0u32)
+        menu_launch_event(mut s.vm, blob, "focus", first)
+    }
+    true
+}
+
+/// Build once when a qb slice is available; stays false (plain song-list
+/// fallback) if there is none.
+pub fn menu_ensure_built(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    if s.built { return true }
+    if s.tried { return false }
+    if blob.len() == 0u64 { return false }
+    menu_build(mut s, blob, art)
+}
+
+/// Move the highlight to item `index` (mod item count), launching the
+/// unfocus event on the old item and focus on the new one.
+pub fn menu_focus_to(mut s: MenuState, blob: [u8], index: u32) -> bool {
+    if !s.built || s.vm.error != OK { return false }
+    let n = menu_item_count(s.vm)
+    if n == 0u32 { return false }
+    let target = index % n
+    if target == s.focus { return false }
+    let old = menu_item_id(s.vm, s.focus)
+    if old != 0u32 { menu_launch_event(mut s.vm, blob, "unfocus", old) }
+    let next = menu_item_id(s.vm, target)
+    if next != 0u32 { menu_launch_event(mut s.vm, blob, "focus", next) }
+    s.focus = target
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+fn accept_pressed(press: u32) -> bool {
+    let back = (press & INPUT_BACK) != 0u32
+    (press & INPUT_ACCEPT) != 0u32 || ((press & INPUT_START) != 0u32 && !back)
+}
+
+/// Main menu input: Up/Down move focus; accept (Enter/Start/Space on the
+/// hosts) selects the focused item. Returns one of the ACT_ constants.
+pub fn menu_step_main(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !s.built || s.sub != MENU_MAIN || s.vm.error != OK { return ACT_NONE }
+    let n = menu_item_count(s.vm)
+    if n == 0u32 { return ACT_NONE }
+    if (press & INPUT_UP) != 0u32 {
+        let up = if s.focus == 0u32 { n - 1u32 } else { s.focus - 1u32 }
+        let _ = menu_focus_to(mut s, blob, up)
+        return ACT_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        let _ = menu_focus_to(mut s, blob, (s.focus + 1u32) % n)
+        return ACT_NONE
+    }
+    if accept_pressed(press) {
+        let act = menu_action(s.focus)
+        if act == ACT_NOT_PORTED {
+            s.hint_item = s.focus + 1u32
+            s.hint_ms = HINT_MS
+        } else {
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+        }
+        return act
+    }
+    ACT_NONE
+}
+
+// --- options menu ---------------------------------------------------------
+
+/// The screen element id create_options_menu makes for row `index` (0..8):
+/// om_text_1 .. om_text_9.
+fn option_text_id(index: u32) -> u32 {
+    if index == 0u32 { qbkey("om_text_1") }
+    else if index == 1u32 { qbkey("om_text_2") }
+    else if index == 2u32 { qbkey("om_text_3") }
+    else if index == 3u32 { qbkey("om_text_4") }
+    else if index == 4u32 { qbkey("om_text_5") }
+    else if index == 5u32 { qbkey("om_text_6") }
+    else if index == 6u32 { qbkey("om_text_7") }
+    else if index == 7u32 { qbkey("om_text_8") }
+    else if index == 8u32 { qbkey("om_text_9") }
+    else { 0u32 }
+}
+
+/// Focused options row from the script global menu_options_current_index
+/// (1..9): options_change_index changes it and create_options_menu sets 1.
+fn script_option_index(vm: Vm) -> u32 {
+    let n = gh3.qb.number(gh3.qb.global_value(vm, qbkey("menu_options_current_index"))).to_i32()
+    if n >= 1i32 && n <= 9i32 { (n - 1i32).to_u32() } else { 0u32 }
+}
+
+/// Build a fresh options menu in options_vm, the original's flow-state create
+/// (options_select_option_fs -> create_options_menu), and show it. The main
+/// menu's VM and focus are left untouched.
+pub fn menu_enter_options(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    if !s.built || s.vm.error != OK { return false }
+    s.options_built = false
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    let ok = gh3.optionsscript.build(mut s.options_vm, blob, art)
+    if !ok || s.options_vm.error != OK { return false }
+    s.options_built = true
+    s.sub = MENU_OPTIONS
+    s.option = script_option_index(s.options_vm)
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+/// The original's flow-state destroy drops the options screen; here the
+/// options VM is simply no longer shown and is rebuilt on the next entry.
+pub fn menu_exit_options(mut s: MenuState) {
+    s.options_built = false
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.sub = MENU_MAIN
+    s.option = 0u32
+    s.band_mode = BAND_MODE_MANAGE
+    s.store_from_picker = false
+    s.store_from_career = false
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+}
+
+/// Move the options highlight with the script's own pad_up/pad_down handler:
+/// LaunchEvent on the focused row runs options_change_index, which wraps the
+/// global index 1..9, launches unfocus on the old row and focus on the new
+/// one (options_menu_hilight moves om_black_bg and retail_menu_focus recolours
+/// the text) and plays the scroll sound event through generic_menu_up_or_down_sound.
+fn options_move(mut s: MenuState, blob: [u8], up: bool) -> bool {
+    if !s.options_built || s.options_vm.error != OK { return false }
+    let target = option_text_id(s.option)
+    if target == 0u32 || !gh3.qb.element_exists(s.options_vm, target) { return false }
+    let event = if up { "pad_up" } else { "pad_down" }
+    menu_launch_event(mut s.options_vm, blob, event, target)
+    if s.options_vm.error != OK { return false }
+    s.option = script_option_index(s.options_vm)
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+/// Options input: Up/Down run the script's handler, Back returns OPT_BACK,
+/// accept (Enter/Start/Space) returns OPT_ACCEPT and sets the "not yet ported"
+/// hint because the sub-screens are not ported.
+pub fn menu_step_options(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !s.built || !s.options_built || s.sub != MENU_OPTIONS || s.options_vm.error != OK { return OPT_NONE }
+    if (press & INPUT_BACK) != 0u32 { return OPT_BACK }
+    if (press & INPUT_UP) != 0u32 {
+        let _ = options_move(mut s, blob, true)
+        return OPT_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        let _ = options_move(mut s, blob, false)
+        return OPT_NONE
+    }
+    if accept_pressed(press) {
+        if option_sub_kind(s.option) == SUB_NONE {
+            s.hint_item = s.option + 1u32
+            s.hint_ms = HINT_MS
+        } else {
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+        }
+        return OPT_ACCEPT
+    }
+    OPT_NONE
+}
+
+
+// --- career entry ---------------------------------------------------------
+
+/// CAREER from the main menu: seed the store/save tags if this is the first
+/// one (so earned cash and item unlocks share THE STORE's tags) and open the
+/// difficulty screen. The band slot is the current_band tag (band 1 on a new
+/// save; the choose-band screen is not run here, docs/CAREER.md).
+pub fn menu_enter_career(mut s: MenuState, blob: [u8]) -> bool {
+    if !s.built || s.vm.error != OK { return false }
+    store_ensure_tags(mut s)
+    gh3.career.ensure_tags(mut s.vm)
+    gh3.career.open(mut s.career, s.vm)
+    s.sub = MENU_CAREER_DIFF
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+/// CAREER from the main menu with the disc's career/reward flow VM. Seeds the
+/// tags as menu_enter_career does, then builds sub_vm and lets the original
+/// flow manager create the difficulty screen.
+pub fn menu_enter_career_flow(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    if !menu_enter_career(mut s, blob) { return false }
+    if !gh3.qb.career_flow_open(mut s, blob, art) {
+        s.sub = MENU_MAIN
+        gh3.career.close(mut s.career)
+        return false
+    }
+    true
+}
+
+/// CO-OP CAREER from the main menu: seed the shared store/career tags and the
+/// co-op tags, then open the difficulty screen with both players.
+pub fn menu_enter_coop_career(mut s: MenuState, blob: [u8]) -> bool {
+    if !s.built || s.vm.error != OK { return false }
+    store_ensure_tags(mut s)
+    gh3.coopcareer.ensure_tags(mut s.vm)
+    gh3.coopcareer.open(mut s.coop, s.vm)
+    s.sub = MENU_CAREER_DIFF
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+/// CO-OP CAREER from the main menu with the disc's co-op career flow VM.
+pub fn menu_enter_coop_career_flow(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    if !menu_enter_coop_career(mut s, blob) { return false }
+    if !gh3.qb.coop_flow_open(mut s, blob, art) {
+        s.sub = MENU_MAIN
+        gh3.coopcareer.close(mut s.coop)
+        return false
+    }
+    true
+}
+
+
+/// QUICKPLAY from the main menu: seed the quickplay/career store tags and
+/// open the disc's difficulty screen through the quickplay flow VM.
+pub fn menu_enter_quickplay_flow(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    if !s.built || s.vm.error != OK { return false }
+    gh3.quickplay.ensure_tags(mut s.vm)
+    if !gh3.qb.quickplay_flow_open(mut s, blob, art) {
+        s.sub = MENU_MAIN
+        gh3.quickplay.close(mut s.quickplay)
+        return false
+    }
+    true
+}
+
+/// Copy the career's store/reward tags back after the script sub-VM (store)
+/// may have changed them, and re-open the tag store if needed.
+pub fn menu_career_sync(mut s: MenuState) {
+    if s.store_tags && s.vm.error == OK {
+        gh3.career.ensure_tags(mut s.vm)
+        gh3.coopcareer.ensure_tags(mut s.vm)
+    }
+}
+
+/// A save's global tags were loaded into the main VM: keep them, mirror the
+/// active difficulty and mark the store tags as already seeded. Call from the
+/// save / load hook after applying the tags.
+pub fn menu_after_load(mut s: MenuState) {
+    // Fill any store/career tags a save made by an older build did not have
+    // (store_tag only adds missing keys; existing tags win).
+    gh3.qb.store_init_tags(mut s.vm)
+    gh3.career.after_load(mut s.vm)
+    gh3.coopcareer.after_load(mut s.vm)
+    gh3.quickplay.ensure_tags(mut s.vm)
+    if s.vm.error == OK { s.store_tags = true }
+}

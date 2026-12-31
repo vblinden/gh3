@@ -1,0 +1,1523 @@
+namespace gh3.qb
+
+// The disc's career / reward screens run in MenuState.sub_vm through the real
+// flow manager (start_flow_manager / ui_flow_manager_respond_to_action).
+// This file is the bridge: it seeds the VM globals/tags from the main VM's
+// career state, lets the original flow manager handle every menu-internal
+// transition, maps only the transitions that would enter gameplay/options or
+// the unported practice/tutorial/store screens, and dispatches pad events to
+// the scripts' own event handlers. docs/CAREER.md lists what runs and what is
+// mapped.
+
+/// One input step's result for game.blood.
+pub const CF_NONE: u32 = 0u32
+/// Back to the main menu (career closed).
+pub const CF_BACK_MAIN: u32 = 1u32
+/// Start the song at career.tier / career.slot.
+pub const CF_START_SONG: u32 = 2u32
+/// Restart the same career song (retry / restart warning).
+pub const CF_RETRY_SONG: u32 = 3u32
+/// A reward screen finished and the setlist (or another menu-phase career
+/// screen) is now in sub_vm: enter MENU.
+pub const CF_OPEN_MENU: u32 = 4u32
+/// A pause warning was cancelled: stay on the paused song and show the
+/// career pause flow screen again.
+pub const CF_BACK_TO_PAUSE: u32 = 5u32
+/// Pause -> Resume: close the pause flow screen and continue playing.
+pub const CF_RESUME: u32 = 6u32
+
+fn ckey(src: str) -> u32 { qbkey(src) }
+
+fn setgn(mut vm: Vm, name: str, v: Value) {
+    let _ = set_global(mut vm, ckey(name), v)
+}
+
+fn gvalue(vm: Vm, name: str) -> Value { global_value(vm, ckey(name)) }
+
+fn gname(vm: Vm, name: str) -> u32 {
+    let v = gvalue(vm, name)
+    if v.kind == NAME { v.a } else { 0u32 }
+}
+
+fn gint(vm: Vm, name: str) -> i32 {
+    let v = gvalue(vm, name)
+    if v.kind == INT { v.a.cast_signed() } else if v.kind == FLOAT { number(v).to_i32() } else { 0i32 }
+}
+
+fn tag_value(vm: Vm, section: str, key: str) -> Value {
+    global_tag(vm, ckey(section), ckey(key))
+}
+
+fn tag_i32(vm: Vm, section: str, key: str) -> i32 {
+    let v = tag_value(vm, section, key)
+    if v.kind == INT { v.a.cast_signed() } else if v.kind == FLOAT { number(v).to_i32() } else { 0i32 }
+}
+
+fn tag_name(vm: Vm, section: str, key: str) -> u32 {
+    let v = tag_value(vm, section, key)
+    if v.kind == NAME { v.a } else { 0u32 }
+}
+
+fn diff_value(d: u32) -> Value {
+    if d == 1u32 { name(ckey("medium")) } else if d == 2u32 { name(ckey("hard")) }
+    else if d == 3u32 { name(ckey("expert")) } else { name(ckey("easy")) }
+}
+
+fn diff_of_name(k: u32) -> u32 {
+    if k == ckey("medium") { 1u32 } else if k == ckey("hard") { 2u32 }
+    else if k == ckey("expert") { 3u32 } else { 0u32 }
+}
+
+fn song_name_key(song: u32) -> u32 { ckey(gh3.songs.name(song)) }
+
+fn flow_state_key(s: MenuState, blob: [u8]) -> u32 {
+    let arr = global_value(s.sub_vm, ckey("ui_flow_manager_state"))
+    if arr.kind != ARRAY || arr.b == 0u32 { return 0u32 }
+    let v = gh3.qb.array_item(s.sub_vm, blob, arr, 0u32)
+    if v.kind == NAME { v.a } else { 0u32 }
+}
+
+/// The desired setlist cursor after the last song (the same rule as
+/// career.after_result_cursor, without changing the last played song).
+fn result_cursor(s: MenuState) -> (u32, u32) {
+    if s.career.result.focus_valid {
+        if s.career.result.tier_unlocked != 0u32 {
+            return (s.career.result.tier_unlocked - 1u32, s.career.result.focus_slot)
+        }
+        return (s.career.tier, s.career.result.focus_slot)
+    }
+    (s.career.tier, s.career.slot)
+}
+
+fn status_get(vm: Vm, blob: [u8], field: str) -> Value {
+    gh3.qb.global_field(vm, blob, ckey("player1_status"), ckey(field))
+}
+
+fn status_set(mut vm: Vm, blob: [u8], field: str, v: Value) {
+    let _ = set_global_member(mut vm, blob, ckey("player1_status"), ckey(field), v)
+}
+
+fn is_menu_state_key(st: u32) -> bool {
+    st == ckey("career_choose_band_fs") || st == ckey("career_enter_band_name_fs") ||
+    st == ckey("career_no_band_fs") || st == ckey("career_select_difficulty_fs") ||
+    st == ckey("career_select_character_fs") || st == ckey("career_character_hub_fs") ||
+    st == ckey("career_select_outfit_fs") || st == ckey("career_select_style_fs") ||
+    st == ckey("career_select_guitar_fs") || st == ckey("career_select_guitar_finish_fs") ||
+    st == ckey("career_select_venue_fs") || st == ckey("career_setlist_fs")
+}
+
+fn is_warning_state_key(st: u32) -> bool {
+    st == ckey("career_quit_warning_fs") || st == ckey("career_restart_warning_fs") ||
+    st == ckey("career_practice_warning_fs") || st == ckey("career_lefty_flip_warning") ||
+    st == ckey("career_calibrate_lag_warning")
+}
+
+pub fn career_flow_is_menu_state(s: MenuState, blob: [u8]) -> bool {
+    is_menu_state_key(flow_state_key(s, blob))
+}
+
+pub fn career_flow_is_pause_overlay(s: MenuState, blob: [u8]) -> bool {
+    if !s.sub_built || s.sub_kind != SUB_CAREER { return false }
+    let st = flow_state_key(s, blob)
+    st == ckey("career_pause_fs") || st == ckey("career_pause_options_fs") ||
+    st == ckey("career_audio_settings_fs") || st == ckey("career_video_settings_fs") ||
+    st == ckey("career_controller_settings_fs") ||
+    st == ckey("career_calibrate_lag_fs") ||
+    st == ckey("calibrate_whammy_bar_fs") || st == ckey("calibrate_star_power_trigger_fs") ||
+    st == ckey("career_song_ended_fs") || is_warning_state_key(st)
+}
+
+fn element_has_text(vm: Vm, blob: [u8], id: u32, text: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    if e.kind != KIND_TEXT || e.text_len == 0u32 { return false }
+    let t = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = text
+    if t.len() != want.len() { return false }
+    for i in 0u64..t.len() {
+        if t[i] != want[i] { return false }
+    }
+    true
+}
+
+/// The main VM's `player1_character_params` mirrors the selected character,
+/// instrument, outfit and style so a fresh career VM and the original
+/// progression_pop_current/pop_bandtags read the latest choice.
+fn write_player_params(mut vm: Vm, blob: [u8]) {
+    let section = ckey("player1_character_params")
+    let cid = status_get(vm, blob, "character_id")
+    if cid.kind == NAME { set_global_tag(mut vm, section, ckey("character_id"), cid) }
+    let inst = status_get(vm, blob, "instrument_id")
+    if inst.kind == NAME { set_global_tag(mut vm, section, ckey("instrument_id"), inst) }
+    let outfit = status_get(vm, blob, "outfit")
+    if outfit.kind == INT || outfit.kind == FLOAT {
+        set_global_tag(mut vm, section, ckey("outfit"), int(number(outfit).to_i32()))
+    }
+    let style = status_get(vm, blob, "style")
+    if style.kind == INT || style.kind == FLOAT {
+        set_global_tag(mut vm, section, ckey("style"), int(number(style).to_i32()))
+    }
+}
+
+/// `failed_song_time` for the fail screen, which prints
+/// 100 * $failed_song_time / total_end_time. get_song_end_time reads note
+/// arrays the port keeps in charts.bin, so it returns its 2 ms default: pass
+/// the time that makes the script print the real percentage.
+pub fn failed_time(failed_ms: i32, end_ms: i32) -> Value {
+    let pct = if end_ms > 0i32 { failed_ms.to_f32() * 100.0 / end_ms.to_f32() } else { 0.0f32 }
+    let whole = std.f32.min(std.f32.max(pct, 0.0), 100.0).to_i32()
+    float((whole.to_f32() + 0.5) * 0.02)
+}
+
+fn sync_tags(mut s: MenuState, blob: [u8]) {
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    write_player_params(mut s.sub_vm, blob)
+    copy_tag_store(mut s.vm, s.sub_vm)
+}
+
+fn clear_select_flags(mut s: MenuState) {
+    if gint(s.sub_vm, "generic_select_monitor_p1_changed") != 0i32 {
+        setgn(mut s.sub_vm, "generic_select_monitor_p1_changed", int(0i32))
+    }
+    if gint(s.sub_vm, "generic_select_monitor_p2_changed") != 0i32 {
+        setgn(mut s.sub_vm, "generic_select_monitor_p2_changed", int(0i32))
+    }
+}
+
+fn item_key(item: u32) -> Value {
+    if item == gh3.career.NONE_ITEM || item >= gh3.campaign.ITEMS { return int(-1i32) }
+    name(ckey(gh3.campaign.ITEM_ID[item.to_u64()]))
+}
+
+/// Fill the script globals of the career VM from the canonical CareerState
+/// and the main VM's tags. `use_result` seeds the progression flags from the
+/// last WinResult; warnings and failures reset them like Progression_EndOfFirstUpdate.
+fn seed_career_vm(mut s: MenuState, blob: [u8], prev_tier1: u32, prev_song: u32,
+                  seed_song: u32, use_result: bool) {
+    let d = s.career.difficulty
+    setgn(mut s.sub_vm, "game_mode", name(ckey("p1_career")))
+    setgn(mut s.sub_vm, "current_difficulty", diff_value(d))
+    setgn(mut s.sub_vm, "current_difficulty2", diff_value(d))
+    setgn(mut s.sub_vm, "current_band", int(s.career.band.cast_signed()))
+    setgn(mut s.sub_vm, "current_song", name(song_name_key(seed_song)))
+    setgn(mut s.sub_vm, "current_song_qpak", name(ckey("none")))
+    setgn(mut s.sub_vm, "current_tab", name(ckey("tab_setlist")))
+    setgn(mut s.sub_vm, "current_transition", name(ckey("none")))
+    setgn(mut s.sub_vm, "current_starttime", int(0i32))
+    setgn(mut s.sub_vm, "current_endtime", int(0i32))
+    setgn(mut s.sub_vm, "current_speedfactor", float(1.0f32))
+    setgn(mut s.sub_vm, "is_network_game", int(0i32))
+    setgn(mut s.sub_vm, "is_demo_mode", int(0i32))
+    setgn(mut s.sub_vm, "end_credits", int(0i32))
+    setgn(mut s.sub_vm, "debug_playcredits_active", int(0i32))
+    setgn(mut s.sub_vm, "current_num_players", int(1i32))
+    setgn(mut s.sub_vm, "max_num_players", int(2i32))
+    setgn(mut s.sub_vm, "primary_controller", int(0i32))
+    setgn(mut s.sub_vm, "player1_device", int(0i32))
+    setgn(mut s.sub_vm, "player2_device", int(1i32))
+    setgn(mut s.sub_vm, "last_start_pressed_device", int(0i32))
+    setgn(mut s.sub_vm, "options_for_manage_band", int(0i32))
+    setgn(mut s.sub_vm, "select_battle_tutorial", int(0i32))
+    setgn(mut s.sub_vm, "g_pause_is_busy", int(0i32))
+    setgn(mut s.sub_vm, "g_do_pause_delay", int(0i32))
+    setgn(mut s.sub_vm, "playing_song", int(0i32))
+    setgn(mut s.sub_vm, "is_changing_levels", int(0i32))
+    setgn(mut s.sub_vm, "view_mode", int(0i32))
+    setgn(mut s.sub_vm, "show_boss_helper_screen", int(0i32))
+    setgn(mut s.sub_vm, "menu_flow_locked", int(0i32))
+    setgn(mut s.sub_vm, "transitions_locked", int(0i32))
+    setgn(mut s.sub_vm, "menu_flow_play_sound", int(1i32))
+    setgn(mut s.sub_vm, "disable_menu_sounds", int(0i32))
+    setgn(mut s.sub_vm, "isMenuMusicOn", int(1i32))
+    setgn(mut s.sub_vm, "old_song", name(ckey("none")))
+    setgn(mut s.sub_vm, "g_np_options_index", int(0i32))
+    setgn(mut s.sub_vm, "g_ss_mag_number", int(0i32))
+    setgn(mut s.sub_vm, "g_encore_ready", int(0i32))
+    setgn(mut s.sub_vm, "menu_guitar_battle_help_is_exiting", int(0i32))
+    setgn(mut s.sub_vm, "boss_wuss_out", int(0i32))
+    setgn(mut s.sub_vm, "debug_playcredits_active", int(0i32))
+    setgn(mut s.sub_vm, "is_boss_song", int(0i32))
+    setgn(mut s.sub_vm, "is_guitar_controller", int(0i32))
+    setgn(mut s.sub_vm, "failed_song_time", failed_time(s.career.last_failed_ms, s.career.last_song_end_ms))
+
+    // Hub / select / guitar-select state.
+    setgn(mut s.sub_vm, "g_hub_created", int(1i32))
+    setgn(mut s.sub_vm, "g_hub_characters_dirty", int(1i32))
+    setgn(mut s.sub_vm, "g_hub_destroy", int(0i32))
+    setgn(mut s.sub_vm, "g_hub_helpers_created", int(0i32))
+    setgn(mut s.sub_vm, "using_guitar_select_camera", int(0i32))
+    setgn(mut s.sub_vm, "lock_guitar_select_camera", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_camera_changing", int(0i32))
+    setgn(mut s.sub_vm, "generic_select_monitor_p1_changed", int(0i32))
+    setgn(mut s.sub_vm, "generic_select_monitor_p2_changed", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_safe_to_scroll_p1", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_safe_to_scroll_p2", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_scroll_ready_p1", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_scroll_ready_p2", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_choose_ready_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_choose_ready_p2", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_jumped_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_jumped_p2", int(0i32))
+    setgn(mut s.sub_vm, "g_character_select_icon_index_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_character_select_icon_index_p2", int(0i32))
+    setgn(mut s.sub_vm, "cs_total_guitarists_p1", int(0i32))
+    setgn(mut s.sub_vm, "cs_total_guitarists_p2", int(0i32))
+    setgn(mut s.sub_vm, "character_select_highlighted_character_p1", int(0i32))
+    setgn(mut s.sub_vm, "character_select_highlighted_character_p2", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_highlighted_guitar_p1", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_highlighted_guitar_p2", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_old_guitar_p1", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_old_guitar_p2", int(0i32))
+    setgn(mut s.sub_vm, "g_old_selected_guitar_index_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_old_selected_guitar_index_p2", int(0i32))
+    setgn(mut s.sub_vm, "gs_made_first_selection_bool_p1", int(0i32))
+    setgn(mut s.sub_vm, "gs_made_first_selection_bool_p2", int(0i32))
+    setgn(mut s.sub_vm, "gs_selected_brand_p1", int(0i32))
+    setgn(mut s.sub_vm, "gs_selected_brand_p2", int(0i32))
+    setgn(mut s.sub_vm, "gs_old_selected_brand_p1", int(0i32))
+    setgn(mut s.sub_vm, "gs_old_selected_brand_p2", int(0i32))
+    setgn(mut s.sub_vm, "os_made_first_selection_bool_p1", int(0i32))
+    setgn(mut s.sub_vm, "os_made_first_selection_bool_p2", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_p1", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_p2", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_old_p1", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_old_p2", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_style_p1", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_style_p2", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_style_old_p1", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_style_old_p2", int(0i32))
+
+    // Setlist / venue cursor. create_setlist_menu starts at 1/0 and pads down
+    // to setlist_previous_tier/song.
+    setgn(mut s.sub_vm, "setlist_selection_tier", int(1i32))
+    setgn(mut s.sub_vm, "setlist_selection_song", int(0i32))
+    setgn(mut s.sub_vm, "setlist_selection_index", int(0i32))
+    setgn(mut s.sub_vm, "setlist_selection_found", int(0i32))
+    setgn(mut s.sub_vm, "setlist_num_songs", int(0i32))
+    setgn(mut s.sub_vm, "setlist_previous_tier", int(prev_tier1.cast_signed()))
+    setgn(mut s.sub_vm, "setlist_previous_song", int(prev_song.cast_signed()))
+    setgn(mut s.sub_vm, "setlist_previous_tab", name(ckey("tab_setlist")))
+    setgn(mut s.sub_vm, "g_gh3_setlist", name(ckey("GH3_Career_Songs")))
+    setgn(mut s.sub_vm, "left_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "center_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "right_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "relative_screen_y_position", int(0i32))
+
+    // Progression result flags (Progression_EndOfFirstUpdate / TierComplete /
+    // UnlockTier / TierEncoreComplete / UnlockGuitar).
+    let r = s.career.result
+    let beat_game = false
+    let unlocked_tier = false
+    let sponsored = false
+    let completion_movie = false
+    let completion_tier = s.career.tier + 1u32
+    let guitar1 = gh3.career.NONE_ITEM
+    let guitar2 = gh3.career.NONE_ITEM
+    let unlock_type = ckey("guitar")
+    if use_result {
+        beat_game = r.career_complete
+        unlocked_tier = r.tier_unlocked != 0u32
+        sponsored = r.sponsored
+        completion_movie = r.movie_unlocked
+        if r.tier_complete != 0u32 { completion_tier = r.tier_complete }
+        guitar1 = r.item1
+        guitar2 = r.item2
+        if guitar1 != gh3.career.NONE_ITEM && guitar1 < gh3.campaign.ITEMS &&
+            gh3.campaign.ITEM_KIND[guitar1.to_u64()] == gh3.campaign.KIND_SECRET_BASS {
+            unlock_type = ckey("bass")
+        }
+    }
+    setgn(mut s.sub_vm, "progression_pop_count", int(0i32))
+    setgn(mut s.sub_vm, "progression_beat_game_last_song", int(if beat_game { 1i32 } else { 0i32 }))
+    setgn(mut s.sub_vm, "progression_unlock_tier_last_song", int(if unlocked_tier { 1i32 } else { 0i32 }))
+    setgn(mut s.sub_vm, "progression_got_sponsored_last_song", int(if sponsored { 1i32 } else { 0i32 }))
+    setgn(mut s.sub_vm, "progression_play_completion_movie", int(if completion_movie { 1i32 } else { 0i32 }))
+    setgn(mut s.sub_vm, "progression_completion_tier", int(completion_tier.cast_signed()))
+    setgn(mut s.sub_vm, "progression_unlocked_guitar", item_key(guitar1))
+    setgn(mut s.sub_vm, "progression_unlocked_guitar2", item_key(guitar2))
+    setgn(mut s.sub_vm, "progression_unlocked_type", name(unlock_type))
+
+    // Venue level: Progression_UnlockTier sets current_level to the new tier's
+    // venue; otherwise keep the last chosen venue.
+    let level = if unlocked_tier { gh3.career.venue_level(r.tier_unlocked - 1u32) }
+        else if s.career.level != 0u32 { s.career.level }
+        else { gh3.career.venue_level(s.career.tier) }
+    if unlocked_tier { s.career.level = level }
+    s.level = level
+    setgn(mut s.sub_vm, "current_level", name(level))
+    setgn(mut s.sub_vm, "g_last_venue_selected", name(level))
+    if s.built { gh3.venue.set_vm_level(mut s.vm, level) }
+
+    // player1_status from the main VM's player params and the last song.
+    let params = "player1_character_params"
+    let cid = tag_name(s.vm, params, "character_id")
+    if cid == 0u32 { cid = ckey("axel") }
+    let inst = tag_name(s.vm, params, "instrument_id")
+    if inst == 0u32 { inst = ckey(gh3.campaign.ITEM_ID[gh3.campaign.DEFAULT_GUITAR]) }
+    let outfit = tag_i32(s.vm, params, "outfit")
+    if outfit <= 0i32 { outfit = 1i32 }
+    let style = tag_i32(s.vm, params, "style")
+    if style <= 0i32 { style = 1i32 }
+    status_set(mut s.sub_vm, blob, "character_id", name(cid))
+    status_set(mut s.sub_vm, blob, "instrument_id", name(inst))
+    status_set(mut s.sub_vm, blob, "outfit", int(outfit))
+    status_set(mut s.sub_vm, blob, "style", int(style))
+    status_set(mut s.sub_vm, blob, "controller", int(0i32))
+    status_set(mut s.sub_vm, blob, "player", int(1i32))
+    status_set(mut s.sub_vm, blob, "bot_play", int(0i32))
+    status_set(mut s.sub_vm, blob, "score", int(s.career.last_score))
+    status_set(mut s.sub_vm, blob, "base_score", int(s.career.last_base_score))
+    status_set(mut s.sub_vm, blob, "stars", int(s.career.result.stars.cast_signed()))
+    status_set(mut s.sub_vm, blob, "new_cash", int(s.career.result.cash.cast_signed()))
+    status_set(mut s.sub_vm, blob, "notes_hit", int(s.career.last_notes_hit.cast_signed()))
+    status_set(mut s.sub_vm, blob, "total_notes", int(s.career.last_notes_total.cast_signed()))
+    status_set(mut s.sub_vm, blob, "best_run", int(s.career.last_best_run.cast_signed()))
+    status_set(mut s.sub_vm, blob, "sp_phrases_hit", int(s.career.last_sp_phrases_hit.cast_signed()))
+    status_set(mut s.sub_vm, blob, "sp_phrases_total", int(s.career.last_sp_phrases_total.cast_signed()))
+    status_set(mut s.sub_vm, blob, "current_health", float(s.career.last_health))
+    let _ = gh3.qb.set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("controller"), int(1i32))
+    let _ = gh3.qb.set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("player"), int(2i32))
+
+    // Detailed stats arrays read by create_detailed_stats_menu.
+    let hits: [u32; 48] = [0u32; 48]
+    let maxs: [u32; 48] = [0u32; 48]
+    for i in 0u64..48u64 {
+        hits[i] = s.career.last_section_hits[i]
+        maxs[i] = s.career.last_section_max[i]
+    }
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats"),
+        hits, s.career.last_section_count)
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats_max"),
+        maxs, s.career.last_section_count)
+}
+
+fn replace_vm(mut s: MenuState, blob: [u8], art: [u8], prev_tier1: u32, prev_song: u32,
+              seed_song: u32, use_result: bool) {
+    init(mut s.sub_vm, blob)
+    s.sub_vm.input_bits = s.vm.input_bits
+    s.sub_vm.whammy_input = s.vm.whammy_input
+    s.sub_vm.tilt_input = s.vm.tilt_input
+    gh3.menuscript.add_textures(mut s.sub_vm, art)
+    copy_tag_store(mut s.sub_vm, s.vm)
+    if s.career.result.boss_unlocked {
+        // create_battle_helper_menu reads Progression.boss_song as a checksum
+        // name for $battle_explanation_text.<boss_song>. The Blood rule stores
+        // the song index in the main tags (tests check it), so replace the
+        // script VM's copy with the name before the screen starts.
+        let boss = gh3.career.tier_song(s.career.tier, s.career.result.focus_slot)
+        set_global_tag(mut s.sub_vm, ckey("Progression"), ckey("boss_song"), name(song_name_key(boss)))
+    }
+    if s.career.result.encore_unlocked {
+        let encore = gh3.career.tier_song(s.career.tier, s.career.result.focus_slot)
+        set_global_tag(mut s.sub_vm, ckey("Progression"), ckey("encore_song"), name(song_name_key(encore)))
+    }
+    add_element(mut s.sub_vm, ckey("root_window"))
+    seed_career_vm(mut s, blob, prev_tier1, prev_song, seed_song, use_result)
+}
+
+fn start_state(mut s: MenuState, blob: [u8], state: str) {
+    arg(mut s.sub_vm, ckey("flow_state"), name(ckey(state)))
+    arg(mut s.sub_vm, ckey("player"), int(1i32))
+    spawn(mut s.sub_vm, blob, ckey("start_flow_manager"))
+}
+
+fn focus_list(s: MenuState, menu: u32, mut out: [u32; 64]) -> u32 {
+    let n = 0u32
+    for i in 0u32..element_count(s.sub_vm) {
+        let e = element_at(s.sub_vm, i)
+        if e.parent == menu && !e.hidden && focusable(s.sub_vm, e.id) {
+            if n < 64u32 { out[n.to_u64()] = e.id }
+            n += 1u32
+        }
+    }
+    n
+}
+
+/// The venue screen's poster items are direct children of a plain container
+/// alongside focusable-looking sprites; only the `venue_<n>` texts carry the
+/// script's event handlers.
+fn venue_list(s: MenuState, container: u32, mut out: [u32; 64]) -> u32 {
+    let n = 0u32
+    for i in 0u32..element_count(s.sub_vm) {
+        let e = element_at(s.sub_vm, i)
+        if e.parent == container && !e.hidden && focusable(s.sub_vm, e.id) &&
+            has_handlers(s.sub_vm, e.id) {
+            if n < 64u32 { out[n.to_u64()] = e.id }
+            n += 1u32
+        }
+    }
+    n
+}
+
+fn focus_child_id(s: MenuState, menu: u32, idx: u32) -> u32 {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 || idx >= n { return 0u32 }
+    list[idx.to_u64()]
+}
+
+fn has_child(vm: Vm, parent: u32, want: u32) -> bool {
+    for i in 0u32..element_count(vm) {
+        let e = element_at(vm, i)
+        if e.parent == parent && e.id == want { return true }
+    }
+    false
+}
+
+fn focus_at(mut s: MenuState, blob: [u8], menu: u32, idx: u32) {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    s.career.flow_focus = if idx < n { idx } else { 0u32 }
+    if n == 0u32 { return }
+    menu_launch_event(mut s.sub_vm, blob, "focus", list[s.career.flow_focus.to_u64()])
+}
+
+fn focus_move(mut s: MenuState, blob: [u8], menu: u32, up: bool) {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 { return }
+    let old = s.career.flow_focus
+    if old >= n { old = n - 1u32 }
+    let target = if up {
+        if old == 0u32 { n - 1u32 } else { old - 1u32 }
+    } else { (old + 1u32) % n }
+    if target == old { return }
+    menu_launch_event(mut s.sub_vm, blob, "unfocus", list[old.to_u64()])
+    menu_launch_event(mut s.sub_vm, blob, "focus", list[target.to_u64()])
+    s.career.flow_focus = target
+}
+
+fn flow_lock(mut s: MenuState, on: bool) {
+    setgn(mut s.sub_vm, "menu_flow_locked", int(if on { 1i32 } else { 0i32 }))
+}
+
+fn flow_respond(mut s: MenuState, blob: [u8], action: str) {
+    arg(mut s.sub_vm, ckey("action"), name(ckey(action)))
+    spawn(mut s.sub_vm, blob, ckey("ui_flow_manager_respond_to_action"))
+}
+
+fn band_first_play(vm: Vm, band: u32) -> i32 {
+    let b = if band >= 1u32 && band <= gh3.campaign.CAREER_BANDS { band } else { 1u32 }
+    let v = global_tag(vm, gh3.qb.band_name_key(b), ckey("first_play"))
+    if v.kind == INT { v.a.cast_signed() } else if v.kind == FLOAT { number(v).to_i32() } else { 1i32 }
+}
+
+/// main_menu_get_any_band_names_exist: any band slot with a name tag enters
+/// the choose-band screen; a fresh save enters the band-name screen.
+fn any_band_names(vm: Vm) -> bool {
+    let n = 5u32
+    for i in 1u32..=n {
+        if !gh3.qb.band_name_is_empty(vm, i) { return true }
+    }
+    false
+}
+
+fn sync_career_band(mut s: MenuState) {
+    let b = gint(s.sub_vm, "current_band")
+    if b >= 1i32 && b <= gh3.campaign.CAREER_BANDS.to_i32() {
+        s.band = b.cast_unsigned()
+        s.career.band = b.cast_unsigned()
+    }
+}
+
+fn title_id(idx: u32) -> u32 {
+    if idx == 1u32 { ckey("medium_title_text") } else if idx == 2u32 { ckey("hard_title_text") }
+    else if idx == 3u32 { ckey("expert_title_text") } else { ckey("easy_title_text") }
+}
+
+fn menu_focus_first(mut s: MenuState, blob: [u8], menu: u32, idx: u32) {
+    if !element_exists(s.sub_vm, menu) { return }
+    layout_menu(mut s.sub_vm, menu)
+    if !gh3.qb.menu_is_focused(s.sub_vm, menu) {
+        menu_launch_event(mut s.sub_vm, blob, "focus", menu)
+    }
+    s.career.flow_focus = idx
+}
+
+fn sync_setlist_selection(mut s: MenuState) {
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    let tier = gint(s.sub_vm, "setlist_selection_tier")
+    let song = gint(s.sub_vm, "setlist_selection_song")
+    if tier >= 1i32 && tier <= 8i32 && song >= 0i32 {
+        s.career.tier = (tier - 1i32).cast_unsigned()
+        s.career.slot = song.cast_unsigned()
+    }
+}
+
+fn initial_focus(mut s: MenuState, blob: [u8], st: u32) {
+    if st == ckey("career_choose_band_fs") {
+        menu_focus_first(mut s, blob, ckey("vmenu_choose_band"), 0u32)
+    } else if st == ckey("career_enter_band_name_fs") {
+        s.career.flow_focus = 0u32
+    } else if st == ckey("career_no_band_fs") {
+        menu_focus_first(mut s, blob, ckey("nb_vmenu"), 0u32)
+    } else if st == ckey("career_pause_fs") || st == ckey("career_pause_options_fs") {
+        menu_focus_first(mut s, blob, ckey("vmenu_pause"), 0u32)
+    } else if st == ckey("career_audio_settings_fs") {
+        menu_focus_first(mut s, blob, ckey("as_vmenu"), 0u32)
+    } else if st == ckey("career_calibrate_lag_fs") {
+        s.career.flow_focus = 0u32
+    } else if st == ckey("calibrate_whammy_bar_fs") || st == ckey("calibrate_star_power_trigger_fs") {
+        s.career.flow_focus = 0u32
+    } else if st == ckey("career_select_difficulty_fs") {
+        layout_menu(mut s.sub_vm, ckey("vmenu_select_difficulty"))
+        let idx = s.career.difficulty % 4u32
+        s.career.flow_focus = idx
+        let id = title_id(idx)
+        if element_exists(s.sub_vm, id) { menu_launch_event(mut s.sub_vm, blob, "focus", id) }
+    } else if st == ckey("career_character_hub_fs") {
+        menu_focus_first(mut s, blob, ckey("vmenu_character_hub_p1"), 0u32)
+    } else if st == ckey("career_song_ended_fs") {
+        menu_focus_first(mut s, blob, ckey("song_ended_vmenu"), 0u32)
+    } else if st == ckey("career_fail_song_fs") {
+        menu_focus_first(mut s, blob, ckey("fail_song_vmenu_id"), 0u32)
+    } else if st == ckey("career_encore_confirmation_fs") {
+        menu_focus_first(mut s, blob, ckey("ec_vmenu"), 0u32)
+    } else if is_warning_state_key(st) {
+        menu_focus_first(mut s, blob, ckey("pu_warning_vmenu"), 0u32)
+    } else if st == ckey("career_newspaper_fs") {
+        s.career.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+    } else if st == ckey("career_select_venue_fs") {
+        let n = 0u32
+        if element_exists(s.sub_vm, ckey("venue_container")) {
+            let list: [u32; 64] = [0u32; 64]
+            n = venue_list(s, ckey("venue_container"), mut list)
+            let idx = gint(s.sub_vm, "g_venue_index")
+            let u = if idx < 0i32 { 0u32 } else { idx.cast_unsigned() }
+            s.career.flow_focus = if u < n { u } else { 0u32 }
+        }
+    }
+}
+
+fn refresh_state(mut s: MenuState, blob: [u8]) {
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    let st = flow_state_key(s, blob)
+    if st != s.career.flow_state {
+        s.career.flow_state = st
+        s.career.flow_focus = 0u32
+        s.career.flow_ui = 0u32
+        if st == ckey("career_select_difficulty_fs") || st == ckey("career_choose_band_fs") ||
+            st == ckey("career_enter_band_name_fs") || st == ckey("career_no_band_fs") {
+            s.sub = MENU_CAREER_DIFF
+        } else if st == ckey("career_setlist_fs") { s.sub = MENU_CAREER_SETLIST }
+        else if st != 0u32 { s.sub = MENU_CAREER_RESULT }
+        initial_focus(mut s, blob, st)
+    }
+    sync_career_band(mut s)
+    if st == ckey("career_select_difficulty_fs") {
+        let counts: [u32; 4] = [0u32; 4]
+        for d in 0u32..4u32 { counts[d.to_u64()] = gh3.career.completed_count(s.vm, d) }
+        gh3.qb.set_completion_counts(mut s.sub_vm, blob, counts)
+    }
+    // Internal style / finish sub-menus created by the screen's choose handler.
+    if st == ckey("career_select_outfit_fs") {
+        let sm = ckey("vmenu_outfit_style_menu_p1")
+        let list: [u32; 64] = [0u32; 64]
+        let n = if element_exists(s.sub_vm, sm) { focus_list(s, sm, mut list) } else { 0u32 }
+        if n > 0u32 && s.career.flow_ui != 1u32 {
+            s.career.flow_ui = 1u32
+            s.career.flow_focus = 0u32
+            menu_focus_first(mut s, blob, sm, 0u32)
+        } else if n == 0u32 && s.career.flow_ui == 1u32 {
+            s.career.flow_ui = 0u32
+            s.career.flow_focus = 0u32
+        }
+    } else if st == ckey("career_select_guitar_fs") {
+        let sm = ckey("vmenu_guitar_finish_menu_p1")
+        let list: [u32; 64] = [0u32; 64]
+        let n = if element_exists(s.sub_vm, sm) { focus_list(s, sm, mut list) } else { 0u32 }
+        if n > 0u32 && s.career.flow_ui != 1u32 {
+            s.career.flow_ui = 1u32
+            s.career.flow_focus = 0u32
+            menu_focus_first(mut s, blob, sm, 0u32)
+        } else if n == 0u32 && s.career.flow_ui == 1u32 && !element_exists(s.sub_vm, sm) {
+            s.career.flow_ui = 0u32
+            s.career.flow_focus = 0u32
+        }
+    }
+    let lvl = gh3.venue.vm_level(s.sub_vm)
+    if lvl != 0u32 {
+        s.career.level = lvl
+        s.level = lvl
+        if s.built { gh3.venue.set_vm_level(mut s.vm, lvl) }
+    }
+    if st == ckey("career_setlist_fs") { sync_setlist_selection(mut s) }
+    if is_menu_state_key(st) && s.career.in_song { s.career.in_song = false }
+}
+
+fn enter_state(mut s: MenuState, blob: [u8], art: [u8], state: str, prev_tier1: u32,
+               prev_song: u32, use_result: bool) {
+    let k = ckey(state)
+    let menu_state = is_menu_state_key(k)
+    let seed_song = if menu_state && prev_tier1 >= 1u32 && prev_tier1 <= 8u32 &&
+        prev_song < gh3.career.tier_size(prev_tier1 - 1u32) {
+        gh3.career.tier_song(prev_tier1 - 1u32, prev_song)
+    } else {
+        gh3.career.tier_song(s.career.tier, s.career.slot)
+    }
+    replace_vm(mut s, blob, art, prev_tier1, prev_song, seed_song, use_result)
+    start_state(mut s, blob, state)
+    s.sub_built = true
+    s.sub_kind = SUB_CAREER
+    s.career.flow_state = 0u32
+    s.career.flow_focus = 0u32
+    s.career.flow_ui = 0u32
+    refresh_state(mut s, blob)
+    sync_tags(mut s, blob)
+}
+
+/// Open CAREER from the main menu: main_menu_career_flow_state_func checks
+/// whether any band has a name. A fresh save enters the band-name screen
+/// (career_enter_band_name_fs); an existing band enters career_choose_band_fs.
+pub fn career_flow_open(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    // Seed the VM first so the name tags are available for the entry check.
+    let state = if !any_band_names(s.vm) { "career_enter_band_name_fs" } else { "career_choose_band_fs" }
+    enter_state(mut s, blob, art, state, 1u32, 0u32, false)
+    if s.sub_vm.error != OK {
+        s.sub_built = false
+        s.sub_kind = SUB_NONE
+        return false
+    }
+    true
+}
+
+/// Rebuild the career flow at the character hub (Back from the store).
+pub fn career_flow_open_hub(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    gh3.career.ensure_tags(mut s.vm)
+    enter_state(mut s, blob, art, "career_character_hub_fs", s.career.tier + 1u32, s.career.slot, false)
+    if s.sub_vm.error != OK {
+        s.sub_built = false
+        s.sub_kind = SUB_NONE
+        return false
+    }
+    true
+}
+
+/// Hub VISIT STORE: set store_came_from to p1_career and open THE STORE in
+/// the options store VM; its Back returns to the career hub.
+pub fn career_flow_enter_store(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    if !s.sub_built || s.sub_kind != SUB_CAREER || s.sub_vm.error != OK { return false }
+    sync_career_band(mut s)
+    sync_tags(mut s, blob)
+    s.store_from_career = true
+    let ok = menu_enter_sub(mut s, blob, art, SUB_STORE)
+    if !ok { s.store_from_career = false }
+    ok
+}
+
+/// Pause pressed during a single-player career song: build the career flow
+/// VM at the original career_pause_fs screen over the paused song.
+pub fn career_flow_on_pause(mut s: MenuState, blob: [u8], art: [u8]) {
+    enter_state(mut s, blob, art, "career_pause_fs", s.career.tier + 1u32, s.career.slot, false)
+}
+
+pub fn career_flow_close(mut s: MenuState) {
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.sub = MENU_MAIN
+    s.career.flow_state = 0u32
+    s.career.flow_ui = 0u32
+    s.career.flow_focus = 0u32
+}
+
+/// After a won career song: enter the original flow state for the result
+/// (beat game, boss helper autosave/confirmation, encore confirmation, or
+/// newspaper). The main VM tags already hold the career.blood result.
+pub fn career_flow_on_won(mut s: MenuState, blob: [u8], art: [u8]) {
+    let (pt, ps) = result_cursor(s)
+    let state = if s.career.result.career_complete { "career_beat_game_fs" }
+        else if s.career.result.boss_unlocked { "career_autosave_boss_confirmation_fs" }
+        else if s.career.result.encore_unlocked { "career_encore_confirmation_fs" }
+        else { "career_newspaper_fs" }
+    enter_state(mut s, blob, art, state, pt + 1u32, ps, true)
+}
+
+/// After a failed career song: the original create_fail_song_menu flow state.
+pub fn career_flow_on_failed(mut s: MenuState, blob: [u8], art: [u8]) {
+    let (pt, ps) = result_cursor(s)
+    enter_state(mut s, blob, art, "career_fail_song_fs", pt + 1u32, ps, false)
+}
+
+/// Pause -> Quit: show the original quit warning screen (it transitions to
+/// the song-ended screen on QUIT).
+pub fn career_flow_on_quit_warning(mut s: MenuState, blob: [u8], art: [u8]) {
+    enter_state(mut s, blob, art, "career_quit_warning_fs", s.career.tier + 1u32,
+        s.career.slot, false)
+}
+
+/// Pause -> Restart: show the original restart warning screen.
+pub fn career_flow_on_restart_warning(mut s: MenuState, blob: [u8], art: [u8]) {
+    enter_state(mut s, blob, art, "career_restart_warning_fs", s.career.tier + 1u32,
+        s.career.slot, false)
+}
+
+/// Direct song-ended entry (kept for tests/preview); the game reaches it
+/// through career_quit_warning_fs.
+pub fn career_flow_on_song_ended(mut s: MenuState, blob: [u8], art: [u8]) {
+    let (pt, ps) = result_cursor(s)
+    enter_state(mut s, blob, art, "career_song_ended_fs", pt + 1u32, ps, false)
+}
+
+/// Return to the setlist at the current career selection (loading cancelled
+/// or direct entry).
+pub fn career_flow_enter_setlist(mut s: MenuState, blob: [u8], art: [u8]) {
+    enter_state(mut s, blob, art, "career_setlist_fs", s.career.tier + 1u32, s.career.slot, false)
+    s.career.in_song = false
+    sync_setlist_selection(mut s)
+}
+
+/// Advance the career VM (timed create scripts, morphs, spawned animations,
+/// movies and the autosave shell).
+pub fn career_flow_tick(mut s: MenuState, blob: [u8], song_ms: f32, dt: f32) {
+    if !s.sub_built || s.sub_kind != SUB_CAREER { return }
+    if s.sub_vm.error != OK { return }
+    // The port has no streaming menu music; keep Menu_Music_On's early return
+    // so its PreLoadStreamDone loop never occupies a thread.
+    if gint(s.sub_vm, "isMenuMusicOn") != 1i32 { setgn(mut s.sub_vm, "isMenuMusicOn", int(1i32)) }
+    gh3.qb.update(mut s.sub_vm, blob, song_ms, dt)
+    if s.sub_vm.error != OK { return }
+    clear_select_flags(mut s)
+    refresh_state(mut s, blob)
+    sync_tags(mut s, blob)
+}
+
+fn sync_career_level(mut s: MenuState) {
+    let lvl = gh3.venue.vm_level(s.sub_vm)
+    if lvl != 0u32 {
+        s.career.level = lvl
+        s.level = lvl
+        if s.built { gh3.venue.set_vm_level(mut s.vm, lvl) }
+    }
+}
+
+fn start_selected_song(mut s: MenuState, blob: [u8]) -> u32 {
+    sync_career_level(mut s)
+    sync_tags(mut s, blob)
+    gh3.career.mark_song_start(mut s.vm, mut s.career)
+    set_global_tag(mut s.vm, ckey("Progression"), ckey("current_difficulty"),
+        diff_value(s.career.difficulty))
+    s.career.in_song = true
+    CF_START_SONG
+}
+
+fn retry_selected_song(mut s: MenuState, blob: [u8]) -> u32 {
+    sync_career_level(mut s)
+    sync_tags(mut s, blob)
+    gh3.career.mark_song_start(mut s.vm, mut s.career)
+    s.career.in_song = true
+    CF_RETRY_SONG
+}
+
+fn step_difficulty(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if (press & INPUT_BACK) != 0u32 {
+        // career_select_difficulty_fs go_back -> career_choose_band_fs.
+        flow_respond(mut s, blob, "go_back")
+        return CF_NONE
+    }
+    let menu = ckey("vmenu_select_difficulty")
+    if (press & INPUT_UP) != 0u32 {
+        focus_move(mut s, blob, menu, true)
+        s.career.focus = s.career.flow_focus
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        focus_move(mut s, blob, menu, false)
+        s.career.focus = s.career.flow_focus
+    }
+    if accept_pressed(press) {
+        let idx = s.career.flow_focus % 4u32
+        if idx != s.career.difficulty {
+            gh3.career.set_difficulty(mut s.vm, mut s.career, idx)
+        }
+        s.career.tier = 0u32
+        s.career.slot = 0u32
+        s.career.level = gh3.career.venue_level(0u32)
+        s.career.result = gh3.career.WinResult {}
+        s.career.won = false
+        s.career.flow_focus = 0u32
+        s.career.flow_ui = 0u32
+        copy_tag_store(mut s.sub_vm, s.vm)
+        setgn(mut s.sub_vm, "current_difficulty", diff_value(idx))
+        setgn(mut s.sub_vm, "current_difficulty2", diff_value(idx))
+        setgn(mut s.sub_vm, "current_level", name(s.career.level))
+        setgn(mut s.sub_vm, "g_last_venue_selected", name(s.career.level))
+        setgn(mut s.sub_vm, "setlist_selection_tier", int(1i32))
+        setgn(mut s.sub_vm, "setlist_selection_song", int(0i32))
+        setgn(mut s.sub_vm, "setlist_selection_index", int(0i32))
+        setgn(mut s.sub_vm, "setlist_previous_tier", int(1i32))
+        setgn(mut s.sub_vm, "setlist_previous_song", int(0i32))
+        let id = title_id(idx)
+        if element_exists(s.sub_vm, id) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        }
+    }
+    CF_NONE
+}
+
+fn step_character_select(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_character_select_p1")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", menu) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", menu) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", menu) }
+    CF_NONE
+}
+
+fn step_choose_band(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_choose_band")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if (press & INPUT_BACK) != 0u32 { return CF_BACK_MAIN }
+    if accept_pressed(press) {
+        let id = focus_child_id(s, menu, s.career.flow_focus)
+        if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    }
+    CF_NONE
+}
+
+fn step_enter_band_name(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if s.sub_vm.error != OK { return CF_NONE }
+    let marker = ckey("ebn_marker")
+    if !element_exists(s.sub_vm, marker) { return CF_NONE }
+    if element_exists(s.sub_vm, ckey("ap_popup_container")) {
+        if accept_pressed(press) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", ckey("ap_popup_vmenu"))
+        }
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 {
+        let data = device_data(mut s.sub_vm, 0i32)
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_up", marker, data)
+        return CF_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        let data = device_data(mut s.sub_vm, 0i32)
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_down", marker, data)
+        return CF_NONE
+    }
+    if (press & INPUT_RIGHT) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", marker)
+        return CF_NONE
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        flow_lock(mut s, true)
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", marker)
+        flow_lock(mut s, false)
+        if s.sub_vm.error != OK { return CF_NONE }
+        if gint(s.sub_vm, "ebn_transitioning_back") != 0i32 {
+            let band = gint(s.sub_vm, "current_band").cast_unsigned()
+            if band_first_play(s.sub_vm, band) != 0i32 { return CF_BACK_MAIN }
+            // Existing band: back goes to career_choose_band_fs.
+            flow_respond(mut s, blob, "go_back")
+        }
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        // confirm_band_name writes the name/unique id tags and responds
+        // enter_band_name; invalid or duplicate names open the alert popup.
+        menu_launch_event(mut s.sub_vm, blob, "pad_start", marker)
+    }
+    CF_NONE
+}
+
+fn step_no_band(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("nb_vmenu")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        flow_respond(mut s, blob, "go_back")
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        let id = focus_child_id(s, menu, s.career.flow_focus)
+        if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+        else { flow_respond(mut s, blob, "continue") }
+    }
+    CF_NONE
+}
+
+fn step_hub(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_character_hub_p1")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+    if accept_pressed(press) {
+        let id = focus_child_id(s, menu, s.career.flow_focus)
+        if id != 0u32 {
+            if element_has_text(s.sub_vm, blob, id, "VISIT STORE") {
+                // character_hub_select_the_store's select_the_store action:
+                // set_store_came_from_p1_career then store_fs in the store VM.
+                let _ = career_flow_enter_store(mut s, blob, art)
+            } else {
+                menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            }
+        }
+    }
+    CF_NONE
+}
+
+fn step_outfit(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let sm = ckey("vmenu_outfit_style_menu_p1")
+    if element_exists(s.sub_vm, sm) {
+        let list: [u32; 64] = [0u32; 64]
+        let n = focus_list(s, sm, mut list)
+        if n > 0u32 {
+            if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, sm, true) }
+            if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, sm, false) }
+            if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", sm) }
+            if accept_pressed(press) {
+                let id = focus_child_id(s, sm, s.career.flow_focus)
+                if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+            }
+        }
+        return CF_NONE
+    }
+    let menu = ckey("vmenu_select_outfit_p1")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", menu) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", menu) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", menu) }
+    CF_NONE
+}
+
+fn step_guitar(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let sm = ckey("vmenu_guitar_finish_menu_p1")
+    if element_exists(s.sub_vm, sm) {
+        let list: [u32; 64] = [0u32; 64]
+        let n = focus_list(s, sm, mut list)
+        if n > 0u32 {
+            if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, sm, true) }
+            if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, sm, false) }
+            if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", sm) }
+            if accept_pressed(press) {
+                let id = focus_child_id(s, sm, s.career.flow_focus)
+                if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+            }
+        }
+        return CF_NONE
+    }
+    let menu = ckey("vmenu_select_guitar_p1")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", menu) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", menu) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", menu) }
+    CF_NONE
+}
+
+fn step_venue(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let container = ckey("venue_container")
+    if !element_exists(s.sub_vm, container) { return CF_NONE }
+    let list: [u32; 64] = [0u32; 64]
+    let n = venue_list(s, container, mut list)
+    if n == 0u32 { return CF_NONE }
+    let raw = gint(s.sub_vm, "g_venue_index")
+    let idx = if raw >= 0i32 && raw.cast_unsigned() < n { raw.cast_unsigned() } else { 0u32 }
+    s.career.flow_focus = idx
+    let id = list[idx.to_u64()]
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", id) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", id) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", id) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    CF_NONE
+}
+
+fn step_setlist(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_setlist")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_up", menu)
+        sync_setlist_selection(mut s)
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_down", menu)
+        sync_setlist_selection(mut s)
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", menu)
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        sync_setlist_selection(mut s)
+        let tier = s.career.tier
+        let slot = s.career.slot
+        if !gh3.career.song_unlocked(s.vm, tier, slot) { return CF_NONE }
+        let boss = gh3.career.is_boss(tier, slot)
+        if !boss { flow_lock(mut s, true) }
+        arg(mut s.sub_vm, ckey("tier"), int((tier + 1u32).cast_signed()))
+        arg(mut s.sub_vm, ckey("song_count"), int(slot.cast_signed()))
+        arg(mut s.sub_vm, ckey("device_num"), int(0i32))
+        spawn(mut s.sub_vm, blob, ckey("setlist_choose_song"))
+        if !boss { flow_lock(mut s, false) }
+        if s.sub_vm.error != OK { return CF_NONE }
+        if boss {
+            // setlist_choose_song's show_help transition created the real
+            // career_battle_help_fs screen.
+            return CF_NONE
+        }
+        return start_selected_song(mut s, blob)
+    }
+    CF_NONE
+}
+
+fn step_battle_help(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let st = flow_state_key(s, blob)
+    let target = ckey("who_wants_to_battle_text")
+    if (press & INPUT_BACK) != 0u32 {
+        if element_exists(s.sub_vm, target) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_back", target)
+        }
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        if st == ckey("career_battle_help_boss_confirmation_fs") {
+            let nt = tag_i32(s.vm, "Progression", "next_tier")
+            let ns = tag_i32(s.vm, "Progression", "next_song_count")
+            if nt >= 1i32 && ns >= 0i32 {
+                s.career.tier = (nt - 1i32).cast_unsigned()
+                s.career.slot = ns.cast_unsigned()
+            }
+        }
+        return start_selected_song(mut s, blob)
+    }
+    CF_NONE
+}
+
+fn step_encore(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    if gint(s.sub_vm, "g_encore_ready") == 0i32 { return CF_NONE }
+    let menu = ckey("ec_vmenu")
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if accept_pressed(press) || (press & INPUT_BACK) != 0u32 {
+        let list: [u32; 64] = [0u32; 64]
+        let n = focus_list(s, menu, mut list)
+        if n == 0u32 || s.career.flow_focus >= n { return CF_NONE }
+        let id = list[s.career.flow_focus.to_u64()]
+        let play_encore = has_child(s.sub_vm, id, ckey("ec_play_encore"))
+        let leave = (press & INPUT_BACK) != 0u32 ||
+            (accept_pressed(press) && !play_encore)
+        if leave {
+            // encore_leave's original quit action reaches career_newspaper_fs.
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+            return CF_NONE
+        }
+        flow_lock(mut s, true)
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        flow_lock(mut s, false)
+        if s.sub_vm.error != OK { return CF_NONE }
+        let nt = tag_i32(s.vm, "Progression", "next_tier")
+        let ns = tag_i32(s.vm, "Progression", "next_song_count")
+        if nt >= 1i32 && ns >= 0i32 {
+            s.career.tier = (nt - 1i32).cast_unsigned()
+            s.career.slot = ns.cast_unsigned()
+        }
+        return start_selected_song(mut s, blob)
+    }
+    CF_NONE
+}
+
+fn step_newspaper(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("newspaper_vmenu")
+    if (press & INPUT_UP) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_up", menu)
+        s.career.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+        return CF_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_down", menu)
+        s.career.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+        return CF_NONE
+    }
+    if !accept_pressed(press) { return CF_NONE }
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    let idx = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+    if n == 0u32 || idx >= n { return CF_NONE }
+    // The career newspaper has show_replay = 1: 0 CONTINUE, 1 RETRY SONG,
+    // 2 MORE STATS. Keep retry on Blood's song restart; let the original flow
+    // manager run CONTINUE and MORE STATS.
+    if idx == 1u32 && n >= 3u32 {
+        flow_lock(mut s, true)
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", list[idx.to_u64()])
+        flow_lock(mut s, false)
+        if s.sub_vm.error != OK { return CF_NONE }
+        return retry_selected_song(mut s, blob)
+    }
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", list[idx.to_u64()])
+    CF_NONE
+}
+
+fn step_cash(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !accept_pressed(press) && (press & INPUT_BACK) == 0u32 { return CF_NONE }
+    let id = ckey("continue_button")
+    if element_exists(s.sub_vm, id) {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    CF_NONE
+}
+
+fn step_detailed_stats(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let id = ckey("continue_text")
+    if !element_exists(s.sub_vm, id) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", id) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", id) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", id) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    CF_NONE
+}
+
+fn step_continue_button(mut s: MenuState, blob: [u8], press: u32, name_key: str, back_ok: bool) -> u32 {
+    if !accept_pressed(press) && !(back_ok && (press & INPUT_BACK) != 0u32) { return CF_NONE }
+    let id = ckey(name_key)
+    if element_exists(s.sub_vm, id) {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    CF_NONE
+}
+
+fn step_pause(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_pause")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if !accept_pressed(press) { return CF_NONE }
+    let id = focus_child_id(s, menu, s.career.flow_focus)
+    if id == 0u32 { return CF_NONE }
+    if has_child(s.sub_vm, id, ckey("pause_resume")) {
+        // Resume runs the original select_resume transition to
+        // career_play_song_fs; Blood owns the play phase that follows.
+        flow_respond(mut s, blob, "select_resume")
+        return CF_RESUME
+    }
+    if has_child(s.sub_vm, id, ckey("pause_debug_menu")) {
+        // debug_menu_fs / create_debugging_menu is not ported.
+        return CF_NONE
+    }
+    // Restart, Practice, Options and Quit rows carry the script's own
+    // ui_flow_manager_respond_to_action handlers.
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    CF_NONE
+}
+
+fn step_pause_options(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_pause")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        flow_respond(mut s, blob, "go_back")
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if !accept_pressed(press) { return CF_NONE }
+    let id = focus_child_id(s, menu, s.career.flow_focus)
+    if id == 0u32 { return CF_NONE }
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    CF_NONE
+}
+
+fn step_audio_settings(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("as_vmenu")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    let locked = number(global_value(s.sub_vm, ckey("audio_settings_locked"))) != 0.0
+    if locked {
+        let row = focus_child_id(s, menu, s.career.flow_focus)
+        if row != 0u32 {
+            if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", row) }
+            if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", row) }
+            if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", row) }
+        }
+        return CF_NONE
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        // career_audio_settings_fs go_back -> use_last_flow_state (the pause
+        // options screen it was opened from).
+        flow_respond(mut s, blob, "go_back")
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if accept_pressed(press) {
+        let row = focus_child_id(s, menu, s.career.flow_focus)
+        if row != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", row) }
+    }
+    CF_NONE
+}
+
+fn step_calibrate_lag(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let handler = ckey("cl_manual_adjust_handler")
+    let manual = element_exists(s.sub_vm, handler)
+    let menu = ckey("cl_vmenu")
+    let has_menu = element_exists(s.sub_vm, menu)
+    if (press & INPUT_BACK) != 0u32 {
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, "pad_back", handler)
+            return CF_NONE
+        }
+        // Leaving the in-game lag calibration restarts the song in the
+        // original flow (career_calibrate_autosave_fs / career_restart_song).
+        flow_lock(mut s, true)
+        if has_menu { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+        flow_lock(mut s, false)
+        if s.sub_vm.error != OK { return CF_NONE }
+        return retry_selected_song(mut s, blob)
+    }
+    if (press & INPUT_UP) != 0u32 || (press & INPUT_DOWN) != 0u32 {
+        let up = (press & INPUT_UP) != 0u32
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, if up { "pad_up" } else { "pad_down" }, handler)
+        } else if has_menu {
+            focus_move(mut s, blob, menu, up)
+        }
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", handler)
+            return CF_NONE
+        }
+        if has_menu {
+            let id = focus_child_id(s, menu, s.career.flow_focus)
+            if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+        }
+    }
+    CF_NONE
+}
+
+fn step_axis_calibration(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let st = flow_state_key(s, blob)
+    let id = if st == ckey("calibrate_whammy_bar_fs") { ckey("resting_message") } else { ckey("star_calibration_text") }
+    if !element_exists(s.sub_vm, id) {
+        if (press & INPUT_BACK) != 0u32 { flow_respond(mut s, blob, "go_back") }
+        return CF_NONE
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", id)
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        return CF_NONE
+    }
+    CF_NONE
+}
+
+fn song_is_boss_key(vm: Vm) -> bool {
+    let s = gname(vm, "current_song")
+    s == ckey("bosstom") || s == ckey("bossslash") || s == ckey("bossdevil")
+}
+
+fn step_warning(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    let _ = art
+    let st = flow_state_key(s, blob)
+    let menu = ckey("pu_warning_vmenu")
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    let choosing = accept_pressed(press)
+    let cancelling = (press & INPUT_BACK) != 0u32
+    if !choosing && !cancelling { return CF_NONE }
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 { return CF_NONE }
+    let idx = if s.career.flow_focus < n { s.career.flow_focus } else { 0u32 }
+    let id = list[idx.to_u64()]
+    let cancel = cancelling || idx == 0u32
+    if st == ckey("career_practice_warning_fs") {
+        if cancel {
+            // practice_warning_menu_select_cancel -> go_back (use_last_flow_state).
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", list[0u64])
+            return CF_NONE
+        }
+        let boss = song_is_boss_key(s.sub_vm)
+        let primary = gint(s.sub_vm, "primary_controller")
+        if boss && !is_guitar_controller(s.sub_vm, primary) {
+            // practice_warning_menu_select_practice forbids tutorial without
+            // a guitar controller.
+            return CF_NONE
+        }
+        // Run the script's own warning handler with the flow manager locked,
+        // then run the original career_go_to_practice_setup /
+        // career_go_to_tutorial_setup scripts. Full practice/tutorial
+        // gameplay is not ported, so the selected song starts through the
+        // existing Blood song path after the setup globals are written.
+        flow_lock(mut s, true)
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        flow_lock(mut s, false)
+        if s.sub_vm.error != OK { return CF_NONE }
+        if gint(s.sub_vm, "progression_pop_count") == 0i32 {
+            setgn(mut s.sub_vm, "progression_pop_count", int(1i32))
+        }
+        let setup = if boss { ckey("career_go_to_tutorial_setup") } else { ckey("career_go_to_practice_setup") }
+        spawn(mut s.sub_vm, blob, setup)
+        if s.sub_vm.error != OK { return CF_NONE }
+        return start_selected_song(mut s, blob)
+    }
+    if cancel {
+        // Cancel buttons run menu_flow_go_back (or the practice/warning cancel
+        // handler); the flow manager returns to career_pause_fs or the previous
+        // pause options screen.
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", list[0u64])
+        return CF_BACK_TO_PAUSE
+    }
+    if st == ckey("career_lefty_flip_warning") {
+        // menu_lefty_flip_warning_select_yes flips the user option and asks
+        // for the song restart; map that restart to Blood's retry.
+        flow_lock(mut s, true)
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        flow_lock(mut s, false)
+        if s.sub_vm.error != OK { return CF_NONE }
+        return retry_selected_song(mut s, blob)
+    }
+    if st == ckey("career_calibrate_lag_warning") {
+        // menu_calibrate_lag_warning_select_yes responds continue; the flow
+        // manager creates career_calibrate_lag_fs with create_calibrate_lag_menu.
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        return CF_NONE
+    }
+    if st == ckey("career_restart_warning_fs") {
+        flow_lock(mut s, true)
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        flow_lock(mut s, false)
+        if s.sub_vm.error != OK { return CF_NONE }
+        return retry_selected_song(mut s, blob)
+    }
+    if st == ckey("career_quit_warning_fs") {
+        // QUIT runs the original handler and the flow manager's transition to
+        // career_song_ended_fs (xenon_singleplayer_session_complete_uninit
+        // returns at once on PS2).
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    CF_NONE
+}
+
+fn step_fail(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    let _ = art
+    let menu = ckey("fail_song_vmenu_id")
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if (press & INPUT_BACK) != 0u32 { return CF_BACK_MAIN }
+    if !accept_pressed(press) { return CF_NONE }
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 || s.career.flow_focus >= n { return CF_NONE }
+    let id = list[s.career.flow_focus.to_u64()]
+    if has_child(s.sub_vm, id, ckey("song_failed_retry")) {
+        return retry_selected_song(mut s, blob)
+    }
+    if has_child(s.sub_vm, id, ckey("song_failed_new_song")) ||
+        has_child(s.sub_vm, id, ckey("song_failed_practice")) ||
+        has_child(s.sub_vm, id, ckey("song_failed_tutorial")) {
+        // The row handlers respond select_new_song / select_practice /
+        // select_tutorial and the flow manager enters the original states.
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        return CF_NONE
+    }
+    if has_child(s.sub_vm, id, ckey("song_failed_new_quit")) {
+        return CF_BACK_MAIN
+    }
+    CF_BACK_MAIN
+}
+
+fn step_song_ended(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("song_ended_vmenu")
+    if (press & INPUT_UP) != 0u32 { focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { focus_move(mut s, blob, menu, false) }
+    if (press & INPUT_BACK) != 0u32 { return CF_BACK_MAIN }
+    if !accept_pressed(press) { return CF_NONE }
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 || s.career.flow_focus >= n { return CF_NONE }
+    let id = list[s.career.flow_focus.to_u64()]
+    if has_child(s.sub_vm, id, ckey("song_ended_retry_text")) {
+        return retry_selected_song(mut s, blob)
+    }
+    if has_child(s.sub_vm, id, ckey("song_ended_new_song_text")) {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        return CF_NONE
+    }
+    CF_BACK_MAIN
+}
+
+/// One input edge on the active career script screen.
+pub fn career_flow_step(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    if !s.sub_built || s.sub_kind != SUB_CAREER || s.sub_vm.error != OK { return CF_NONE }
+    if s.sub_vm.movie.active { return CF_NONE }
+    let was_in_song = s.career.in_song
+    let st = flow_state_key(s, blob)
+    let code = if st == ckey("career_choose_band_fs") {
+        step_choose_band(mut s, blob, press)
+    } else if st == ckey("career_enter_band_name_fs") {
+        step_enter_band_name(mut s, blob, press)
+    } else if st == ckey("career_no_band_fs") {
+        step_no_band(mut s, blob, press)
+    } else if st == ckey("career_select_difficulty_fs") {
+        step_difficulty(mut s, blob, press)
+    } else if st == ckey("career_select_character_fs") {
+        step_character_select(mut s, blob, press)
+    } else if st == ckey("career_character_hub_fs") {
+        step_hub(mut s, blob, art, press)
+    } else if st == ckey("career_pause_fs") {
+        step_pause(mut s, blob, press)
+    } else if st == ckey("career_pause_options_fs") {
+        step_pause_options(mut s, blob, press)
+    } else if st == ckey("career_audio_settings_fs") {
+        step_audio_settings(mut s, blob, press)
+    } else if st == ckey("career_calibrate_lag_fs") {
+        step_calibrate_lag(mut s, blob, press)
+    } else if st == ckey("calibrate_whammy_bar_fs") ||
+        st == ckey("calibrate_star_power_trigger_fs") {
+        step_axis_calibration(mut s, blob, press)
+    } else if st == ckey("career_select_outfit_fs") {
+        step_outfit(mut s, blob, press)
+    } else if st == ckey("career_select_guitar_fs") {
+        step_guitar(mut s, blob, press)
+    } else if st == ckey("career_select_venue_fs") {
+        step_venue(mut s, blob, press)
+    } else if st == ckey("career_setlist_fs") {
+        step_setlist(mut s, blob, press)
+    } else if st == ckey("career_battle_help_fs") ||
+        st == ckey("career_battle_help_boss_confirmation_fs") {
+        step_battle_help(mut s, blob, press)
+    } else if st == ckey("career_encore_confirmation_fs") {
+        step_encore(mut s, blob, art, press)
+    } else if st == ckey("career_newspaper_fs") {
+        step_newspaper(mut s, blob, press)
+    } else if st == ckey("career_cash_reward_fs") {
+        step_cash(mut s, blob, press)
+    } else if st == ckey("career_detailed_stats_fs") {
+        step_detailed_stats(mut s, blob, press)
+    } else if st == ckey("career_sponsored_fs") {
+        step_continue_button(mut s, blob, press, "continue_text", false)
+    } else if st == ckey("career_unlock_1_fs") || st == ckey("career_unlock_2_fs") {
+        step_continue_button(mut s, blob, press, "continue_button", false)
+    } else if st == ckey("career_beat_game_fs") {
+        step_continue_button(mut s, blob, press, "continue_text", false)
+    } else if is_warning_state_key(st) {
+        step_warning(mut s, blob, art, press)
+    } else if st == ckey("career_fail_song_fs") {
+        step_fail(mut s, blob, art, press)
+    } else if st == ckey("career_song_ended_fs") {
+        step_song_ended(mut s, blob, press)
+    } else {
+        CF_NONE
+    }
+    if s.sub_vm.error != OK { return CF_NONE }
+    // VISIT STORE replaced the career VM with the options store VM; the
+    // menu phase's store branch takes over on the next frame.
+    if s.sub_kind != SUB_CAREER { return code }
+    clear_select_flags(mut s)
+    if code != CF_START_SONG && code != CF_RETRY_SONG {
+        refresh_state(mut s, blob)
+        sync_tags(mut s, blob)
+        if code == CF_NONE && was_in_song {
+            let now = flow_state_key(s, blob)
+            if is_menu_state_key(now) { code = CF_OPEN_MENU }
+        }
+    }
+    code
+}
+
+/// The selected setlist song (for the menu's music preview).
+pub fn career_flow_song(s: MenuState) -> u32 {
+    gh3.career.tier_song(s.career.tier, s.career.slot)
+}

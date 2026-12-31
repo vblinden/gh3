@@ -1,0 +1,214 @@
+namespace gh3.ps2savetest
+
+// The decoded PS2 progress file format (docs/PERSISTENCE.md): header,
+// CRCs, summary and data CStruct blocks (Script::WriteToBuffer).
+
+const FILE_SIZE: u64 = 263168u64
+const HEADER: u64 = 28u64
+
+fn pkey(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn pput(mut vm: gh3.qb.Vm, section: str, keyname: str, v: gh3.qb.Value) {
+    let sec = pkey(section)
+    let k = pkey(keyname)
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == sec && vm.global_tags[i.to_u64()].key == k {
+            vm.global_tags[i.to_u64()].value = v
+            return
+        }
+    }
+    vm.global_tags[vm.tag_count.to_u64()] = gh3.qb.GlobalTag { section: sec, key: k, value: v }
+    vm.tag_count += 1u32
+}
+
+fn pbytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn prd32(d: [u8], o: u64) -> u32 { gh3.draw.rd_u32(d, o) }
+
+fn pget(vm: gh3.qb.Vm, section: str, keyname: str) -> gh3.qb.Value {
+    gh3.qb.global_tag(vm, pkey(section), pkey(keyname))
+}
+
+fn find_tag(d: [u8], used: u32, name: u32) -> u8 {
+    let p = HEADER
+    while p + 5u64 < used.to_u64() {
+        if prd32(d, p + 1u64) == name && d[p] >= 1u8 && d[p] <= 26u8 { return d[p] }
+        p += 1u64
+    }
+    0u8
+}
+
+test "PS2 save format header, blocks and tag roundtrip" {
+    let blob = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    pput(mut vm, "user_options", "band_volume", gh3.qb.int(7i32))
+    pput(mut vm, "user_options", "lag_calibration", gh3.qb.float(37.5f32))
+    pput(mut vm, "user_options", "zero_float", gh3.qb.float(0.0f32))
+    pput(mut vm, "user_options", "zero_int", gh3.qb.int(0i32))
+    pput(mut vm, "user_options", "char", gh3.qb.name(pkey("slash")))
+    pput(mut vm, "band1_info_p1_career", "cash", gh3.qb.int(123456i32))
+    pput(mut vm, "Progression", "current_gamemode", gh3.qb.name(pkey("p2_coop")))
+    let name_bytes: [u8] = "The Test Band"
+    let rname = gh3.qb.alloc_rstring(mut vm, name_bytes, name_bytes.len().to_u32())
+    pput(mut vm, "band1_info_p1_career", "name", rname)
+
+    // Every integer width the original sIntegerWriteToBuffer uses.
+    pput(mut vm, "ints", "i1", gh3.qb.int(1i32))
+    pput(mut vm, "ints", "i255", gh3.qb.int(255i32))
+    pput(mut vm, "ints", "i256", gh3.qb.int(256i32))
+    pput(mut vm, "ints", "i65535", gh3.qb.int(65535i32))
+    pput(mut vm, "ints", "i65536", gh3.qb.int(65536i32))
+    pput(mut vm, "ints", "im1", gh3.qb.int(-1i32))
+    pput(mut vm, "ints", "im128", gh3.qb.int(-128i32))
+    pput(mut vm, "ints", "im129", gh3.qb.int(-129i32))
+    pput(mut vm, "ints", "im32768", gh3.qb.int(-32768i32))
+    pput(mut vm, "ints", "im32769", gh3.qb.int(-32769i32))
+
+    let buf = std.Vec.filled<u8>(FILE_SIZE, 0u8)
+    let out = std.Vec.view_of_mut(mut buf)
+    let n = gh3.ps2save.write(vm, blob, mut out)
+    assert n == 263168u32
+    // Header: CRC, summary CRC, summary size, extra 0/0, used size, version 54.
+    assert prd32(out, 24u64) == 54u32
+    assert prd32(out, 12u64) == 0u32 && prd32(out, 16u64) == 0u32
+    let used = prd32(out, 20u64)
+    let summary_size = prd32(out, 8u64)
+    assert used > 28u32 + summary_size && used < 263168u32
+    // Summary block: type 3 string field `filename` = "GH3Progress", then the
+    // struct terminator 0.
+    assert out[28u64] == 3u8
+    assert prd32(out, 29u64) == pkey("filename")
+    let want_name: [u8] = "GH3Progress"
+    for i in 0u64..want_name.len() {
+        assert out[33u64 + i] == want_name[i]
+    }
+    assert out[33u64 + want_name.len()] == 0u8
+    assert out[34u64 + want_name.len()] == 0u8
+    assert summary_size == 18u32
+    // Fill bytes after used are 0x69.
+    for i in used.to_u64()..used.to_u64() + 64u64 { assert out[i] == 0x69u8 }
+    assert out[263167u64] == 0x69u8
+    // Data block starts with the false boolean checksum (saveinvalid...).
+    let data = HEADER + summary_size.to_u64()
+    assert out[data] == 13u8
+    assert prd32(out, data + 1u64) == pkey("saveinvalidduetoleethacker")
+    assert prd32(out, data + 5u64) == pkey("false")
+    // Then the globaltags structure.
+    assert out[data + 9u64] == 10u8
+    assert prd32(out, data + 10u64) == pkey("globaltags")
+
+    // Round-trip into a fresh VM.
+    let vm2 = gh3.qb.Vm {}
+    assert gh3.ps2save.read_into(mut vm2, blob, out) == gh3.ps2save.OK
+    assert vm2.tag_count == vm.tag_count
+    assert pget(vm2, "user_options", "band_volume").kind == gh3.qb.INT
+    assert pget(vm2, "user_options", "band_volume").a == 7u32
+    assert pget(vm2, "user_options", "lag_calibration").a == std.f32.to_bits(37.5f32)
+    assert pget(vm2, "user_options", "zero_float").kind == gh3.qb.FLOAT
+    assert pget(vm2, "user_options", "zero_float").a == 0u32
+    assert pget(vm2, "user_options", "zero_int").kind == gh3.qb.INT
+    assert pget(vm2, "user_options", "zero_int").a == 0u32
+    let ch = pget(vm2, "user_options", "char")
+    assert ch.kind == gh3.qb.NAME && ch.a == pkey("slash")
+    let cash = pget(vm2, "band1_info_p1_career", "cash")
+    assert cash.kind == gh3.qb.INT && cash.a.cast_signed() == 123456i32
+    let gm = pget(vm2, "Progression", "current_gamemode")
+    assert gm.kind == gh3.qb.NAME && gm.a == pkey("p2_coop")
+    let nm = pget(vm2, "band1_info_p1_career", "name")
+    assert nm.kind == gh3.qb.RSTRING
+    assert pbytes_equal(gh3.qb.string_bytes(vm2, blob, nm), name_bytes)
+    assert pget(vm2, "ints", "i1").a.cast_signed() == 1i32
+    assert pget(vm2, "ints", "i255").a.cast_signed() == 255i32
+    assert pget(vm2, "ints", "i256").a.cast_signed() == 256i32
+    assert pget(vm2, "ints", "i65535").a.cast_signed() == 65535i32
+    assert pget(vm2, "ints", "i65536").a.cast_signed() == 65536i32
+    assert pget(vm2, "ints", "im1").a.cast_signed() == -1i32
+    assert pget(vm2, "ints", "im128").a.cast_signed() == -128i32
+    assert pget(vm2, "ints", "im129").a.cast_signed() == -129i32
+    assert pget(vm2, "ints", "im32768").a.cast_signed() == -32768i32
+    assert pget(vm2, "ints", "im32769").a.cast_signed() == -32769i32
+
+    // The integer encodings are the original compact type bytes.
+    // (A byte scan is enough here: key checksums are 4-byte values unlikely
+    // to occur as a tag+name alignment elsewhere; the known range above.)
+    assert find_tag(out, used, pkey("i1")) == 16u8
+    assert find_tag(out, used, pkey("i256")) == 17u8
+    assert find_tag(out, used, pkey("im1")) == 14u8
+    assert find_tag(out, used, pkey("im129")) == 15u8
+    assert find_tag(out, used, pkey("i65536")) == 1u8
+    assert find_tag(out, used, pkey("im32769")) == 1u8
+}
+
+test "PS2 save rejects malformed files and unsupported values" {
+    let blob = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    pput(mut vm, "user_options", "band_volume", gh3.qb.int(7i32))
+    let buf = std.Vec.filled<u8>(FILE_SIZE, 0u8)
+    let out = std.Vec.view_of_mut(mut buf)
+    assert gh3.ps2save.write(vm, blob, mut out) == 263168u32
+    let fresh = gh3.qb.Vm {}
+    assert gh3.ps2save.read_into(mut fresh, blob, out) == gh3.ps2save.OK
+    assert fresh.tag_count == 1u32
+
+    // Wrong size / version / header CRC / summary CRC / payload byte.
+    let small = out[0u64..100u64]
+    assert gh3.ps2save.read_into(mut fresh, blob, small) == gh3.ps2save.BAD_FORMAT
+    let keep = out[24u64]
+    out[24u64] = 53u8
+    assert gh3.ps2save.read_into(mut fresh, blob, out) == gh3.ps2save.BAD_FORMAT
+    out[24u64] = keep
+    out[0u64] = out[0u64] ^ 0xffu8
+    assert gh3.ps2save.read_into(mut fresh, blob, out) == gh3.ps2save.BAD_FORMAT
+    out[0u64] = out[0u64] ^ 0xffu8
+    // Header CRC still passes if we corrupt summary but redo header CRC? Just
+    // corrupt summary byte: header CRC also covers it, so recompute nothing;
+    // either check catches it. Test a wrong summary CRC field directly too.
+    out[4u64] = out[4u64] ^ 0xffu8
+    assert gh3.ps2save.read_into(mut fresh, blob, out) == gh3.ps2save.BAD_FORMAT
+    out[4u64] = out[4u64] ^ 0xffu8
+    let used = prd32(out, 20u64)
+    out[used.to_u64() - 2u64] = out[used.to_u64() - 2u64] ^ 0xffu8
+    assert gh3.ps2save.read_into(mut fresh, blob, out) == gh3.ps2save.BAD_FORMAT
+    assert fresh.tag_count == 1u32
+
+    // Unsupported tag kinds are refused, not silently dropped.
+    let bad = gh3.qb.Vm {}
+    pput(mut bad, "s", "vec", gh3.qb.Value { kind: gh3.qb.VECTOR, a: 0u32, b: 0u32 })
+    assert gh3.ps2save.write(bad, blob, mut out) == 0u32
+    let empty = gh3.qb.Vm {}
+    assert gh3.ps2save.write(empty, blob, mut out) == 263168u32
+    let e2 = gh3.qb.Vm {}
+    assert gh3.ps2save.read_into(mut e2, blob, out) == gh3.ps2save.OK
+    assert e2.tag_count == 0u32
+    // Small output buffer refused.
+    let tiny_buf = std.Vec.filled<u8>(100u64, 0u8)
+    let tiny = std.Vec.view_of_mut(mut tiny_buf)
+    assert gh3.ps2save.write(empty, blob, mut tiny) == 0u32
+}
+
+test "PS2 save carries the full 1536-tag store" {
+    let blob = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    for i in 0u32..1536u32 {
+        vm.global_tags[i.to_u64()] = gh3.qb.GlobalTag {
+            section: 0x5000u32 + (i % 41u32), key: 0x6000u32 + i, value: gh3.qb.int(i.to_i32())
+        }
+    }
+    vm.tag_count = 1536u32
+    let buf = std.Vec.filled<u8>(FILE_SIZE, 0u8)
+    let out = std.Vec.view_of_mut(mut buf)
+    assert gh3.ps2save.write(vm, blob, mut out) == 263168u32
+    let vm2 = gh3.qb.Vm {}
+    assert gh3.ps2save.read_into(mut vm2, blob, out) == gh3.ps2save.OK
+    assert vm2.tag_count == 1536u32
+    assert pget(vm2, "unused", "unused").kind == gh3.qb.NONE
+    for i in 0u32..1536u32 {
+        let sec = 0x5000u32 + (i % 41u32)
+        let v = gh3.qb.global_tag(vm2, sec, 0x6000u32 + i)
+        assert v.kind == gh3.qb.INT && v.a.cast_signed() == i.to_i32()
+    }
+}

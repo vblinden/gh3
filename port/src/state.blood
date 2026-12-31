@@ -1,0 +1,98 @@
+namespace gh3
+
+/// Everything the game remembers. The framebuffer comes first: the hosts
+/// show it. charts.bin and art.bin are not copied in here (CONTRACT.md).
+@repr(C)
+pub struct Game {
+    pub fb: [u32; 518400],
+    pub phase: u32,
+    pub song: u32,
+    /// The selected venue level key (`load_z_*`, the scripts' `$current_level`)
+    /// for this song; 0 = no selected venue, use the song's tier venue.
+    pub level: u32 = 0u32,
+    pub difficulty: u32,
+    /// Player 2's difficulty in co-op (`current_difficulty2`).
+    pub difficulty2: u32,
+    pub prev_input: u32,
+    /// Player 2's pad and previous pad state (co-op play).
+    pub prev_input2: u32,
+    pub coop_song: bool,
+    pub coop_p1_part: u32,
+    pub coop_p2_part: u32,
+    pub play2: gh3.play.Play,
+    pub hw2: gh3.highway.Highway,
+    pub first_note2: u32,
+    pub tilt_held2: bool,
+    pub song_ms: i32,
+    /// Song clock at the previous frame, for the length of a step.
+    pub last_ms: i32,
+    pub whammy: u32,
+    /// Last frame's tilt (right stick Y / keyboard Up) crossing the
+    /// calibrated star-power threshold, so holding it triggers only once.
+    pub tilt_held: bool,
+    /// Queued sounds and their raw loudness (menu_audio.blood).
+    pub snd: gh3.menuaudio.Queue,
+    /// Loudness of the song's guitar and band, 1000 = as recorded.
+    pub guitar_gain: f32,
+    pub band_gain: f32,
+    /// Menu: chosen line, its smooth position, and pause/end choice.
+    pub cursor: u32,
+    pub scroll: f32,
+    pub choice: u32,
+    /// Time in this phase, ms.
+    pub phase_ms: f32,
+    /// First note that can still be on the highway.
+    pub first_note: u32,
+    pub countoff: u32,
+    pub seed: u32,
+    /// Song time of the last hit, for the guitarist's strum clip (a sentinel before any).
+    pub hit_ms: i32,
+    pub play: gh3.play.Play,
+    pub hw: gh3.highway.Highway,
+    pub hud: gh3.hud.Hud,
+    /// Boss battle state (inactive outside the three career boss songs).
+    pub boss: gh3.boss.Boss,
+    /// Devil finish phase: first win waits in phase 6, then restarts at marker 37.
+    pub devil_finish: bool = false,
+    /// Host song clock start position: -count-in normally, marker 37 ms on the devil restart.
+    pub start_pos_ms: i32 = 0i32,
+    /// The song's intro transition (gh3.stage_draw.INTRO_*).
+    pub intro: u32 = 0u32,
+    /// "YOU'RE A / ROCK LEGEND!" overlay timer, ms.
+    pub rock_legend_ms: f32 = 0.0f32,
+    /// Bot attack trigger cooldown, ms; burst count of saved cards being fired.
+    pub bot_attack_cd_ms: f32 = 0.0f32,
+    pub bot_burst: u32 = 0u32,
+    /// The script main menu's VM and the current menu sub-screen.
+    pub menu: gh3.qb.MenuState,
+    /// Loading screen state while WAIT waits for audio and during its fade
+    /// over the first 0.3 s of PLAY (loading.blood, docs/MENUFLOW.md).
+    pub loading: gh3.loading.State = gh3.loading.State {},
+    /// Settings read from main VM user_options tags each frame (settings.blood).
+    pub settings: gh3.settings.Settings,
+    /// Save/load action requests from the DATA settings screen, the autosave
+    /// watcher and flows (gh3.save.request_*), and the PS2 memory-card dialog
+    /// state machine (save_dialog.blood, docs/PERSISTENCE.md).
+    pub save_ui: gh3.save.Dialog,
+    pub save_req: bool,
+    pub save_req_autosave: bool = true,
+    pub load_req: bool,
+    pub save_reload_sub: bool,
+    pub save_baseline: u64,
+    pub save_baseline_set: bool,
+    /// A tag changed: the host writes the save with no dialog.
+    pub save_silent: bool,
+    /// Last drained sound_events count of the main, options and sub VMs.
+    pub snd_main: u32,
+    pub snd_options: u32,
+    pub snd_sub: u32,
+    /// Scratch for the venue behind the highway: depth and one leaf's vertices.
+    pub depth: [f32; 518400],
+    /// What the last tick's stage picture depends on, for stage threads
+    /// (gh3.stagework); `stage_wanted` when that tick drew a song.
+    pub stage_in: [u32; 24] = [0u32; 24],
+    pub stage_wanted: bool = false,
+    /// The host put a threaded stage picture in `fb` for the coming tick.
+    pub stage_supplied: bool = false,
+    pub verts: [gh3.raster.ClipVertex; 4096],
+}

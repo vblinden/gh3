@@ -1,0 +1,1856 @@
+namespace gh3.careertests
+
+// Career rules, tags, progression graph, rewards, store integration and
+// drawing (docs/CAREER.md).
+
+const CTUP: u32 = 1u32 << 9u32
+const CTDOWN: u32 = 1u32 << 10u32
+const CTRIGHT: u32 = 1u32 << 12u32
+const CTACCEPT: u32 = 1u32 << 13u32
+const CTBACK: u32 = 1u32 << 14u32
+const CTDT: f32 = 1.0f32 / 60.0f32
+
+fn ckey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn cfile(path: str) -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn ctag(vm: gh3.qb.Vm, section: str, key: str) -> u32 {
+    let v = gh3.qb.global_tag(vm, ckey(section), ckey(key))
+    if v.kind == gh3.qb.INT { v.a } else { 0u32 }
+}
+
+fn ctag_is(vm: gh3.qb.Vm, section: str, key: str, want: u32) -> bool {
+    ctag(vm, section, key) == want
+}
+
+fn cfresh() -> gh3.qb.Vm {
+    let vm = gh3.qb.Vm {}
+    gh3.career.ensure_tags(mut vm)
+    vm
+}
+
+fn cwin(mut vm: gh3.qb.Vm, d: u32, tier: u32, slot: u32, score: i32, base: i32) -> gh3.career.WinResult {
+    gh3.career.song_won(mut vm, 1u32, d, tier, slot, score, base, 100u32, 100u32)
+}
+
+/// Win the unlocked songs of a tier in setlist order until the tier is done.
+fn cwin_tier(mut vm: gh3.qb.Vm, d: u32, tier: u32, score: i32, base: i32) -> gh3.career.WinResult {
+    let last = gh3.career.WinResult {}
+    for k in 0u32..gh3.career.tier_size(tier) {
+        if gh3.career.song_unlocked(vm, tier, k) {
+            last = gh3.career.song_won(mut vm, 1u32, d, tier, k, score, base, 100u32, 100u32)
+        }
+    }
+    last
+}
+
+fn cart_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn cdraw_ok(vm: gh3.qb.Vm, blob: [u8]) -> bool {
+    let white = cart_white()
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = gh3.menuscript.draw(mut fb, vm, blob, white, false)
+    done.no_texture == 0u32 && done.no_font == 0u32
+}
+
+fn ccount_pixels(fb: [u32], want: u32) -> u32 {
+    let n = 0u32
+    for c in fb { if c == want { n += 1u32 } }
+    n
+}
+
+fn cflow_state(st: gh3.qb.MenuState, blob: [u8]) -> u32 {
+    let arr = gh3.qb.global_value(st.sub_vm, gh3.qb.qbkey("ui_flow_manager_state"))
+    let v = gh3.qb.array_item(st.sub_vm, blob, arr, 0u32)
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn chas(vm: gh3.qb.Vm, name: str) -> bool {
+    gh3.qb.element_exists(vm, gh3.qb.qbkey(name))
+}
+
+fn cgint(vm: gh3.qb.Vm, name: str) -> i32 {
+    let v = gh3.qb.global_value(vm, gh3.qb.qbkey(name))
+    if v.kind == gh3.qb.INT { v.a.cast_signed() } else { 0i32 }
+}
+
+fn cgname(vm: gh3.qb.Vm, name: str) -> u32 {
+    let v = gh3.qb.global_value(vm, gh3.qb.qbkey(name))
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn cupdate(mut st: gh3.qb.MenuState, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.career_flow_tick(mut st, blob, 0.0, CTDT) }
+}
+
+/// Give band 1 a name, open CAREER through the original choose-band entry and
+/// choose it, leaving the flow at career_select_difficulty_fs for the older
+/// flow tests.
+fn copen_career(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    let name = gh3.qb.string_const(st.vm, blob, "OPTIONS")
+    if name.kind != gh3.qb.STRING { return false }
+    gh3.qb.set_global_tag(mut st.vm, ckey("band1_info_p1_career"), ckey("name"), name)
+    if !gh3.qb.menu_enter_career_flow(mut st, blob, art) { return false }
+    cupdate(mut st, blob, 5u32)
+    if cflow_state(st, blob) != ckey("career_choose_band_fs") { return false }
+    if gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) != gh3.qb.CF_NONE { return false }
+    cupdate(mut st, blob, 5u32)
+    st.sub_vm.error == gh3.qb.OK && cflow_state(st, blob) == ckey("career_select_difficulty_fs")
+}
+
+fn ctag_name(vm: gh3.qb.Vm, section: str, key: str) -> u32 {
+    let v = gh3.qb.global_tag(vm, ckey(section), ckey(key))
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn ctag_text_is(vm: gh3.qb.Vm, blob: [u8], section: str, key: str, want: str) -> bool {
+    let v = gh3.qb.global_tag(vm, ckey(section), ckey(key))
+    if v.kind != gh3.qb.STRING && v.kind != gh3.qb.RSTRING { return false }
+    let got = gh3.qb.string_bytes(vm, blob, v)
+    let w: [u8] = want
+    if got.len() != w.len() { return false }
+    for i in 0u64..w.len() { if got[i] != w[i] { return false } }
+    true
+}
+
+fn celement_text_is(vm: gh3.qb.Vm, blob: [u8], id: u32, want: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    if e.kind != gh3.qb.KIND_TEXT && e.kind != gh3.qb.KIND_TEXTBLOCK { return false }
+    let got = gh3.qb.text_of(vm, blob, e)
+    let w: [u8] = want
+    if got.len() != w.len() { return false }
+    for i in 0u64..w.len() { if got[i] != w[i] { return false } }
+    true
+}
+
+fn cfocus_row(vm: gh3.qb.Vm, menu: str, index: u32) -> u32 {
+    let parent = ckey(menu)
+    let seen = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && !e.hidden && gh3.qb.focusable(vm, e.id) {
+            if seen == index { return e.id }
+            seen += 1u32
+        }
+    }
+    0u32
+}
+
+fn ctexture(vm: gh3.qb.Vm, key: u32) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        if gh3.qb.element_at(vm, i).texture == key { return true }
+    }
+    false
+}
+
+fn ctext_pos(vm: gh3.qb.Vm, blob: [u8], text: str) -> (bool, f32, f32) {
+    let want: [u8] = text
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind != gh3.qb.KIND_TEXT || e.text_len != want.len().to_u32() { continue }
+        let got = gh3.qb.text_of(vm, blob, e)
+        let same = true
+        for j in 0u64..want.len() {
+            if got[j] != want[j] { same = false }
+        }
+        if same {
+            let p = gh3.qb.placed(vm, e.id)
+            return (true, p.x, p.y)
+        }
+    }
+    (false, 0.0f32, 0.0f32)
+}
+
+test "career: new-save tags use the original tier and song tag names" {
+    let vm = cfresh()
+    // Original names setup_setlisttags/setup_tiertags make:
+    // career_song<i>_tier<t>, careertier<t>, career_<difficulty>.
+    assert ctag_is(vm, "careertier1", "unlocked", 1u32)
+    assert ctag_is(vm, "careertier1", "complete", 0u32)
+    assert ctag_is(vm, "careertier1", "encore_unlocked", 0u32)
+    assert ctag_is(vm, "careertier1", "num_songs_to_progress", 4u32)
+    assert ctag_is(vm, "careertier2", "unlocked", 0u32)
+    assert ctag_is(vm, "career_song1_tier1", "unlocked", 1u32)
+    assert ctag_is(vm, "career_song4_tier1", "unlocked", 1u32)
+    assert ctag_is(vm, "career_song5_tier1", "unlocked", 0u32)
+    assert ctag_is(vm, "career_song1_tier1", "stars", 0u32)
+    assert ctag_is(vm, "career_song1_tier2", "unlocked", 0u32)
+    assert ctag_is(vm, "career_easy", "complete", 0u32)
+    assert ctag_is(vm, "venue_z_party", "unlocked", 1u32)
+    assert ctag_is(vm, "band1_info_p1_career", "cash", 0u32)
+    assert ctag_is(vm, "band1_info_p1_career", "first_play", 1u32)
+    assert ctag_is(vm, "Progression", "current_band", 1u32)
+    // The store's own starting tags are there too (shared store tags).
+    assert ctag_is(vm, "Instrument_focus01", "unlocked", 0u32)
+    assert ctag_is(vm, "Instrument_focus01", "unlocked_for_purchase", 1u32)
+    assert ctag_is(vm, "achievement_info", "total_cash_in_career_mode", 0u32)
+}
+
+test "career: stars, best score, cash and achievement counters follow Progression_SongWon" {
+    let vm = cfresh()
+    // easy tier 1 slot 1: score 2000 of base 1000 is 4 stars, 0 -> 4 pays 175.
+    let r1 = cwin(mut vm, 0u32, 0u32, 0u32, 2000i32, 1000i32)
+    assert r1.stars == 4u32 && r1.old_stars == 0u32 && r1.cash == 175u32 && r1.cash_total == 175u32
+    assert r1.score_improved && r1.percent100
+    assert ctag_is(vm, "career_song1_tier1", "stars", 4u32)
+    assert ctag_is(vm, "career_song1_tier1", "score", 2000u32)
+    assert ctag_is(vm, "career_song1_tier1", "percent100", 1u32)
+    assert ctag_is(vm, "band1_info_p1_career", "cash", 175u32)
+    assert ctag_is(vm, "band1_info_p1_career", "first_play", 0u32)
+    assert ctag_is(vm, "slowride_easy", "achievement_gold_star", 1u32)
+    assert ctag_is(vm, "achievement_info", "total_cash_in_career_mode", 175u32)
+    assert ctag_is(vm, "achievement_info", "total_notes_in_career_mode", 100u32)
+    assert ctag_is(vm, "achievement_info", "total_points_in_career_mode", 2000u32)
+    assert ctag_is(vm, "achievement_info", "total_points_in_career_mode_easy", 2000u32)
+    assert ctag_is(vm, "achievement_info", "total_points_in_career_mode_medium", 0u32)
+    assert gh3.career.completed_count(vm, 0u32) == 1u32
+
+    // Same best stars again: score/notes/points count, cash does not.
+    let r2 = cwin(mut vm, 0u32, 0u32, 0u32, 2100i32, 1000i32)
+    assert r2.stars == 4u32 && r2.old_stars == 4u32 && r2.cash == 0u32 && r2.cash_total == 175u32
+    assert ctag_is(vm, "career_song1_tier1", "score", 2100u32)
+    assert ctag_is(vm, "achievement_info", "total_cash_in_career_mode", 175u32)
+    assert ctag_is(vm, "achievement_info", "total_notes_in_career_mode", 200u32)
+    assert ctag_is(vm, "achievement_info", "total_points_in_career_mode", 4100u32)
+
+    // Lower score keeps the best score and pays nothing.
+    let r3 = cwin(mut vm, 0u32, 0u32, 0u32, 2000i32, 1000i32)
+    assert r3.cash == 0u32 && !r3.score_improved && r3.score == 2100i32
+    assert ctag_is(vm, "career_song1_tier1", "score", 2100u32)
+
+    // Raising 4 -> 5 pays the easy 4 -> 5 row (125).
+    let r4 = cwin(mut vm, 0u32, 0u32, 0u32, 2800i32, 1000i32)
+    assert r4.stars == 5u32 && r4.old_stars == 4u32 && r4.cash == 125u32 && r4.cash_total == 300u32
+    assert ctag_is(vm, "career_song1_tier1", "stars", 5u32)
+    assert ctag_is(vm, "band1_info_p1_career", "cash", 300u32)
+    assert ctag_is(vm, "achievement_info", "total_cash_in_career_mode", 300u32)
+}
+
+test "career: each difficulty keeps its own progression snapshot" {
+    let vm = cfresh()
+    let c = gh3.career.CareerState {}
+    gh3.career.init(mut c)
+    gh3.career.open(mut c, vm)
+    assert c.active && c.difficulty == 0u32 && c.view == gh3.career.VIEW_DIFF
+    // Start on easy and win a tier-1 song at 4 stars.
+    let r = cwin(mut vm, 0u32, 0u32, 0u32, 2000i32, 1000i32)
+    assert r.cash == 175u32
+    // Switch to expert: fresh tier 1, no stars, and its own cash rules when won.
+    gh3.career.set_difficulty(mut vm, mut c, 3u32)
+    assert c.difficulty == 3u32
+    let cd = gh3.qb.global_tag(vm, ckey("Progression"), ckey("current_difficulty"))
+    assert cd.kind == gh3.qb.NAME && cd.a == ckey("expert")
+    assert ctag(vm, "career_song1_tier1", "stars") == 0u32
+    assert ctag(vm, "career_song1_tier1", "score") == 0u32
+    assert ctag_is(vm, "careertier1", "unlocked", 1u32)
+    assert gh3.career.completed_count(vm, 0u32) == 1u32
+    assert gh3.career.completed_count(vm, 3u32) == 0u32
+    let re = cwin(mut vm, 3u32, 0u32, 0u32, 2000i32, 1000i32)
+    assert re.cash == 1050u32 && ctag_is(vm, "band1_info_p1_career", "cash", 175u32 + 1050u32)
+    assert ctag_is(vm, "career_song1_tier1", "stars", 4u32)
+    // Back to easy restores easy's tag values.
+    gh3.career.set_difficulty(mut vm, mut c, 0u32)
+    assert ctag_is(vm, "career_song1_tier1", "score", 2000u32)
+    assert ctag_is(vm, "career_song1_tier1", "stars", 4u32)
+    assert gh3.career.completed_count(vm, 0u32) == 1u32
+    // And expert still has its own stars.
+    gh3.career.set_difficulty(mut vm, mut c, 3u32)
+    assert ctag_is(vm, "career_song1_tier1", "score", 2000u32)
+    assert ctag_is(vm, "career_song1_tier1", "stars", 4u32)
+}
+
+test "career: easy tier 1 unlock order is songs -> encore -> tier 2" {
+    let vm = cfresh()
+    // Three songs with >2 stars open the encore (easy needs 3).
+    let r1 = cwin(mut vm, 0u32, 0u32, 0u32, 1500i32, 1000i32)
+    assert r1.stars == 3u32 && r1.cash == 75u32 && !r1.encore_unlocked
+    let r2 = cwin(mut vm, 0u32, 0u32, 1u32, 1500i32, 1000i32)
+    assert !r2.encore_unlocked
+    assert ctag_is(vm, "careertier1", "num_songs_to_progress", 1u32)
+    let r3 = cwin(mut vm, 0u32, 0u32, 2u32, 1500i32, 1000i32)
+    assert r3.encore_unlocked && r3.focus_valid && r3.focus_slot == 4u32
+    assert ctag_is(vm, "careertier1", "num_songs_to_progress", 0u32)
+    assert ctag_is(vm, "careertier1", "encore_unlocked", 1u32)
+    assert ctag_is(vm, "career_song5_tier1", "unlocked", 1u32)
+    assert ctag_is(vm, "Progression", "encore_song", 52u32)
+    assert ctag_is(vm, "Progression", "next_tier", 1u32)
+    assert ctag_is(vm, "Progression", "next_song_count", 4u32)
+    assert ctag_is(vm, "careertier1", "complete", 0u32)
+    // The encore completes tier 1 and opens tier 2 and its venue.
+    let r4 = cwin(mut vm, 0u32, 0u32, 4u32, 1500i32, 1000i32)
+    assert r4.encore_unlocked == false && r4.tier_complete == 1u32
+    assert r4.tier_unlocked == 2u32 && r4.movie_unlocked && r4.sponsored
+    assert ctag_is(vm, "careertier1", "complete", 1u32)
+    assert ctag_is(vm, "careertier2", "unlocked", 1u32)
+    assert ctag_is(vm, "career_song1_tier2", "unlocked", 1u32)
+    assert ctag_is(vm, "career_song4_tier2", "unlocked", 1u32)
+    assert ctag_is(vm, "career_song5_tier2", "unlocked", 0u32) // boss
+    assert ctag_is(vm, "career_song6_tier2", "unlocked", 0u32) // encore
+    assert ctag_is(vm, "venue_z_dive", "unlocked", 1u32)
+    assert ctag_is(vm, "p1_career_band1_easyz_dive", "unlocked", 1u32)
+    assert ctag_is(vm, "singleplayer_02", "unlocked", 1u32)
+    // Locked songs cannot be selected.
+    assert !gh3.career.song_unlocked(vm, 1u32, 4u32)
+}
+
+test "career: boss song forced to 5 stars pays the 5-star row then opens encore" {
+    let vm = cfresh()
+    // Get through tier 1 (easy) with 3-star wins.
+    for k in 0u32..5u32 {
+        if gh3.career.song_unlocked(vm, 0u32, k) {
+            let _ = cwin(mut vm, 0u32, 0u32, k, 1500i32, 1000i32)
+        }
+    }
+    assert ctag_is(vm, "careertier2", "unlocked", 1u32)
+    // Three easy songs of tier 2 open the boss (bosstom, slot 4).
+    let r1 = cwin(mut vm, 0u32, 1u32, 0u32, 1500i32, 1000i32)
+    let r2 = cwin(mut vm, 0u32, 1u32, 1u32, 1500i32, 1000i32)
+    let r3 = cwin(mut vm, 0u32, 1u32, 2u32, 1500i32, 1000i32)
+    assert r3.boss_unlocked && r3.focus_slot == 4u32
+    assert ctag_is(vm, "careertier2", "boss_unlocked", 1u32)
+    assert ctag_is(vm, "career_song5_tier2", "unlocked", 1u32)
+    assert ctag_is(vm, "Progression", "boss_song", 8u32)
+    // Win the boss with a 1-star score: Progression_SongWon sets stars = 5
+    // before comparing and pays the easy 0 -> 5 row (300).
+    let rb = cwin(mut vm, 0u32, 1u32, 4u32, 100i32, 1000i32)
+    assert rb.stars == 5u32 && rb.old_stars == 0u32 && rb.cash == 300u32
+    assert ctag_is(vm, "career_song5_tier2", "stars", 5u32)
+    assert ctag_is(vm, "career_song5_tier2", "score", 100u32)
+    assert rb.encore_unlocked && rb.focus_slot == 5u32
+    assert ctag_is(vm, "careertier2", "encore_unlocked", 1u32)
+    assert ctag_is(vm, "career_song6_tier2", "unlocked", 1u32)
+    // Boss character (Morello, the second Secret_Characters item) is for sale.
+    let chars = 0u32
+    for i in 0u32..gh3.campaign.ITEMS {
+        if gh3.campaign.ITEM_KIND[i.to_u64()] == gh3.campaign.KIND_CHARACTER {
+            if chars == 1u32 {
+                assert gh3.career.item_unlocked_for_purchase(vm, i)
+            }
+            chars += 1u32
+        }
+    }
+    assert rb.boss_character == 1u32
+    // The encore completes tier 2.
+    let re = cwin(mut vm, 0u32, 1u32, 5u32, 1500i32, 1000i32)
+    assert re.tier_complete == 2u32 && re.tier_unlocked == 3u32
+    assert ctag_is(vm, "careertier2", "complete", 1u32)
+    assert ctag_is(vm, "careertier3", "unlocked", 1u32)
+}
+
+test "career: a full easy career unlocks tier 8, bonus song 25 and both rewards" {
+    let vm = cfresh()
+    // Every song at 5 stars (2.8x base), all tiers in order.
+    let last = gh3.career.WinResult {}
+    for t in 0u32..8u32 {
+        for k in 0u32..gh3.career.tier_size(t) {
+            if gh3.career.song_unlocked(vm, t, k) {
+                last = cwin(mut vm, 0u32, t, k, 3000i32, 1000i32)
+            }
+        }
+    }
+    assert last.career_complete && last.bonus_song_unlocked
+    assert ctag_is(vm, "careertier8", "complete", 1u32)
+    assert ctag_is(vm, "career_easy", "complete", 1u32)
+    assert ctag_is(vm, "career_medium", "complete", 0u32)
+    assert ctag_is(vm, "bonus_song25_tier1", "unlocked", 1u32)
+    assert ctag_is(vm, "thrufireandflames", "unlocked", 1u32)
+    assert gh3.career.mode_complete(vm, 0u32)
+    assert !gh3.career.mode_complete(vm, 1u32)
+    // All three career boss characters are for sale.
+    let chars = 0u32
+    for i in 0u32..gh3.campaign.ITEMS {
+        if gh3.campaign.ITEM_KIND[i.to_u64()] == gh3.campaign.KIND_CHARACTER {
+            if chars < 3u32 { assert gh3.career.item_unlocked_for_purchase(vm, i) }
+            chars += 1u32
+        }
+    }
+    // The two easy rewards are for sale; the other difficulties' are not.
+    let easy_rewards = 0u32
+    let other_rewards = 0u32
+    for i in 0u32..gh3.campaign.REWARDS {
+        if gh3.campaign.REWARD_COOP[i.to_u64()] != 0u32 { continue }
+        let item = gh3.campaign.REWARD_ITEM[i.to_u64()]
+        if gh3.campaign.REWARD_DIFFICULTY[i.to_u64()] == 0u32 {
+            assert gh3.career.item_unlocked_for_purchase(vm, item)
+            easy_rewards += 1u32
+        } else if gh3.career.item_unlocked_for_purchase(vm, item) {
+            other_rewards += 1u32
+        }
+    }
+    assert easy_rewards == 2u32 && other_rewards == 0u32
+    // A reward is only granted once, and cash never goes negative.
+    let repeat = cwin(mut vm, 0u32, 0u32, 0u32, 3000i32, 1000i32)
+    assert repeat.cash == 0u32 && repeat.item1 == gh3.career.NONE_ITEM
+}
+
+test "career: a five-star career before the final boss still grants the five-star reward" {
+    let vm = cfresh()
+    // Win every unlocked song of tiers 1..7 at 5 stars, then open tier 8 and
+    // five-star its regular songs without beating bossdevil.
+    for t in 0u32..7u32 {
+        for k in 0u32..gh3.career.tier_size(t) {
+            if gh3.career.song_unlocked(vm, t, k) {
+                let _ = cwin(mut vm, 0u32, t, k, 3000i32, 1000i32)
+            }
+        }
+    }
+    // Tier 8 regular songs unlocked by tier 7 completion (four of them).
+    for k in 0u32..4u32 {
+        let _ = cwin(mut vm, 0u32, 7u32, k, 3000i32, 1000i32)
+    }
+    // No career completion yet, but all non-boss songs are 5 stars: the
+    // five-star reward (REWARD_FIVE_STARS = 1) is already for sale.
+    assert !gh3.career.mode_complete(vm, 0u32)
+    let found = false
+    for i in 0u32..gh3.campaign.REWARDS {
+        if gh3.campaign.REWARD_COOP[i.to_u64()] == 0u32 &&
+            gh3.campaign.REWARD_DIFFICULTY[i.to_u64()] == 0u32 &&
+            gh3.campaign.REWARD_FIVE_STARS[i.to_u64()] == 1u32 {
+            assert gh3.career.item_unlocked_for_purchase(vm, gh3.campaign.REWARD_ITEM[i.to_u64()])
+            found = true
+        }
+    }
+    assert found
+}
+
+test "career: earned cash buys store items through the real store scripts" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_career(mut st, blob)
+    // Win the first easy song at 5 stars: easy 0 -> 5 pays 300.
+    let r = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 3000i32, 1000i32, 100u32, 100u32)
+    assert r.cash == 300u32 && gh3.career.band_cash(st.vm, 1u32) == 300u32
+    // Open options in their own VM, move to THE STORE (row 6) and enter it.
+    assert gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    for _ in 0u32..6u32 { assert gh3.qb.menu_step_options(mut st, blob, CTDOWN) == gh3.qb.OPT_NONE }
+    assert st.option == 6u32 && gh3.qb.option_sub_kind(6u32) == gh3.qb.SUB_STORE
+    assert gh3.qb.menu_step_options(mut st, blob, CTACCEPT) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_STORE)
+    for _ in 0u32..20u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.career.band_cash(st.sub_vm, 1u32) == 300u32
+    // GUITARS is the focused hub row: Enter opens it, Enter buys Instrument_focus01 ($200).
+    assert gh3.qb.menu_step_sub(mut st, blob, CTACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    for _ in 0u32..20u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+    assert gh3.qb.menu_step_sub(mut st, blob, CTACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    for _ in 0u32..10u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.career.band_cash(st.sub_vm, 1u32) == 100u32
+    assert gh3.career.band_cash(st.vm, 1u32) == 100u32
+    assert ctag_is(st.vm, "Instrument_focus01", "unlocked", 1u32)
+}
+
+test "career: buying a store song with career tags keeps progression tags intact" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_career(mut st, blob)
+    // Two easy 5-star songs: 600 cash.
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 3000i32, 1000i32, 100u32, 100u32)
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 1u32, 3000i32, 1000i32, 100u32, 100u32)
+    assert gh3.career.band_cash(st.vm, 1u32) == 600u32
+    assert gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    for _ in 0u32..6u32 { assert gh3.qb.menu_step_options(mut st, blob, CTDOWN) == gh3.qb.OPT_NONE }
+    assert gh3.qb.menu_step_options(mut st, blob, CTACCEPT) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_STORE)
+    for _ in 0u32..20u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+    // Move the hub focus from GUITARS to SONGS (row 2) and open it.
+    assert gh3.qb.menu_step_sub(mut st, blob, CTDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CTDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CTACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    for _ in 0u32..20u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+    assert st.sub_vm.error == gh3.qb.OK && st.store_screen == gh3.qb.STORE_SONGS
+    // Buy Avalancha ($500). store_songs_buy runs progression_push_current /
+    // pop_current across both career snapshots.
+    assert gh3.qb.menu_step_sub(mut st, blob, CTACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    for _ in 0u32..10u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.career.band_cash(st.sub_vm, 1u32) == 100u32
+    assert gh3.career.band_cash(st.vm, 1u32) == 100u32
+    assert ctag_is(st.vm, "avalancha", "unlocked", 1u32)
+    assert ctag_is(st.vm, "bonus_song1_tier1", "unlocked", 1u32)
+    // The career root tags survived the push/pop and still match the snapshot.
+    assert ctag_is(st.vm, "career_song1_tier1", "stars", 5u32)
+    assert ctag_is(st.vm, "career_song2_tier1", "stars", 5u32)
+    assert ctag_is(st.vm, "careertier1", "unlocked", 1u32)
+    assert gh3.career.song_stars(st.vm, 0u32, 0u32) == 5u32
+}
+
+test "career: reward instruments show up for sale and can be bought with career cash" {
+    let st = gh3.qb.MenuState {}
+    gh3.career.ensure_tags(mut st.vm)
+    // Finish easy with 5 stars so both easy reward guitars are for sale and
+    // plenty of cash was earned.
+    for t in 0u32..8u32 {
+        for k in 0u32..gh3.career.tier_size(t) {
+            if gh3.career.song_unlocked(st.vm, t, k) {
+                let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, t, k, 3000i32, 1000i32, 100u32, 100u32)
+            }
+        }
+    }
+    let item = gh3.career.NONE_ITEM
+    for i in 0u32..gh3.campaign.REWARDS {
+        if gh3.campaign.REWARD_COOP[i.to_u64()] == 0u32 &&
+            gh3.campaign.REWARD_DIFFICULTY[i.to_u64()] == 0u32 &&
+            gh3.campaign.REWARD_FIVE_STARS[i.to_u64()] == 1u32 {
+            item = gh3.campaign.REWARD_ITEM[i.to_u64()]
+        }
+    }
+    assert item != gh3.career.NONE_ITEM
+    assert gh3.career.item_unlocked_for_purchase(st.vm, item)
+    let price = gh3.campaign.ITEM_PRICE[item.to_u64()]
+    let have = gh3.career.band_cash(st.vm, 1u32)
+    assert have >= price
+    // Buying it (the exact tag change the store's store_guitar_buy_guitar and
+    // Progression_UnlockGuitar make) debits the same band cash.
+    let id = gh3.qb.qbkey(gh3.campaign.ITEM_ID[item.to_u64()])
+    gh3.qb.set_global_tag(mut st.vm, id, ckey("unlocked"), gh3.qb.int(1i32))
+    gh3.qb.set_global_tag(mut st.vm, ckey("band1_info_p1_career"), ckey("cash"),
+        gh3.qb.int((have - price).cast_signed()))
+    assert ctag_is(st.vm, gh3.campaign.ITEM_ID[item.to_u64()], "unlocked", 1u32)
+    assert gh3.career.band_cash(st.vm, 1u32) == have - price
+}
+
+test "career: the difficulty screen counts each difficulty's beaten songs" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    // The career VM's tag store is copied over the main one every tick.
+    gh3.qb.set_global_tag(mut st.sub_vm, ckey("career_saved_1"), ckey("s1"),
+        gh3.qb.Value { kind: gh3.qb.INT, a: 5u32 })
+    cupdate(mut st, blob, 2u32)
+    let (one, _, one_y) = ctext_pos(st.sub_vm, blob, "1 OF 42 SONGS")
+    let (none, _, none_y) = ctext_pos(st.sub_vm, blob, "0 OF 42 SONGS")
+    assert none
+    assert one
+    assert one_y > none_y
+}
+
+test "career: CAREER on the main menu opens the script difficulty screen and Back returns" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_action(0u32) == gh3.qb.ACT_CAREER
+    // CAREER is focused at start; accept returns ACT_CAREER, no hint.
+    assert gh3.qb.menu_step_main(mut st, blob, CTACCEPT) == gh3.qb.ACT_CAREER
+    assert st.hint_item == 0u32 && st.hint_ms == 0.0
+    assert copen_career(mut st, blob, art)
+    assert st.sub == gh3.qb.MENU_CAREER_DIFF && st.career.active
+    assert st.sub_kind == gh3.qb.SUB_CAREER && st.sub_built
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_difficulty_fs")
+    assert st.career.difficulty == 0u32 && st.career.focus == 0u32
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "easy_title_text") && chas(st.sub_vm, "sd_white_p1")
+    // Back goes to the choose-band screen; Back again leaves to the main menu.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_choose_band_fs")
+    assert chas(st.sub_vm, "vmenu_choose_band")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_BACK_MAIN
+    gh3.qb.career_flow_close(mut st)
+    gh3.career.close(mut st.career)
+    st.sub = gh3.qb.MENU_MAIN
+    assert gh3.qb.menu_item_name(2u32) == "QUICKPLAY"
+    assert gh3.qb.menu_action(1u32) == gh3.qb.ACT_COOP_CAREER
+    for index in [3u32, 4u32, 6u32] {
+        let _ = gh3.qb.menu_focus_to(mut st, blob, index)
+        assert gh3.qb.menu_step_main(mut st, blob, CTACCEPT) == gh3.qb.ACT_NOT_PORTED
+    }
+    assert gh3.qb.menu_step_main(mut st, blob, CTUP) == gh3.qb.ACT_NONE
+}
+
+test "career flow: difficulty select, setlist navigation and song start run the scripts" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgint(st.sub_vm, "menu_select_difficulty_p1_difficulty_index") == 0i32
+    // Down moves the highlight with the script's focus handler.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgint(st.sub_vm, "menu_select_difficulty_p1_difficulty_index") == 1i32
+    // Accept lets the flow manager run career_select_difficulty_flow_state_func:
+    // a fresh band (first_play = 1) goes to the original character select.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_character_fs")
+    assert st.career.difficulty == 1u32
+    assert cgname(st.sub_vm, "current_difficulty") == ckey("medium")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "vmenu_character_select_p1") && chas(st.sub_vm, "char_select_container_p1")
+    // Direct setlist entry starts on the selected difficulty's first song.
+    gh3.qb.career_flow_enter_setlist(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub == gh3.qb.MENU_CAREER_SETLIST
+    assert cflow_state(st, blob) == ckey("career_setlist_fs")
+    assert chas(st.sub_vm, "setlist_menu") && chas(st.sub_vm, "sl_clip")
+    assert cgint(st.sub_vm, "setlist_selection_tier") == 1i32
+    assert cgint(st.sub_vm, "setlist_selection_song") == 0i32
+    // Down/Up run setlist_scroll and move the selection.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.career.tier == 0u32 && st.career.slot == 1u32
+    assert cgint(st.sub_vm, "setlist_selection_song") == 1i32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTUP) == gh3.qb.CF_NONE
+    assert st.career.tier == 0u32 && st.career.slot == 0u32
+    // Accept calls setlist_choose_song and starts the song through Blood.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_START_SONG
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.career.in_song && st.career.tier == 0u32 && st.career.slot == 0u32
+    assert ctag(st.vm, "Progression", "current_tier") == 1u32
+    assert ctag(st.vm, "Progression", "current_song_count") == 0u32
+    assert ctag_name(st.vm, "Progression", "current_difficulty") == ckey("medium")
+}
+
+test "career flow: newspaper, cash reward and setlist transitions use the flow manager" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.tier = 0u32
+    st.career.slot = 0u32
+    st.career.last_score = 88238i32
+    st.career.last_base_score = 30000i32
+    st.career.last_notes_hit = 500u32
+    st.career.last_notes_total = 500u32
+    st.career.last_best_run = 120u32
+    let r = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 88238i32, 30000i32, 500u32, 500u32)
+    assert r.cash == 300u32 && r.stars == 5u32
+    st.career.result = r
+    st.career.won = true
+    st.career.result.movie_unlocked = true
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK && st.sub == gh3.qb.MENU_CAREER_RESULT
+    assert cflow_state(st, blob) == ckey("career_newspaper_fs")
+    assert chas(st.sub_vm, "newspaper_container") && chas(st.sub_vm, "newspaper_vmenu")
+    assert ctexture(st.sub_vm, ckey("Mag_Photo_Guitarist_Axel_Outfit1_Style1"))
+    let white = cart_white()
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let ndone = gh3.menuscript.draw(mut fb, st.sub_vm, blob, white, false)
+    assert ndone.no_texture == 0u32 && ndone.no_font == 0u32 && ndone.texts >= 10u32
+    // Accept on CONTINUE lets ui_flow_manager_respond_to_action run the
+    // original career_find_newspaper_successor -> cash reward state.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_cash_reward_fs")
+    assert chas(st.sub_vm, "cash_reward_container") && chas(st.sub_vm, "continue_button")
+    // Cash reward CONTINUE runs career_autosave_or_setlist: the tier
+    // completion movie starts in the real movie player, then the autosave
+    // shell reports success and the flow manager enters the setlist.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_vm.movie.active && st.sub_vm.movie.index == 6i32
+    assert st.sub_vm.movie.key == ckey("singleplayer_02")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    cupdate(mut st, blob, 8u32)
+    assert st.sub_vm.error == gh3.qb.OK && !st.sub_vm.movie.active
+    assert st.sub == gh3.qb.MENU_CAREER_SETLIST && !st.career.in_song
+    assert cflow_state(st, blob) == ckey("career_setlist_fs")
+    assert chas(st.sub_vm, "setlist_menu")
+}
+
+test "career flow: fail and song-ended screens run their scripts and map retry/new song" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.tier = 0u32
+    st.career.slot = 1u32
+    st.career.in_song = true
+    gh3.qb.career_flow_on_failed(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_fail_song_fs")
+    assert chas(st.sub_vm, "fail_song_static_text_container") &&
+        chas(st.sub_vm, "song_failed_retry")
+    // The completion hmenu is laid out across the line, not stacked.
+    let (cf, cx, cy) = ctext_pos(st.sub_vm, blob, "COMPLETED")
+    let (ef, ex, ey) = ctext_pos(st.sub_vm, blob, "EASY")
+    assert cf && ef && cy == ey && cx < ex && ex - cx > 150.0f32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_RETRY_SONG
+    assert st.career.in_song && st.career.tier == 0u32 && st.career.slot == 1u32
+    // Pause -> quit opens the original create_song_ended_menu.
+    gh3.qb.career_flow_on_song_ended(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_song_ended_fs")
+    assert chas(st.sub_vm, "song_ended_vmenu") && chas(st.sub_vm, "song_ended_retry_text")
+    // The title keeps its relative base (643, 212) and the -10 nudge.
+    let (tf, tx, ty) = ctext_pos(st.sub_vm, blob, "SONG ENDED")
+    assert tf && tx > 641.0f32 && tx < 645.0f32 && ty > 200.0f32 && ty < 204.0f32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub == gh3.qb.MENU_CAREER_SETLIST && !st.career.in_song
+    assert cflow_state(st, blob) == ckey("career_setlist_fs")
+    assert chas(st.sub_vm, "setlist_menu")
+    // Retry from the song-ended screen.
+    gh3.qb.career_flow_on_song_ended(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_RETRY_SONG
+    assert st.career.in_song
+}
+
+test "career flow: encore confirmation accepts the encore or leaves to the newspaper" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 1500i32, 1000i32, 100u32, 100u32)
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 1u32, 1500i32, 1000i32, 100u32, 100u32)
+    let r = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 2u32, 1500i32, 1000i32, 100u32, 100u32)
+    assert r.encore_unlocked && r.focus_slot == 4u32
+    st.career.tier = 0u32
+    st.career.slot = 2u32
+    st.career.result = r
+    st.career.last_score = 1500i32
+    st.career.last_base_score = 1000i32
+    st.career.last_notes_hit = 100u32
+    st.career.last_notes_total = 100u32
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 320u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_encore_confirmation_fs")
+    assert chas(st.sub_vm, "ec_container") && chas(st.sub_vm, "ec_play_encore")
+    assert cgint(st.sub_vm, "g_encore_ready") == 1i32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_START_SONG
+    assert st.career.tier == 0u32 && st.career.slot == 4u32 && st.career.in_song
+    assert ctag(st.vm, "Progression", "current_tier") == 1u32
+    assert ctag(st.vm, "Progression", "current_song_count") == 4u32
+    // Leave goes to the newspaper for the song just won.
+    st.career.tier = 0u32
+    st.career.slot = 2u32
+    st.career.result = r
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 320u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_newspaper_fs")
+    assert chas(st.sub_vm, "newspaper_container")
+}
+
+test "career flow: boss help screens start the boss and return to the setlist" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    // Finish tier 1 (the fifth unlocked song is the encore) and open tier 2.
+    for k in 0u32..5u32 {
+        if gh3.career.song_unlocked(st.vm, 0u32, k) {
+            let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, k, 1500i32, 1000i32, 100u32, 100u32)
+        }
+    }
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 1u32, 0u32, 1500i32, 1000i32, 100u32, 100u32)
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 1u32, 1u32, 1500i32, 1000i32, 100u32, 100u32)
+    let r = gh3.career.song_won(mut st.vm, 1u32, 0u32, 1u32, 2u32, 1500i32, 1000i32, 100u32, 100u32)
+    assert r.boss_unlocked && r.focus_slot == 4u32
+    st.career.tier = 1u32
+    st.career.slot = 2u32
+    st.career.result = r
+    st.career.last_score = 1500i32
+    st.career.last_base_score = 1000i32
+    st.career.last_notes_hit = 100u32
+    st.career.last_notes_total = 100u32
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 240u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_battle_help_boss_confirmation_fs")
+    assert chas(st.sub_vm, "battle_explanation_container")
+    // The five bullet text blocks are laid out one under another and drawn
+    // with internal_scale 0.8.
+    let blocks = 0u32
+    let last_y = 0.0f32
+    let scaled = false
+    for i in 0u32..gh3.qb.element_count(st.sub_vm) {
+        let e = gh3.qb.element_at(st.sub_vm, i)
+        if e.kind == gh3.qb.KIND_TEXTBLOCK {
+            let p = gh3.qb.placed(st.sub_vm, e.id)
+            assert p.y > last_y
+            last_y = p.y
+            blocks += 1u32
+            if e.dims_y > 40.0f32 && e.dims_y < 65.0f32 { scaled = true }
+        }
+    }
+    assert blocks >= 5u32 && scaled
+    let white = cart_white()
+    let hbvec = std.Vec.filled(518400u64, 0u32)
+    let hfb = std.Vec.view_of_mut(mut hbvec)
+    let hdone = gh3.menuscript.draw(mut hfb, st.sub_vm, blob, white, false)
+    assert hdone.no_texture == 0u32 && hdone.no_font == 0u32 && hdone.texts >= 10u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_START_SONG
+    assert st.career.tier == 1u32 && st.career.slot == 4u32 && st.career.in_song
+    // Selecting the unlocked boss song in the setlist opens career_battle_help_fs.
+    st.career.in_song = false
+    gh3.qb.career_flow_enter_setlist(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK && st.sub == gh3.qb.MENU_CAREER_SETLIST
+    assert st.career.tier == 1u32 && st.career.slot == 4u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 180u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_battle_help_fs")
+    assert chas(st.sub_vm, "battle_explanation_container")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK && st.sub == gh3.qb.MENU_CAREER_SETLIST
+    assert chas(st.sub_vm, "setlist_menu")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 180u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_START_SONG
+    assert st.career.tier == 1u32 && st.career.slot == 4u32 && st.career.in_song
+}
+
+test "career flow: the all-unlocked setlist fits 512 elements and draws with the white atlas" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = cart_white()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    for t in 0u32..gh3.career.tier_count() {
+        gh3.qb.set_global_tag(mut st.vm, gh3.career.tier_key(t), ckey("unlocked"), gh3.qb.int(1i32))
+        gh3.qb.set_global_tag(mut st.vm, gh3.career.tier_key(t), ckey("complete"), gh3.qb.int(1i32))
+        for k in 0u32..gh3.career.tier_size(t) {
+            let sk = gh3.career.song_key(t, k)
+            gh3.qb.set_global_tag(mut st.vm, sk, ckey("unlocked"), gh3.qb.int(1i32))
+            gh3.qb.set_global_tag(mut st.vm, sk, ckey("stars"), gh3.qb.int(5i32))
+            gh3.qb.set_global_tag(mut st.vm, sk, ckey("score"), gh3.qb.int(88238i32))
+            gh3.qb.set_global_tag(mut st.vm, sk, ckey("percent100"), gh3.qb.int(1i32))
+        }
+    }
+    st.career.tier = 0u32
+    st.career.slot = 0u32
+    gh3.qb.career_flow_enter_setlist(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    let n = gh3.qb.element_count(st.sub_vm)
+    assert n > 400u32 && n <= 512u32
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert done.sprites > 100u32 && done.texts > 50u32
+    assert done.no_font == 0u32 && done.no_texture == 0u32
+    assert ccount_pixels(fb, 0u32) < 518400u32
+}
+
+test "career flow: create_boss_confirmation_screen runs (orphan script) and draws its two choices" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let vm = gh3.qb.Vm {}
+    gh3.qb.init(mut vm, blob)
+    gh3.qb.add_element(mut vm, gh3.qb.qbkey("root_window"))
+    gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("create_boss_confirmation_screen"))
+    for _ in 0u32..4u32 { gh3.qb.update(mut vm, blob, 0.0, CTDT) }
+    assert vm.error == gh3.qb.OK
+    assert gh3.qb.element_exists(vm, gh3.qb.qbkey("bc_scroll"))
+    assert gh3.qb.element_exists(vm, gh3.qb.qbkey("bc_vmenu"))
+    let texts = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_TEXT && e.text_len > 0u32 { texts += 1u32 }
+    }
+    assert texts >= 3u32
+}
+
+test "career flow: character select, hub, outfit, guitar and venue reach the setlist" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    // Medium difficulty opens the original character select for a fresh band.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_character_fs")
+    assert chas(st.sub_vm, "vmenu_character_select_p1") && chas(st.sub_vm, "cs_name_text_p1")
+    assert ctag_name(st.vm, "Progression", "current_difficulty") == ckey("medium")
+    assert cdraw_ok(st.sub_vm, blob)
+    // Choose the highlighted character (Axel) -> character hub.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    // The hub runs the guitar-select exit camera wait (0.5 s) before it
+    // unlocks input and finishes its create.
+    cupdate(mut st, blob, 45u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    assert cgint(st.sub_vm, "menu_flow_locked") == 0i32
+    assert chas(st.sub_vm, "vmenu_character_hub_p1")
+    assert chas(st.sub_vm, "character_hub_p1_container")
+    assert chas(st.sub_vm, "ready_container_p1")
+    // The single-player hub leaves the row ids generated; their labels are
+    // the menu's PLAY SHOW / CHANGE CHARACTER / CHANGE OUTFIT / CHANGE GUITAR
+    // / VISIT STORE texts.
+    let (hf, hx, hy) = ctext_pos(st.sub_vm, blob, "PLAY SHOW")
+    let (of, ox, oy) = ctext_pos(st.sub_vm, blob, "CHANGE OUTFIT")
+    let (gf, gx, gy) = ctext_pos(st.sub_vm, blob, "CHANGE GUITAR")
+    assert hf && of && gf && hy < oy && oy < gy && hx == ox && ox == gx
+    assert cgint(st.sub_vm, "g_hub_created") == 1i32
+    assert cdraw_ok(st.sub_vm, blob)
+    // Add pick-first focus was run; focus is PLAY SHOW (0).
+    assert st.career.flow_focus == 0u32
+    // Down once -> CHANGE CHARACTER (goes back to character select).
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert st.career.flow_focus == 1u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_character_fs")
+    // Back to hub via selecting a character.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    // Down x2 -> CHANGE OUTFIT.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert st.career.flow_focus == 2u32
+    // With outfit 2 locked the outfit screen auto-opens the style submenu and
+    // backing out leaves the screen. Unlock outfit 2 to exercise both menus.
+    let style_tag = ckey("Guitarist_axel_Outfit2_Style1")
+    gh3.qb.set_global_tag(mut st.vm, style_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    gh3.qb.set_global_tag(mut st.sub_vm, style_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_outfit_fs")
+    assert chas(st.sub_vm, "vmenu_select_outfit_p1")
+    assert !chas(st.sub_vm, "vmenu_outfit_style_menu_p1")
+    // Accept opens the style submenu; Back returns to outfit select.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "vmenu_outfit_style_menu_p1")
+    assert cgint(st.sub_vm, "os_made_first_selection_bool_p1") == 1i32
+    assert cdraw_ok(st.sub_vm, blob)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !chas(st.sub_vm, "vmenu_outfit_style_menu_p1")
+    assert chas(st.sub_vm, "vmenu_select_outfit_p1")
+    assert cgint(st.sub_vm, "os_made_first_selection_bool_p1") == 0i32
+    // Accept opens the style submenu again; accepting a style saves it and
+    // returns to the hub.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "vmenu_outfit_style_menu_p1")
+    assert cgint(st.sub_vm, "os_made_first_selection_bool_p1") == 1i32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    // The selection was written to player1_character_params on sync.
+    assert ctag(st.vm, "player1_character_params", "outfit") == 1u32
+    assert ctag(st.vm, "player1_character_params", "style") == 1u32
+    // Down x3 -> CHANGE GUITAR. Axel's default guitar is Explorer White;
+    // unlock a second Explorer finish so the finish submenu stays open for a
+    // choice (each free brand has one finish).
+    let finish_tag = ckey("Instrument_Explorer_Black")
+    gh3.qb.set_global_tag(mut st.vm, finish_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    gh3.qb.set_global_tag(mut st.sub_vm, finish_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    for _ in 0u32..3u32 { assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE }
+    assert st.career.flow_focus == 3u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_guitar_fs")
+    assert chas(st.sub_vm, "vmenu_select_guitar_p1")
+    // Accept opens the finish submenu after its one-second transition wait;
+    // accepting a finish returns to hub.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 80u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "vmenu_guitar_finish_menu_p1")
+    assert cgint(st.sub_vm, "gs_made_first_selection_bool_p1") == 1i32
+    assert cdraw_ok(st.sub_vm, blob)
+    // Back from the finish submenu waits 1.1 s and returns to guitar select.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 80u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_guitar_fs")
+    assert !chas(st.sub_vm, "vmenu_guitar_finish_menu_p1") && chas(st.sub_vm, "vmenu_select_guitar_p1")
+    assert cgint(st.sub_vm, "gs_made_first_selection_bool_p1") == 0i32
+    // Reopen the finish submenu and accept its first finish -> hub.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 80u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "vmenu_guitar_finish_menu_p1")
+    assert cgint(st.sub_vm, "gs_made_first_selection_bool_p1") == 1i32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    // The hub runs the guitar-select exit camera wait (0.5 s) before it
+    // unlocks input and finishes its create.
+    cupdate(mut st, blob, 45u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    assert cgint(st.sub_vm, "menu_flow_locked") == 0i32
+    // Back in the hub, focus is PLAY SHOW again -> venue select.
+    assert st.career.flow_focus == 0u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    if st.sub_vm.movie.active { assert gh3.movie.kill(mut st.sub_vm.movie, 0u32) }
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_venue_fs")
+    assert chas(st.sub_vm, "venue_container") && chas(st.sub_vm, "venue_0")
+    assert cdraw_ok(st.sub_vm, blob)
+    // Accept the selected venue -> setlist.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    if st.sub_vm.movie.active { assert gh3.movie.kill(mut st.sub_vm.movie, 0u32) }
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_setlist_fs")
+    assert st.sub == gh3.qb.MENU_CAREER_SETLIST
+    assert chas(st.sub_vm, "setlist_menu")
+}
+
+test "career flow: quit and restart warnings run the real popup and map choices" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.tier = 0u32
+    st.career.slot = 1u32
+    st.career.difficulty = 1u32
+    st.career.in_song = true
+    gh3.qb.career_flow_on_quit_warning(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_quit_warning_fs")
+    assert chas(st.sub_vm, "popup_warning_container")
+    assert chas(st.sub_vm, "pu_warning_vmenu")
+    let (cf, cx, cy) = ctext_pos(st.sub_vm, blob, "CANCEL")
+    let (qf, qx, qy) = ctext_pos(st.sub_vm, blob, "QUIT")
+    assert cf && qf && cx == qx && cy < qy
+    // Back cancels to the pause choices.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_BACK_TO_PAUSE
+    // Re-enter; QUIT runs the original warning handler and the flow manager's
+    // transition to the song-ended screen.
+    gh3.qb.career_flow_on_quit_warning(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert st.career.flow_focus == 1u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_song_ended_fs")
+    assert chas(st.sub_vm, "song_ended_vmenu")
+    // Restart warning: Back cancels; Down+RESTART maps to CF_RETRY_SONG.
+    gh3.qb.career_flow_on_restart_warning(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_restart_warning_fs")
+    let (rf, rx, ry) = ctext_pos(st.sub_vm, blob, "RESTART")
+    assert rf && rx == cx && ry > cy
+    assert cdraw_ok(st.sub_vm, blob)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_BACK_TO_PAUSE
+    gh3.qb.career_flow_on_restart_warning(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_RETRY_SONG
+    assert st.career.in_song && st.career.tier == 0u32 && st.career.slot == 1u32
+}
+
+test "career flow: detailed stats reads the section arrays and returns to newspaper or cash" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.tier = 0u32
+    st.career.slot = 0u32
+    st.career.last_score = 18238i32
+    st.career.last_base_score = 10000i32
+    st.career.last_notes_hit = 100u32
+    st.career.last_notes_total = 120u32
+    st.career.last_best_run = 55u32
+    st.career.last_health = 1.0f32
+    st.career.last_sp_phrases_hit = 3u32
+    st.career.last_sp_phrases_total = 5u32
+    st.career.last_section_count = 3u32
+    st.career.last_section_hits[0] = 2u32
+    st.career.last_section_hits[1] = 4u32
+    st.career.last_section_hits[2] = 1u32
+    st.career.last_section_max[0] = 4u32
+    st.career.last_section_max[1] = 4u32
+    st.career.last_section_max[2] = 2u32
+    let r = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 18238i32, 10000i32, 100u32, 120u32)
+    st.career.result = r
+    st.career.won = true
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert cflow_state(st, blob) == ckey("career_newspaper_fs")
+    // newspaper options: CONTINUE, RETRY SONG, MORE STATS.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "g_np_options_index") == 2i32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+
+    assert chas(st.sub_vm, "ds_container") && chas(st.sub_vm, "continue_text")
+    // The seeded section arrays made it into the script VM.
+    let ghits = gh3.qb.global_value(st.sub_vm, ckey("p1_last_song_detailed_stats"))
+    let gmaxs = gh3.qb.global_value(st.sub_vm, ckey("p1_last_song_detailed_stats_max"))
+    assert ghits.kind == gh3.qb.ARRAY && ghits.b >= 3u32
+    assert gmaxs.kind == gh3.qb.ARRAY && gmaxs.b >= 3u32
+    let h1 = gh3.qb.array_item(st.sub_vm, blob, ghits, 1u32)
+    let m1 = gh3.qb.array_item(st.sub_vm, blob, gmaxs, 1u32)
+    assert h1.kind == gh3.qb.INT && h1.a == 4u32 && m1.a == 4u32
+    // The stats paper draws with the real art and shows section percentages.
+    let white = cart_white()
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let dd = gh3.menuscript.draw(mut fb, st.sub_vm, blob, white, false)
+    assert dd.no_texture == 0u32 && dd.no_font == 0u32 && dd.texts >= 10u32
+    // Back returns to the newspaper via the flow manager.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_newspaper_fs")
+    assert chas(st.sub_vm, "newspaper_container")
+    // More stats -> CONTINUE goes through the flow manager to the cash reward.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 10u32)
+    assert cflow_state(st, blob) == ckey("career_detailed_stats_fs")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_cash_reward_fs")
+    assert chas(st.sub_vm, "cash_reward_container")
+}
+
+test "career flow: unlock and sponsor screens chain through rewards, movie and setlist" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    // Autosave off: the original branch goes straight to the setlist.
+    gh3.qb.set_global_tag(mut st.vm, ckey("user_options"), ckey("autosave"), gh3.qb.int(0i32))
+    st.career.tier = 0u32
+    st.career.slot = 0u32
+    st.career.difficulty = 1u32
+    st.career.last_score = 20000i32
+    st.career.last_base_score = 10000i32
+    st.career.last_notes_hit = 100u32
+    st.career.last_notes_total = 100u32
+    let r = gh3.career.WinResult {}
+    r.stars = 5u32
+    r.score = 20000i32
+    r.cash = 300u32
+    r.focus_slot = 0u32
+    r.focus_valid = true
+    r.item1 = 115u32
+    r.item2 = 116u32
+    r.sponsored = true
+    r.movie_unlocked = true
+    st.career.result = r
+    st.career.won = true
+    assert ctag(st.vm, "band1_info_p1_career", "cash") == 0u32
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_newspaper_fs")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 140u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_unlock_1_fs")
+    assert chas(st.sub_vm, "unlock_container") && chas(st.sub_vm, "unlock_item")
+    assert chas(st.sub_vm, "unlock_dialog_padlock") && chas(st.sub_vm, "unlock_dialog_starburst")
+    assert ctexture(st.sub_vm, ckey("unlock_moon"))
+    assert cdraw_ok(st.sub_vm, blob)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 140u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_unlock_2_fs")
+    assert chas(st.sub_vm, "unlock_container")
+    assert ctexture(st.sub_vm, ckey("unlock_bat"))
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_sponsored_fs")
+    assert chas(st.sub_vm, "sponsored_container") && chas(st.sub_vm, "continue_text")
+    assert ctexture(st.sub_vm, ckey("Sponsor_Logo_AT")) && ctexture(st.sub_vm, ckey("sponsor_photo_AT"))
+    assert cdraw_ok(st.sub_vm, blob)
+    assert ctag(st.vm, "band1_info_p1_career", "cash") == 1440u32
+    // CONTINUE goes through career_movie_fs / career_autosave_or_setlist and
+    // starts the tier completion movie in the real movie player.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_vm.movie.active && st.sub_vm.movie.index == 6i32
+    assert st.sub_vm.movie.key == ckey("singleplayer_02")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    cupdate(mut st, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !st.sub_vm.movie.active
+    assert cflow_state(st, blob) == ckey("career_setlist_fs")
+    assert st.sub == gh3.qb.MENU_CAREER_SETLIST
+    assert chas(st.sub_vm, "setlist_menu")
+    // The movie tag was written by career_autosave_or_setlist.
+    assert ctag(st.vm, "singleplayer_02", "unlocked") == 1u32
+}
+
+test "career flow: beating the game plays the end movie and continues to the newspaper" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.tier = 7u32
+    st.career.slot = 4u32
+    st.career.difficulty = 3u32
+    st.career.last_score = 88238i32
+    st.career.last_base_score = 30000i32
+    st.career.last_notes_hit = 100u32
+    st.career.last_notes_total = 100u32
+    let r = gh3.career.WinResult {}
+    r.stars = 5u32
+    r.score = 88238i32
+    r.cash = 1800u32
+    r.career_complete = true
+    r.focus_slot = 4u32
+    r.focus_valid = true
+    st.career.result = r
+    st.career.won = true
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_beat_game_fs")
+    assert st.sub_vm.movie.active && st.sub_vm.movie.index == 13i32
+    assert st.sub_vm.movie.key == ckey("singleplayer_end")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    cupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "beat_game_container") && chas(st.sub_vm, "continue_text")
+    assert chas(st.sub_vm, "bgs_band_name") && chas(st.sub_vm, "bgs_under_title")
+    // The title carries the script's \c colour codes; its laid-out target is
+    // fit_text_in_rectangle's (280, 422).
+    let title_el = gh3.qb.element(st.sub_vm, ckey("bgs_under_title"))
+    assert title_el.kind == gh3.qb.KIND_TEXT && title_el.text_len > 20u32
+    assert title_el.target_x > 275.0f32 && title_el.target_x < 285.0f32
+    assert title_el.target_y > 418.0f32 && title_el.target_y < 426.0f32
+    let white = cart_white()
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let bd = gh3.menuscript.draw(mut fb, st.sub_vm, blob, white, false)
+    assert bd.no_texture == 0u32 && bd.no_font == 0u32 && bd.texts >= 5u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_newspaper_fs")
+    assert chas(st.sub_vm, "newspaper_container")
+}
+
+test "career flow: tier unlock with autosave enters venue select, scrolls the venue list and returns to setlist" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    // Win easy tier 1 in order (songs 0,1,2 then the encore 4): this opens
+    // tier 2, its venue and the tier-1 completion/sponsor flags.
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 1500i32, 1000i32, 100u32, 100u32)
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 1u32, 1500i32, 1000i32, 100u32, 100u32)
+    let _ = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 2u32, 1500i32, 1000i32, 100u32, 100u32)
+    let r = gh3.career.song_won(mut st.vm, 1u32, 0u32, 0u32, 4u32, 1500i32, 1000i32, 100u32, 100u32)
+    assert r.tier_complete == 1u32 && r.tier_unlocked == 2u32
+    assert r.sponsored && r.movie_unlocked
+    st.career.tier = 0u32
+    st.career.slot = 4u32
+    st.career.difficulty = 0u32
+    st.career.last_score = 1500i32
+    st.career.last_base_score = 1000i32
+    st.career.last_notes_hit = 100u32
+    st.career.last_notes_total = 100u32
+    st.career.result = r
+    st.career.won = true
+    assert ctag(st.vm, "user_options", "autosave") == 1u32
+    gh3.qb.career_flow_on_won(mut st, blob, art)
+    assert st.career.level == ckey("load_z_dive")
+    cupdate(mut st, blob, 5u32)
+    assert cflow_state(st, blob) == ckey("career_newspaper_fs")
+    // Newspaper -> sponsored (tier rewards come before the cash sheet).
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_sponsored_fs")
+    assert chas(st.sub_vm, "sponsored_container")
+    // Sponsored -> movie -> autosave shell -> venue select.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.movie.active && st.sub_vm.movie.key == ckey("singleplayer_02")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    let saw_autosave = false
+    for _ in 0u32..30u32 {
+        cupdate(mut st, blob, 1u32)
+        if cflow_state(st, blob) == ckey("career_autosave_fs") { saw_autosave = true }
+        if cflow_state(st, blob) == ckey("career_select_venue_fs") { break }
+    }
+    assert saw_autosave
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_venue_fs")
+    // The initial selection is tier 2's z_dive (career.level and the port's
+    // selected venue state all agree).
+    assert st.career.level == ckey("load_z_dive")
+    assert st.level == ckey("load_z_dive")
+    assert gh3.venue.menu_level(st) == ckey("load_z_dive")
+    // create_select_venue_menu runs the band's first-venue movie once.
+    assert st.sub_vm.movie.active && st.sub_vm.movie.key == ckey("singleplayer_01")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    cupdate(mut st, blob, 15u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "venue_container") && chas(st.sub_vm, "venue_0") && chas(st.sub_vm, "venue_1")
+    assert !chas(st.sub_vm, "venue_2")
+    assert cgname(st.sub_vm, "current_level") == ckey("load_z_dive")
+    assert cgint(st.sub_vm, "g_venue_index") == 1i32
+    // Down scrolls from the newly unlocked venue to the first one; Up back.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "g_venue_index") == 0i32
+    assert cgname(st.sub_vm, "current_level") == ckey("load_z_party")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTUP) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "g_venue_index") == 1i32
+    assert cgname(st.sub_vm, "current_level") == ckey("load_z_dive")
+    // Down to load_z_party and accept: the chosen venue is kept in
+    // CareerState.level and the flow manager enters the setlist.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_setlist_fs")
+    assert st.career.level == ckey("load_z_party")
+    assert st.level == ckey("load_z_party")
+    assert gh3.venue.menu_level(st) == ckey("load_z_party")
+    assert cgname(st.vm, "g_last_venue_selected") == ckey("load_z_party")
+    assert ctag(st.vm, "p1_career_band1_easyz_dive", "unlocked") == 1u32
+}
+
+test "career flow: character select scroll and confirm updates character params and hub" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_character_fs")
+    let before_char = ctag_name(st.vm, "player1_character_params", "character_id")
+    assert before_char == ckey("axel")
+    let before_icon = cgint(st.sub_vm, "g_character_select_icon_index_p1")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    let after_char = ctag_name(st.vm, "player1_character_params", "character_id")
+    assert after_char != 0u32 && after_char != before_char
+    // do_character_hub_dirty also mirrored the new profile's guitar/outfit.
+    assert ctag_name(st.vm, "player1_character_params", "instrument_id") != 0u32
+    assert ctag(st.vm, "player1_character_params", "outfit") == 1u32
+    assert ctag(st.vm, "player1_character_params", "style") == 1u32
+}
+
+test "career flow: setlist Back opens venue select and venue Back opens the hub" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.tier = 0u32
+    st.career.slot = 0u32
+    st.career.difficulty = 0u32
+    gh3.qb.career_flow_enter_setlist(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_venue_fs")
+    if st.sub_vm.movie.active { assert gh3.movie.kill(mut st.sub_vm.movie, 0u32) }
+    cupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "venue_container")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    assert chas(st.sub_vm, "vmenu_character_hub_p1")
+}
+
+test "career flow: fresh save enters band name, empty name alerts, no-band screen and naming work" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_career_flow(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_enter_band_name_fs")
+    assert chas(st.sub_vm, "ebn_container") && chas(st.sub_vm, "band_name_text") &&
+        chas(st.sub_vm, "band_name_entry_char") && chas(st.sub_vm, "ebn_marker")
+    assert chas(st.sub_vm, "ebn_header_text") && chas(st.sub_vm, "ebn_tour_text")
+    assert celement_text_is(st.sub_vm, blob, ckey("band_name_entry_char"), "A")
+    assert ctag_text_is(st.vm, blob, "band1_info_p1_career", "name", "")
+    // Accept on the untouched entry shows the real alert popup.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "ap_popup_container") && chas(st.sub_vm, "ap_popup_vmenu")
+    assert ctag_text_is(st.sub_vm, blob, "band1_info_p1_career", "name", "")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert !chas(st.sub_vm, "ap_popup_container")
+    assert cflow_state(st, blob) == ckey("career_enter_band_name_fs")
+    // The flow's dead enter_no_band action still runs the original
+    // create_no_band_menu popup and its CONTINUE returns to name entry.
+    gh3.qb.arg(mut st.sub_vm, ckey("action"), gh3.qb.name(ckey("enter_no_band")))
+    gh3.qb.spawn(mut st.sub_vm, blob, ckey("ui_flow_manager_respond_to_action"))
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_no_band_fs")
+    assert chas(st.sub_vm, "no_band_container") && chas(st.sub_vm, "nb_vmenu")
+    assert cdraw_ok(st.sub_vm, blob)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert cflow_state(st, blob) == ckey("career_enter_band_name_fs")
+    assert chas(st.sub_vm, "ebn_marker")
+    // Type AB (NEXT A, UP -> B, NEXT B) and accept with Start/Enter.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTRIGHT) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTUP) == gh3.qb.CF_NONE
+    assert celement_text_is(st.sub_vm, blob, ckey("band_name_entry_char"), "B")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTRIGHT) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_difficulty_fs")
+    cupdate(mut st, blob, 5u32)
+    assert ctag_text_is(st.vm, blob, "band1_info_p1_career", "name", "AB")
+    assert ctag_text_is(st.sub_vm, blob, "band1_info_p1_career", "name", "AB")
+    assert ctag_name(st.vm, "band1_info_p1_career", "band_unique_id") != 0u32
+    assert ctag(st.vm, "band1_info_p1_career", "first_play") == 1u32
+    assert ctag(st.vm, "Progression", "current_band") == 1u32
+    assert st.career.band == 1u32 && st.band == 1u32
+}
+
+test "career flow: Back from band name on a first play returns to the main menu" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_career_flow(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert cflow_state(st, blob) == ckey("career_enter_band_name_fs")
+    // pad_back at index 0 runs career_enter_band_name_flow_state_func, which
+    // returns main_menu_fs while first_play = 1.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_BACK_MAIN
+}
+
+test "career flow: choose band selects an existing band, sets current_band and opens the hub" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let name = gh3.qb.string_const(st.vm, blob, "OPTIONS")
+    assert name.kind == gh3.qb.STRING
+    gh3.qb.set_global_tag(mut st.vm, ckey("band2_info_p1_career"), ckey("name"), name)
+    gh3.qb.set_global_tag(mut st.vm, ckey("band2_info_p1_career"), ckey("first_play"), gh3.qb.int(0i32))
+    gh3.qb.set_global_tag(mut st.vm, ckey("band2_info_p1_career"), ckey("cash"), gh3.qb.int(777i32))
+    assert gh3.qb.menu_enter_career_flow(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_choose_band_fs")
+    assert chas(st.sub_vm, "vmenu_choose_band") && chas(st.sub_vm, "ticket_image")
+    // Row 0 is - NEW BAND -, row 1 shows the existing name.
+    let row1 = cfocus_row(st.sub_vm, "vmenu_choose_band", 1u32)
+    assert row1 != 0u32 && celement_text_is(st.sub_vm, blob, row1, "OPTIONS")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert st.career.flow_focus == 1u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_select_difficulty_fs")
+    assert st.career.band == 2u32 && st.band == 2u32
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    assert ctag(st.vm, "Progression", "current_band") == 2u32
+    assert ctag_text_is(st.vm, blob, "band2_info_p1_career", "name", "OPTIONS")
+    assert ctag(st.vm, "band2_info_p1_career", "cash") == 777u32
+    assert st.career.band == 2u32
+    // The store opened from this hub uses the same band slot and its cash/tag.
+    for _ in 0u32..4u32 { assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE }
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_kind == gh3.qb.SUB_STORE && st.store_from_career
+    cupdate_sub(mut st, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert celement_text_is(st.sub_vm, blob, ckey("store_cash_text"), "$777")
+    assert ctag(st.sub_vm, "Progression", "current_band") == 2u32
+    assert cgname(st.sub_vm, "store_came_from") == ckey("p1_career")
+    // Co-op opens on the same selected band slot and cash tag.
+    gh3.qb.career_flow_close(mut st)
+    gh3.career.close(mut st.career)
+    gh3.coopcareer.ensure_tags(mut st.vm)
+    let cs = gh3.coopcareer.CoopState {}
+    gh3.coopcareer.open(mut cs, st.vm)
+    assert cs.band == 2u32
+    assert gh3.career.band_cash(st.vm, 2u32) == 777u32
+}
+fn cupdate_sub(mut st: gh3.qb.MenuState, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+}
+
+test "career flow: hub VISIT STORE opens THE STORE as p1_career and Back returns to the hub" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    // Difficulty -> character select -> hub.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 45u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    // Give the band cash so the store's own cash label proves it was read.
+    gh3.qb.set_global_tag(mut st.vm, ckey("band1_info_p1_career"), ckey("cash"), gh3.qb.int(500i32))
+    gh3.qb.set_global_tag(mut st.sub_vm, ckey("band1_info_p1_career"), ckey("cash"), gh3.qb.int(500i32))
+    // VISIT STORE is hub row 4 (PLAY SHOW, CHANGE CHARACTER, CHANGE OUTFIT,
+    // CHANGE GUITAR, VISIT STORE).
+    for _ in 0u32..4u32 { assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE }
+    assert st.career.flow_focus == 4u32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_STORE && st.sub == gh3.qb.MENU_OPTION_SUB
+    assert st.store_from_career && !st.store_from_picker
+    assert st.store_screen == gh3.qb.STORE_HUB
+    cupdate_sub(mut st, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "ms_vmenu") && chas(st.sub_vm, "store_cash_text")
+    assert celement_text_is(st.sub_vm, blob, ckey("store_cash_text"), "$500")
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgname(st.sub_vm, "store_came_from") == ckey("p1_career")
+    assert cgint(st.sub_vm, "progression_pop_count") == 1i32
+    assert ctag_text_is(st.sub_vm, blob, "band1_info_p1_career", "name", "OPTIONS")
+    assert ctag(st.sub_vm, "band1_info_p1_career", "cash") == 500u32
+    assert st.sub_vm.store_shift
+    // Back from the hub leaves to the career hub (game handles the code).
+    assert gh3.qb.menu_step_sub(mut st, blob, CTBACK) == gh3.qb.SUB_STEP_BACK_CAREER
+    gh3.qb.menu_exit_sub(mut st)
+    assert gh3.qb.career_flow_open_hub(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_CAREER && st.store_screen == gh3.qb.STORE_HUB
+    assert cflow_state(st, blob) == ckey("career_character_hub_fs")
+    assert chas(st.sub_vm, "vmenu_character_hub_p1")
+    assert !st.store_from_career && !st.store_from_picker
+    assert ctab_is(st.vm, "band1_info_p1_career", "cash", 500u32)
+    assert ctag(st.vm, "Progression", "current_band") == 1u32
+}
+
+fn ctab_is(vm: gh3.qb.Vm, section: str, key: str, want: u32) -> bool {
+    let v = gh3.qb.global_tag(vm, ckey(section), ckey(key))
+    let n = if v.kind == gh3.qb.INT { v.a } else { 0u32 }
+    n == want
+}
+
+test "career flow: pause menu runs the original career pause screens, audio, warnings and options" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.in_song = true
+    gh3.qb.career_flow_on_pause(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_pause_fs")
+    assert chas(st.sub_vm, "vmenu_pause") && chas(st.sub_vm, "scrolling_pause") &&
+        chas(st.sub_vm, "pause_menu_frame_container")
+    // Real rows RESUME, RESTART, PRACTICE, OPTIONS, QUIT (+ DEBUG MENU).
+    let (rf, rx, ry) = ctext_pos(st.sub_vm, blob, "RESUME")
+    let (pf, px, py) = ctext_pos(st.sub_vm, blob, "PRACTICE")
+    let (qf, qx, qy) = ctext_pos(st.sub_vm, blob, "QUIT")
+    assert rf && pf && qf && ry < py && py < qy
+    assert ctext_pos(st.sub_vm, blob, "PAUSED").0
+    assert ctext_pos(st.sub_vm, blob, "DEBUG MENU").0
+    assert cdraw_ok(st.sub_vm, blob)
+    // Resume runs select_resume -> career_play_song_fs and returns CF_RESUME.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_RESUME
+    assert cflow_state(st, blob) == ckey("career_play_song_fs")
+
+    // Restart -> warning; cancel returns to career_pause_fs.
+    gh3.qb.career_flow_on_pause(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_restart_warning_fs")
+    assert chas(st.sub_vm, "pu_warning_vmenu")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_BACK_TO_PAUSE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_pause_fs")
+    // Restart confirm maps to CF_RETRY_SONG.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_RETRY_SONG
+    assert st.career.in_song
+
+    // Pause -> Practice warning cancel returns to career_pause_fs.
+    gh3.qb.career_flow_on_pause(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_practice_warning_fs")
+    assert ctext_pos(st.sub_vm, blob, "PRACTICE").0
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_pause_fs")
+
+    // Pause -> Options opens create_pause_menu {for_options = 1}.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_pause_options_fs")
+    assert ctext_pos(st.sub_vm, blob, "SET AUDIO").0
+    assert ctext_pos(st.sub_vm, blob, "CALIBRATE LAG").0
+    assert ctext_pos(st.sub_vm, blob, "LEFTY FLIP:").0
+    assert cdraw_ok(st.sub_vm, blob)
+
+    // SET AUDIO -> popup audio settings; lock BAND, lower volume, unlock, Back.
+    let band_before = ctag(st.vm, "user_options", "band_volume")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_audio_settings_fs")
+    assert chas(st.sub_vm, "as_vmenu") && chas(st.sub_vm, "aom_container") &&
+        chas(st.sub_vm, "band_volume_text_id")
+    assert cdraw_ok(st.sub_vm, blob)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 4u32)
+    assert cgint(st.sub_vm, "audio_settings_locked") == 1i32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert ctag(st.vm, "user_options", "band_volume") == band_before - 1u32
+    // Back once unlocks, Back again returns to the options screen.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 4u32)
+    assert cgint(st.sub_vm, "audio_settings_locked") == 0i32
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_pause_options_fs")
+
+    // LEFTY FLIP warning: cancel stays in options, confirm toggles the tag and
+    // maps to CF_RETRY_SONG.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_lefty_flip_warning")
+    assert chas(st.sub_vm, "pu_warning_vmenu")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_BACK_TO_PAUSE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_pause_options_fs")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_RETRY_SONG
+    assert ctag(st.vm, "user_options", "lefty_flip_p1") == 1u32
+    assert st.career.in_song
+
+    // CALIBRATE LAG warning -> create_calibrate_lag_menu; Back maps to retry.
+    gh3.qb.career_flow_on_pause(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    for _ in 0u32..3u32 { assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE }
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_calibrate_lag_warning")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_calibrate_lag_fs")
+    assert chas(st.sub_vm, "cl_container") && chas(st.sub_vm, "cl_vmenu")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_RETRY_SONG
+    assert st.career.in_song
+
+    // Pause -> Quit warning: cancel returns to pause; quit reaches song ended.
+    gh3.qb.career_flow_on_pause(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    for _ in 0u32..4u32 { assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE }
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_quit_warning_fs")
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_BACK_TO_PAUSE
+    cupdate(mut st, blob, 5u32)
+    assert cflow_state(st, blob) == ckey("career_pause_fs")
+    for _ in 0u32..4u32 { assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE }
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_song_ended_fs")
+    assert chas(st.sub_vm, "song_ended_vmenu")
+}
+
+test "career flow: fail screen Practice warning runs career_go_to_practice_setup and maps to song start" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    st.career.tier = 0u32
+    st.career.slot = 1u32
+    st.career.difficulty = 0u32
+    st.career.in_song = true
+    gh3.qb.career_flow_on_failed(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_fail_song_fs")
+    assert chas(st.sub_vm, "song_failed_practice")
+    // Row 0 RETRY SONG, row 1 PRACTICE.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_practice_warning_fs")
+    assert chas(st.sub_vm, "pu_warning_vmenu") && chas(st.sub_vm, "popup_warning_container")
+    assert ctext_pos(st.sub_vm, blob, "CANCEL").0
+    assert ctext_pos(st.sub_vm, blob, "PRACTICE").0
+    assert cdraw_ok(st.sub_vm, blob)
+    // CANCEL goes back to the fail screen.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTBACK) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_fail_song_fs")
+    // PRACTICE: the setup script sets training/career globals, then the
+    // existing Blood song path starts the current song.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_START_SONG
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgname(st.sub_vm, "game_mode") == ckey("training")
+    assert cgname(st.sub_vm, "came_to_practice_from") == ckey("career")
+    assert cgname(st.sub_vm, "came_to_practice_difficulty") == ckey("easy")
+    assert st.career.in_song && st.career.tier == 0u32 && st.career.slot == 1u32
+    assert ctag(st.vm, "Progression", "current_tier") == 1u32
+    assert ctag(st.vm, "Progression", "current_song_count") == 1u32
+}
+
+test "career flow: boss fail Tutorial warning runs career_go_to_tutorial_setup and maps to song start" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert copen_career(mut st, blob, art)
+    let bt = 99u32
+    let bs = 99u32
+    for t in 0u32..gh3.career.tier_count() {
+        for k in 0u32..gh3.career.tier_size(t) {
+            if gh3.career.is_boss(t, k) && bt == 99u32 {
+                bt = t
+                bs = k
+            }
+        }
+    }
+    assert bt != 99u32 && bs != 99u32
+    st.career.tier = bt
+    st.career.slot = bs
+    st.career.difficulty = 0u32
+    st.career.in_song = true
+    // A host guitar pad sets INPUT_GUITAR; the flow VM inherits the input
+    // bits so create_fail_song_menu shows the TUTORIAL row.
+    st.vm.input_bits = gh3.qb.INPUT_GUITAR
+    gh3.qb.career_flow_on_failed(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_fail_song_fs")
+    assert chas(st.sub_vm, "song_failed_tutorial")
+    // Row 0 RETRY SONG, row 1 TUTORIAL.
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("career_practice_warning_fs")
+    assert ctext_pos(st.sub_vm, blob, "CANCEL").0
+    assert ctext_pos(st.sub_vm, blob, "TUTORIAL").0
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTDOWN) == gh3.qb.CF_NONE
+    assert gh3.qb.career_flow_step(mut st, blob, art, CTACCEPT) == gh3.qb.CF_START_SONG
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgname(st.sub_vm, "game_mode") == ckey("tutorial")
+    assert cgint(st.sub_vm, "select_battle_tutorial") == 1i32
+    assert cgname(st.sub_vm, "came_to_practice_from") == ckey("career")
+    assert cgname(st.sub_vm, "came_to_practice_difficulty") == ckey("easy")
+    assert st.career.in_song && st.career.tier == bt && st.career.slot == bs
+}

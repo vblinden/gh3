@@ -1,0 +1,515 @@
+namespace gh3.storedraw
+
+// The 3D store: band.bin's GH3D store section, camera props/transitions,
+// RotateGuitar's transform and the hub/guitar/character scene state.
+
+fn dkey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn dfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn dnear(a: f32, b: f32) -> bool { a - b < 0.05f32 && b - a < 0.05f32 }
+fn dclose(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02f32 }
+
+fn d_updates(mut vm: gh3.qb.Vm, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut vm, blob, 0.0, 1.0f32 / 60.0f32) }
+}
+
+fn d_open(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_STORE)
+    d_updates(mut st.sub_vm, blob, 20u32)
+}
+
+fn d_cat(mut st: gh3.qb.MenuState, blob: [u8], row: u32) {
+    st.sub_focus = row
+    assert gh3.qb.menu_step_sub(mut st, blob, 1u32 << 13u32) == gh3.qb.SUB_STEP_ACCEPT
+    d_updates(mut st.sub_vm, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+}
+
+fn d_back(mut st: gh3.qb.MenuState, blob: [u8]) {
+    assert gh3.qb.menu_step_sub(mut st, blob, 1u32 << 14u32) == gh3.qb.SUB_STEP_MOVE
+    d_updates(mut st.sub_vm, blob, 20u32)
+    assert st.store_screen == gh3.qb.STORE_HUB
+}
+
+fn d_apply(m: gh3.raster.Mat4, x: f32, y: f32, z: f32) -> [f32; 3] {
+    [m.m[0u64] * x + m.m[1u64] * y + m.m[2u64] * z + m.m[3u64],
+     m.m[4u64] * x + m.m[5u64] * y + m.m[6u64] * z + m.m[7u64],
+     m.m[8u64] * x + m.m[9u64] * y + m.m[10u64] * z + m.m[11u64]]
+}
+
+fn d_lit(fb: [u32]) -> u32 {
+    let n = 0u32
+    for i in 0u64..fb.len() {
+        if fb[i] != 0xff000000u32 && fb[i] != 0u32 { n += 1u32 }
+    }
+    n
+}
+
+fn d_luma(fb: [u32]) -> u64 {
+    let n = 0u64
+    for i in 0u64..fb.len() {
+        let p = fb[i]
+        n += ((p & 255u32) + ((p >> 8u32) & 255u32) + ((p >> 16u32) & 255u32)).to_u64()
+    }
+    n
+}
+
+fn d_len3(x: f32, y: f32, z: f32) -> f32 { std.f32.sqrt(x * x + y * y + z * z) }
+
+test "store section: header, z_soundcheck stage, character and guitar tables" {
+    provide { std.sys.Host } {
+        let band = dfile("assets/band.bin")?
+        let s = store(band)
+        assert s.found && s.at >= 1230036u64 && s.at + s.len <= band.len()
+        // GH3R roles are appended after the store section.
+        assert gh3.bandroles.available(band) && gh3.bandroles.role(band, gh3.band.ROLE_BASSIST).at >= s.at + s.len
+        assert s.char_count == gh3.store_meta.CHAR_COUNT && s.char_count == 76u32
+        assert s.guitar_count == gh3.store_meta.GUITAR_COUNT && s.guitar_count == 112u32
+        assert s.light_count == gh3.store_meta.LIGHT_COUNT && s.light_count == 16u32
+
+        // z_soundcheck is a valid one-venue stage blob with its two waypoints.
+        let stage = band[s.stage_at..s.stage_at + s.stage_len]
+        assert gh3.stage.valid(stage)
+        assert gh3.stage.venue_count(stage) == 1u32 && gh3.stage.song_count(stage) == 0u32
+        let ven = gh3.stage.venue(stage, 0u32)
+        assert ven.key == dkey("z_soundcheck")
+        assert ven.waypoint_count == gh3.store_meta.STAGE_WAYPOINTS && ven.waypoint_count == 2u32
+        assert ven.leaf_count == gh3.store_meta.STAGE_LEAVES && ven.leaf_count > 100u32
+        assert ven.triangle_count == gh3.store_meta.STAGE_TRIANGLES && ven.triangle_count > 10000u32
+        assert ven.texture_count == gh3.store_meta.STAGE_TEXTURES && ven.texture_count > 50u32
+        let wp0 = gh3.stage.waypoint(stage, 0u32, 0u32)
+        let wp1 = gh3.stage.waypoint(stage, 0u32, 1u32)
+        assert wp0.key == gh3.store_meta.WAYPOINT_Z_SOUNDCHECK_TRG_WAYPOINT_CHARACTER_START
+        assert wp1.key == gh3.store_meta.WAYPOINT_Z_SOUNDCHECK_TRG_WAYPOINT_GUITAR_START
+        assert dnear(wp0.x, 26.1568f32) && dnear(wp0.y, -0.705037f32) && dnear(wp0.z, 7.02189f32)
+        assert dnear(wp0.angle_y, 1.39495f32)
+        assert dnear(wp1.x, 28.5113f32) && dnear(wp1.y, 0.935269f32) && dnear(wp1.z, 1.90578f32)
+
+        // All 76 musician_body guitarist variants (8 base x 2 outfits x 4 styles,
+        // Fowlvis/Robot x 4 styles, Slash/Morello x 1, Satan x 2), each with every
+        // stance_frontend idle clip of its profile.
+        for i in 0u32..s.char_count {
+            let r = char_rec(band, s, i)
+            assert r.found && r.key != 0u32 && r.profile != 0u32 && r.at + r.len <= band.len()
+            let blob = band[r.at..r.at + r.len]
+            assert gh3.band.valid(blob)
+            assert gh3.banddraw.bone_count(blob) == 72u32
+            assert gh3.banddraw.mesh_count(blob) > 0u32
+            let clips = gh3.draw.rd_u32(blob, 20u64)
+            assert clips > 0u32
+            for c in 0u32..clips {
+                assert gh3.band.duration(blob, c) > 0.1f32
+                assert !gh3.band.is_difference(blob, c)
+            }
+        }
+        let axel = find_char(band, s, dkey("axel"), 1u32, 1u32)
+        assert axel.found && axel.key == dkey("Guitarist_Axel_Outfit1_Style1") && dnear(axel.scale, 1.0f32)
+        let axel2 = find_char(band, s, dkey("axel"), 2u32, 1u32)
+        assert axel2.found && axel2.key == dkey("Guitarist_Axel_Outfit2_Style1") && axel2.slot != axel.slot
+        let judy = find_char(band, s, dkey("judy"), 1u32, 1u32)
+        assert judy.found && dnear(judy.scale, 0.9f32)
+        let robot = find_char(band, s, dkey("robot"), 1u32, 1u32)
+        assert robot.found && robot.key == dkey("Guitarist_Robot_Outfit1_Style1")
+        let fowlvis = find_char(band, s, dkey("fowlvis"), 1u32, 1u32)
+        assert fowlvis.found && fowlvis.key == dkey("Guitarist_Fowlvis_Outfit1_Style1")
+        // Every style variant is its own record and blob.
+        for style in 1u32..5u32 {
+            let a = find_char(band, s, dkey("axel"), 1u32, style)
+            assert a.found && a.style == style && a.outfit == 1u32
+            if style > 1u32 { assert a.slot != axel.slot }
+            let r = find_char(band, s, dkey("robot"), 1u32, style)
+            assert r.found && r.style == style && r.outfit == 1u32
+            let f = find_char(band, s, dkey("fowlvis"), 1u32, style)
+            assert f.found && f.style == style && f.outfit == 1u32
+        }
+        let axel3 = find_char(band, s, dkey("axel"), 1u32, 3u32)
+        assert axel3.found && axel3.key == dkey("Guitarist_axel_Outfit1_Style3") && axel3.slot != axel.slot
+        let axel4 = find_char(band, s, dkey("axel"), 2u32, 4u32)
+        assert axel4.found && axel4.style == 4u32 && axel4.outfit == 2u32
+        let satan2 = find_char(band, s, dkey("satan"), 2u32, 1u32)
+        assert satan2.found && satan2.key == dkey("Guitarist_Satan_Outfit2_Style1")
+        // Missing combinations fall back to the same outfit, then to any packed variant.
+        let robot_fb = find_char(band, s, dkey("robot"), 2u32, 1u32)
+        assert robot_fb.found && robot_fb.slot == robot.slot
+        let slash = find_char(band, s, dkey("slash"), 1u32, 1u32)
+        let slash_fb = find_char(band, s, dkey("slash"), 1u32, 3u32)
+        assert slash.found && slash_fb.found && slash_fb.slot == slash.slot
+        assert !find_char(band, s, dkey("nobody"), 1u32, 1u32).found
+        // Clip lists come from each profile's stance_frontend.idle arrays.
+        let axel_blob = band[axel.at..axel.at + axel.len]
+        assert idle_clip_count(axel_blob) == 2u32
+        let fowl_blob = band[fowlvis.at..fowlvis.at + fowlvis.len]
+        assert idle_clip_count(fowl_blob) == 7u32
+        let lars = find_char(band, s, dkey("lars"), 1u32, 1u32)
+        let lars_blob = band[lars.at..lars.at + lars.len]
+        assert idle_clip_count(lars_blob) == 7u32
+        let xavier = find_char(band, s, dkey("xavier"), 1u32, 1u32)
+        let xavier_blob = band[xavier.at..xavier.at + xavier.len]
+        assert idle_clip_count(xavier_blob) == 5u32
+
+        // Directional lights of the three store groups (z_soundcheck_gfx.qb.q).
+        let groups: [u32; 3] = [0u32; 3]
+        for i in 0u32..s.light_count {
+            let l = store_light(band, s, i)
+            assert l.found && l.group < 3u32
+            assert dnear(d_len3(l.dx, l.dy, l.dz), 1.0f32)
+            groups[l.group.to_u64()] += 1u32
+        }
+        assert groups[0u64] == 6u32 && groups[1u64] == 4u32 && groups[2u64] == 6u32
+        // GC_SpotC_Front: light toward the band from the front, pale warm, intensity 0.0306.
+        let front = store_light(band, s, 13u32)
+        assert front.group == 1u32 && dclose(front.dy, 0.1736477f32) && dclose(front.dz, 0.9848078f32)
+        assert dclose(front.r, 0.941177f32) && dclose(front.intensity, 0.0306f32)
+        // GC_Spot_Right: toward the guitar from the right.
+        let right = store_light(band, s, 0u32)
+        assert right.group == 0u32 && dclose(right.dx, 0.9767124f32) && dclose(right.intensity, 0.5522f32)
+
+        // Guitars: all 112 musician_instrument meshes, in instrument order.
+        for i in 0u32..s.guitar_count {
+            let g = guitar_rec(band, s, i)
+            assert g.found && g.desc != 0u32 && g.at + g.len <= band.len()
+            let blob = band[g.at..g.at + g.len]
+            assert gh3.band.valid(blob)
+            assert gh3.banddraw.bone_count(blob) == 80u32
+            assert gh3.banddraw.mesh_count(blob) > 0u32
+        }
+        let focus = find_guitar(band, s, 50u32, 0u32)
+        assert focus.found && focus.desc == dkey("Instrument_focus01") && dnear(focus.scale, 1.25f32)
+        assert dnear(focus.dy, 0.0f32)
+        let demon = find_guitar(band, s, 84u32, 0u32)
+        assert demon.found && demon.desc == dkey("Instrument_Guitar_Demonik")
+        assert dnear(demon.scale, 0.8f32) && dnear(demon.dy, 0.15f32)
+        let pend = find_guitar(band, s, 109u32, 0u32)
+        assert pend.found && pend.desc == dkey("Instrument_Pend") && dnear(pend.dy, -0.1f32)
+        // Desc fallback when the instrument index is not known.
+        let by_desc = find_guitar(band, s, 9999u32, dkey("Instrument_focus01"))
+        assert by_desc.found && by_desc.index == 50u32
+        assert !find_guitar(band, s, 9999u32, dkey("no_such_instrument")).found
+        // A guitar blob is the static mesh: one texture at least, no clips needed.
+        let fblob = band[focus.at..focus.at + focus.len]
+        assert gh3.band.mesh(fblob, 0u32).vertex_count > 0u32
+    }
+}
+
+test "camera props match menu_store.qb.q and morph with the 0.5 s wait and 1 s smooth" {
+    let main = camera_prop(CAM_MAIN)
+    let guitar = camera_prop(CAM_GUITAR)
+    let song = camera_prop(CAM_SONG)
+    let outfits = camera_prop(CAM_OUTFITS)
+    assert dnear(main.x, 27.3906f32) && dnear(main.y, 0.374346f32) && dnear(main.z, 10.1011f32)
+    assert dnear(main.qx, -0.002189f32) && dnear(main.qy, 0.997191f32) && dnear(main.qz, 0.032329f32) && dnear(main.fov, 72.0f32)
+    assert dnear(guitar.x, 28.8652f32) && dnear(guitar.y, 1.26863f32) && dnear(guitar.z, 3.73618f32)
+    assert dnear(guitar.qy, 0.998045f32) && dnear(guitar.qz, 0.062374f32) && dnear(guitar.fov, 90.0f32)
+    assert dnear(song.x, 27.1474f32) && dnear(song.y, 0.596627f32) && dnear(song.z, 8.34775f32)
+    assert dnear(song.qy, 0.874146f32) && dnear(song.fov, 72.0f32)
+    assert dnear(outfits.x, 29.3345f32) && dnear(outfits.y, 0.157199f32) && dnear(outfits.z, 7.96001f32)
+    assert dnear(outfits.qy, -0.864339f32) && dnear(outfits.fov, 72.0f32)
+    for id in 0u32..4u32 {
+        let q = prop_quat(camera_prop(id))
+        let n = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+        assert dnear(n, 1.0f32)
+    }
+    // FOV is scaled 3/4 like stage camera keys.
+    let a = camera_pose(CAM_MAIN, CAM_GUITAR, 0u32)
+    assert dnear(a.pos[0u64], main.x) && dnear(a.fov, 54.0f32)
+    let wait = camera_pose(CAM_MAIN, CAM_GUITAR, 500u32)
+    assert dnear(wait.pos[0u64], main.x)
+    let mid = camera_pose(CAM_MAIN, CAM_GUITAR, 1000u32)
+    assert dnear(mid.pos[0u64], main.x + (guitar.x - main.x) * 0.5f32)
+    assert dnear(mid.pos[1u64], main.y + (guitar.y - main.y) * 0.5f32)
+    assert dnear(mid.fov, 60.75f32)
+    let quarter = camera_pose(CAM_MAIN, CAM_GUITAR, 750u32)
+    assert dnear(quarter.pos[0u64], main.x + (guitar.x - main.x) * 0.15625f32)
+    let end = camera_pose(CAM_MAIN, CAM_GUITAR, 1500u32)
+    assert dnear(end.pos[0u64], guitar.x) && dnear(end.fov, 67.5f32)
+    let late = camera_pose(CAM_MAIN, CAM_GUITAR, 9000u32)
+    assert dnear(late.pos[0u64], guitar.x)
+
+    // Screen fallback when no script global is present.
+    let vm = gh3.qb.Vm {}
+    assert target_camera(vm, gh3.qb.STORE_HUB) == CAM_MAIN
+    assert target_camera(vm, gh3.qb.STORE_GUITARS) == CAM_GUITAR
+    assert target_camera(vm, gh3.qb.STORE_FINISHES) == CAM_GUITAR
+    assert target_camera(vm, gh3.qb.STORE_SONGS) == CAM_SONG
+    assert target_camera(vm, gh3.qb.STORE_VIDEOS) == CAM_SONG
+    assert target_camera(vm, gh3.qb.STORE_CHARACTERS) == CAM_OUTFITS
+    assert target_camera(vm, gh3.qb.STORE_OUTFITS) == CAM_OUTFITS
+    assert target_camera(vm, gh3.qb.STORE_STYLES) == CAM_OUTFITS
+}
+
+test "guitar rotation, orbit and character placement geometry" {
+    assert dclose(guitar_rotation(0u32), -75.0f32)
+    assert dclose(guitar_rotation(1000u32), -15.0f32)
+    assert dclose(guitar_rotation(2000u32), 45.0f32)
+    assert dclose(guitar_rotation(30000u32), 285.0f32)
+
+    // RotateGuitar keeps the guitar's middle (local 0.7, 0.42, 0) near the
+    // same point while the body turns: the 0.53 orbit cancels the 0.42*1.25
+    // width offset.
+    let gx = 10.0f32
+    let gy = 4.0f32
+    let gz = 20.0f32
+    let base_y = gy - 0.14f32
+    let base_z = gz + 0.2f32
+    let first = d_apply(guitar_matrix(gx, gy, gz, -75.0f32, 1.25f32, 0.0f32), 0.7f32, 0.42f32, 0.0f32)
+    for rot in [-75.0f32, 0.0f32, 33.0f32, 120.0f32, 250.0f32] {
+        let p = d_apply(guitar_matrix(gx, gy, gz, rot, 1.25f32, 0.0f32), 0.7f32, 0.42f32, 0.0f32)
+        assert dclose(p[0u64], gx) && dclose(p[2u64], base_z)
+        assert dclose(p[1u64], base_y + 0.7f32 * 1.25f32)
+    }
+    // local +x is the neck: at rotation 0 it points straight up (+y).
+    let neck = d_apply(guitar_matrix(gx, gy, gz, 0.0f32, 1.25f32, 0.0f32), 1.0f32, 0.42f32, 0.0f32)
+    let body = d_apply(guitar_matrix(gx, gy, gz, 0.0f32, 1.25f32, 0.0f32), 0.2f32, 0.42f32, 0.0f32)
+    assert neck[1u64] > body[1u64] + 0.9f32
+    // Demonik's 0.8 scale and +0.15 y shift.
+    let demon = d_apply(guitar_matrix(gx, gy, gz, 0.0f32, 0.8f32, 0.15f32), 0.7f32, 0.42f32, 0.0f32)
+    assert dclose(demon[1u64], gy + 0.15f32 - 0.14f32 + 0.7f32 * 0.8f32)
+
+    // Character placement: yaw about +y and profile scale.
+    let half = std.f32.PI * 0.5f32
+    let cm = character_matrix(1.0f32, 2.0f32, 3.0f32, half, 0.9f32)
+    let forward = d_apply(cm, 0.0f32, 0.0f32, 1.0f32)
+    assert dclose(forward[0u64], 1.9f32) && dclose(forward[1u64], 2.0f32) && dclose(forward[2u64], 3.0f32)
+    let up = d_apply(cm, 0.0f32, 1.0f32, 0.0f32)
+    assert dclose(up[1u64], 2.9f32)
+}
+
+test "store scene: hub, guitar, character and category state drive the 3D draw" {
+    provide { std.sys.Host } {
+        let blob = dfile("assets/qb.bin")?
+        let band = dfile("assets/band.bin")?
+        let art = Vec.new<u8>()
+        let s = store(band)
+        assert s.found
+
+        let st = gh3.qb.MenuState {}
+        d_open(mut st, blob, art)
+        let fb = Vec.filled<u32>(518400u64, 0u32)
+        let z = Vec.filled<f32>(518400u64, 0.0f32)
+        let zero = gh3.raster.ClipVertex { x: 0.0f32, y: 0.0f32, w: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 }
+        let verts = Vec.filled<gh3.raster.ClipVertex>(4096u64, zero)
+
+        // Hub: z_soundcheck from the main store camera, no guitar or character.
+        let d0 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d0.scene && d0.prop == CAM_MAIN && d0.stage_triangles > 20u32
+        assert d0.guitar_triangles == 0u32 && d0.char_triangles == 0u32
+        assert d0.guitar_index == -1i32 && d0.char_index == -1i32
+        assert d_lit(fb) > 100000u32
+
+        // GUITARS: the script sets store_goal_index (Focus = instrument 50);
+        // the camera morphs to guitar_selection and the guitar rotates.
+        d_cat(mut st, blob, 0u32)
+        assert selected_guitar(st.sub_vm, blob) == 50u32
+        let d1 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d1.scene && d1.guitar_index == 50i32
+        d_updates(mut st.sub_vm, blob, 120u32)
+        let d2 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d2.prop == CAM_GUITAR && d2.guitar_index == 50i32 && d2.guitar_triangles > 200u32
+        assert d2.char_triangles == 0u32
+        assert st.sub_vm.store_guitar == 50i32
+        let rot1 = guitar_rotation(st.sub_vm.game_ms - st.sub_vm.store_guitar_ms)
+        d_updates(mut st.sub_vm, blob, 60u32)
+        let d3 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d3.guitar_index == 50i32 && d3.guitar_triangles > 200u32
+        let rot2 = guitar_rotation(st.sub_vm.game_ms - st.sub_vm.store_guitar_ms)
+        assert std.f32.abs(rot2 - rot1 - 60.0f32) < 4.0f32
+
+        // Next guitar (pad_right): EpiPaul02 = instrument 55, rotation restarts.
+        assert gh3.qb.menu_step_sub(mut st, blob, 1u32 << 12u32) == gh3.qb.SUB_STEP_MOVE
+        d_updates(mut st.sub_vm, blob, 20u32)
+        assert selected_guitar(st.sub_vm, blob) == 55u32
+        let d4 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d4.guitar_index == 55i32 && d4.guitar_triangles > 200u32
+        assert st.sub_vm.store_guitar == 55i32
+        assert dclose(guitar_rotation(st.sub_vm.game_ms - st.sub_vm.store_guitar_ms), -75.0f32)
+
+        // Back to the hub: camera morphs back to main_store_menu, no object.
+        d_back(mut st, blob)
+        let _ = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        d_updates(mut st.sub_vm, blob, 120u32)
+        let d5 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d5.prop == CAM_MAIN && d5.guitar_triangles == 0u32 && d5.char_triangles == 0u32
+
+        // CHARACTERS: initial displayed item after the script's next/previous
+        // pair is Robot (Metalhead), outfit 1 style 1; the camera goes to
+        // outfits_selection and the character stands at Character_Start.
+        d_cat(mut st, blob, 3u32)
+        let (profile, outfit, style) = selected_profile(st.sub_vm, blob)
+        assert profile == dkey("robot") && outfit == 1u32 && style == 1u32
+        let robot = find_char(band, s, profile, outfit, style)
+        assert robot.found && robot.slot == 70u32
+        let _ = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        d_updates(mut st.sub_vm, blob, 120u32)
+        let d6 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d6.prop == CAM_OUTFITS && d6.char_index == robot.slot.cast_signed() && d6.char_triangles > 1000u32
+        assert d6.guitar_triangles == 0u32 && _lit_ok(fb)
+
+        // The frontend idle clip animates the character.
+        let cblob = band[robot.at..robot.at + robot.len]
+        let layers = Vec.with_capacity<gh3.banddraw.Layer>(0u64)
+        let w0 = gh3.banddraw.pose(cblob, 0u32, 0.0f32, layers, 0.0f32)
+        let w1 = gh3.banddraw.pose(cblob, 0u32, cblob_dur(cblob) * 0.5f32, layers, 0.0f32)
+        let moved = false
+        for b in 0u32..gh3.banddraw.bone_count(cblob) {
+            let a = w0[b.to_u64()]
+            let q = w1[b.to_u64()]
+            if std.f32.abs(a.x - q.x) + std.f32.abs(a.y - q.y) + std.f32.abs(a.z - q.z) +
+               std.f32.abs(a.qx - q.qx) + std.f32.abs(a.qy - q.qy) > 0.01f32 { moved = true }
+        }
+        assert moved
+
+        // Down -> the script skips locked characters and shows Fowlvis (Elroy Budvis).
+        assert gh3.qb.menu_step_sub(mut st, blob, 1u32 << 10u32) == gh3.qb.SUB_STEP_MOVE
+        d_updates(mut st.sub_vm, blob, 20u32)
+        let (p2, o2, st2) = selected_profile(st.sub_vm, blob)
+        assert p2 == dkey("fowlvis") && o2 == 1u32 && st2 == 1u32
+        let fowl = find_char(band, s, p2, o2, st2)
+        assert fowl.found && fowl.slot != robot.slot
+        let d7 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d7.char_index == fowl.slot.cast_signed() && d7.char_triangles > 1000u32
+
+        // FINISHES uses the same guitar holder: first item Instrument_Explorer_Black (9).
+        d_back(mut st, blob)
+        d_cat(mut st, blob, 1u32)
+        assert selected_guitar(st.sub_vm, blob) == 9u32
+        let _ = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        d_updates(mut st.sub_vm, blob, 120u32)
+        let d8 = draw_scene(mut fb, mut z, mut verts, band, mut st.sub_vm, blob, st.store_screen)
+        assert d8.prop == CAM_GUITAR && d8.guitar_index == 9i32 && d8.guitar_triangles > 200u32
+    }
+}
+
+fn cblob_dur(d: [u8]) -> f32 { gh3.band.duration(d, 0u32) }
+
+fn _lit_ok(fb: [u32]) -> bool { d_lit(fb) > 100000u32 }
+
+test "store lights, light groups, z3d tags and character clip schedule" {
+    provide { std.sys.Host } {
+        let blob = dfile("assets/qb.bin")?
+        let band = dfile("assets/band.bin")?
+        let art = Vec.new<u8>()
+        let s = store(band)
+        let st = gh3.qb.MenuState {}
+        d_open(mut st, blob, art)
+
+        // Price tag z3d from store_show_price_tag/store_hide_already_owned.
+        d_cat(mut st, blob, 0u32)
+        assert st.sub_vm.store_lights == 7u32
+        let tag = gh3.qb.element(st.sub_vm, dkey("store_price_tag"))
+        let tag_text = gh3.qb.element(st.sub_vm, dkey("store_price_tag_text"))
+        assert tag.has_z3d && dclose(tag.z3d, 2.0f32)
+        assert tag_text.has_z3d && dclose(tag_text.z3d, 1.9f32)
+
+        // The character/outfit/style menus kill the white mannequin node.
+        assert hidden_leaf(gh3.qb.STORE_HUB) == 0u32
+        assert hidden_leaf(gh3.qb.STORE_GUITARS) == 0u32
+        assert hidden_leaf(gh3.qb.STORE_SONGS) == 0u32
+        assert hidden_leaf(gh3.qb.STORE_VIDEOS) == 0u32
+        assert hidden_leaf(gh3.qb.STORE_CHARACTERS) == dkey("Z_SoundCheck_G_RMM_Kill_me")
+        assert hidden_leaf(gh3.qb.STORE_OUTFITS) == dkey("Z_SoundCheck_G_RMM_Kill_me")
+        assert hidden_leaf(gh3.qb.STORE_STYLES) == dkey("Z_SoundCheck_G_RMM_Kill_me")
+        // CHARACTERS: locked variants are shadowed: monitor_store_shadow_character
+        // disables Guitar_Center_Band, and the character tag uses z3d 5/4.9.
+        d_back(mut st, blob)
+        d_cat(mut st, blob, 3u32)
+        assert (st.sub_vm.store_lights & 2u32) == 0u32
+        let ctag = gh3.qb.element(st.sub_vm, dkey("store_price_tag"))
+        let ctext = gh3.qb.element(st.sub_vm, dkey("store_price_tag_text"))
+        assert ctag.has_z3d && dclose(ctag.z3d, 5.0f32)
+        assert ctext.has_z3d && dclose(ctext.z3d, 4.9f32)
+
+        // OUTFITS/STYLES call EnableLightGroup Guitar_Center_Band.
+        d_back(mut st, blob)
+        d_cat(mut st, blob, 4u32)
+        assert (st.sub_vm.store_lights & 2u32) == 2u32
+        d_back(mut st, blob)
+        d_cat(mut st, blob, 5u32)
+        assert (st.sub_vm.store_lights & 2u32) == 2u32
+
+        // Idle schedule cycles every packed clip and wraps to clip 0.
+        let axel = find_char(band, s, dkey("axel"), 1u32, 1u32)
+        let cblob = band[axel.at..axel.at + axel.len]
+        assert idle_clip_count(cblob) == 2u32
+        let (c0, sec0) = char_clip_at(cblob, 0u32)
+        assert c0 == 0u32 && sec0 < 0.001f32
+        let d0 = gh3.band.duration(cblob, 0u32)
+        let d1 = gh3.band.duration(cblob, 1u32)
+        let (c1, sec1) = char_clip_at(cblob, (d0 * 1000.0f32).to_u32() + 5u32)
+        assert c1 == 1u32 && sec1 < 0.5f32
+        let (cw, secw) = char_clip_at(cblob, ((d0 + d1) * 1000.0f32).to_u32() + 5u32)
+        assert cw == 0u32 && secw < 0.5f32
+        // pose_blend endpoints are the source poses and the midpoint differs.
+        let layers = Vec.with_capacity<gh3.banddraw.Layer>(0u64)
+        let pa = gh3.banddraw.pose(cblob, 0u32, 0.25f32, layers, 0.0f32)
+        let pb = gh3.banddraw.pose(cblob, 1u32, 0.25f32, layers, 0.0f32)
+        let p0 = gh3.banddraw.pose_blend(cblob, 0u32, 0.25f32, 1u32, 0.25f32, 0.0f32, layers, 0.0f32)
+        let p1 = gh3.banddraw.pose_blend(cblob, 0u32, 0.25f32, 1u32, 0.25f32, 1.0f32, layers, 0.0f32)
+        let pm = gh3.banddraw.pose_blend(cblob, 0u32, 0.25f32, 1u32, 0.25f32, 0.5f32, layers, 0.0f32)
+        let ea = 0.0f32
+        let eb = 0.0f32
+        let ma = 0.0f32
+        let mb = 0.0f32
+        for b in 0u32..gh3.banddraw.bone_count(cblob) {
+            let u = pa[b.to_u64()]
+            let v = pb[b.to_u64()]
+            let a0 = p0[b.to_u64()]
+            let a1 = p1[b.to_u64()]
+            let m = pm[b.to_u64()]
+            ea += std.f32.abs(u.x - a0.x) + std.f32.abs(u.y - a0.y) + std.f32.abs(u.qx - a0.qx)
+            eb += std.f32.abs(v.x - a1.x) + std.f32.abs(v.y - a1.y) + std.f32.abs(v.qx - a1.qx)
+            ma += std.f32.abs(u.x - m.x) + std.f32.abs(u.y - m.y) + std.f32.abs(u.qx - m.qx)
+            mb += std.f32.abs(v.x - m.x) + std.f32.abs(v.y - m.y) + std.f32.abs(v.qx - m.qx)
+        }
+        assert ea < 0.002f32 && eb < 0.002f32 && ma > 0.01f32 && mb > 0.01f32
+    }
+}
+
+test "store directional lights brighten the character and rail lighting matches" {
+    provide { std.sys.Host } {
+        let blob = dfile("assets/qb.bin")?
+        let band = dfile("assets/band.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        d_open(mut st, blob, art)
+        d_cat(mut st, blob, 3u32)
+        d_updates(mut st.sub_vm, blob, 120u32)
+        let fb_on = Vec.filled<u32>(518400u64, 0u32)
+        let fb_off = Vec.filled<u32>(518400u64, 0u32)
+        let z_on = Vec.filled<f32>(518400u64, 0.0f32)
+        let z_off = Vec.filled<f32>(518400u64, 0.0f32)
+        let zero = gh3.raster.ClipVertex { x: 0.0f32, y: 0.0f32, w: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 }
+        let verts_on = Vec.filled<gh3.raster.ClipVertex>(4096u64, zero)
+        let verts_off = Vec.filled<gh3.raster.ClipVertex>(4096u64, zero)
+        st.sub_vm.store_lights = 7u32
+        let don = draw_scene(mut fb_on, mut z_on, mut verts_on, band, mut st.sub_vm, blob, st.store_screen)
+        st.sub_vm.store_lights = 0u32
+        st.sub_vm.store_char = -1i32
+        let doff = draw_scene(mut fb_off, mut z_off, mut verts_off, band, mut st.sub_vm, blob, st.store_screen)
+        assert don.scene && doff.scene && don.char_index == doff.char_index
+        assert don.char_triangles > 1000u32 && don.char_triangles == doff.char_triangles
+        // Ambient only is darker than ambient plus the four Guitar_Center_Band lights.
+        assert d_luma(fb_on) > d_luma(fb_off) + 50000u64
+        let os = object_state()
+        assert (os.flags & gh3.raster.BILINEAR) != 0u32 && (os.flags & gh3.raster.AFFINE_COLOUR) != 0u32
+    }
+}
+
+test "missing or malformed store data clears the frame and draws no scene" {
+    provide { std.sys.Host } {
+        let blob = dfile("assets/qb.bin")?
+        let empty: Vec<u8> = Vec.new<u8>()
+        assert !store(empty).found
+        let junk = Vec.filled<u8>(128u64, 0u8)
+        assert !store(junk).found
+        let fb = Vec.filled<u32>(518400u64, 0x11223344u32)
+        let z = Vec.filled<f32>(518400u64, 0.5f32)
+        let zero = gh3.raster.ClipVertex { x: 0.0f32, y: 0.0f32, w: 0.0f32, u: 0.0f32, v: 0.0f32, rgba: 0u32 }
+        let verts = Vec.filled<gh3.raster.ClipVertex>(4096u64, zero)
+        let vm = gh3.qb.Vm {}
+        let d = draw_scene(mut fb, mut z, mut verts, empty, mut vm, blob, gh3.qb.STORE_HUB)
+        assert !d.scene && d.stage_triangles == 0u32 && d.guitar_triangles == 0u32
+        assert fb[0u64] == 0xff000000u32 && z[0u64] == 0.0f32
+    }
+}

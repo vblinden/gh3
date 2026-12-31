@@ -1,0 +1,1094 @@
+namespace gh3.menuscript
+
+// The main and options menus the disc's own `create_main_menu` and
+// `create_options_menu` build in gh3.qb, and the drawing of the elements they
+// leave. The game calls this for both (docs/MENUFLOW.md, docs/OPTIONS.md).
+
+/// What `draw` did with the elements that are sprites or text.
+pub struct Drawn {
+    pub sprites: u32,
+    pub texts: u32,
+    /// Invisible: hidden, alpha 0 or a text with nothing in it.
+    pub unseen: u32,
+    /// Sprites whose texture art.bin does not have.
+    pub no_texture: u32,
+    /// Texts in a font art.bin does not have.
+    pub no_font: u32,
+}
+
+// The menu texture names the scripts load (LoadAsset desc in
+// global_scripts.qb.q and the flow_state scripts) and the art.bin images they
+// are. The desc names differ from the file names art.bin keeps:
+// `GH3_Main_Menu_BG` is menu_main_bg.img, `Control_pill_body` is
+// helper_pill_body.img, `Venue_BG` is menu_venue_bg.img. docs/MENUSCRIPT.md and
+// docs/OPTIONS.md list the files.
+const TEXTURES: [(str, u32); 527] = [
+    ("GH3_Main_Menu_BG", gh3.art.MENU_MAIN_BG),
+    ("main_menu_bg2", gh3.art.MENU_MAIN_BG_2),
+    ("main_menu_illustrations", gh3.art.MENU_MAIN_ILLUSTRATIONS),
+    ("main_menu_eyesBL", gh3.art.MENU_MAIN_EYES_BL),
+    ("main_menu_eyesBR", gh3.art.MENU_MAIN_EYES_BR),
+    ("main_menu_eyesC", gh3.art.MENU_MAIN_EYES_C),
+    ("main_menu_eyesTL", gh3.art.MENU_MAIN_EYES_TL),
+    ("main_menu_eyesTR", gh3.art.MENU_MAIN_EYES_TR),
+    ("white", gh3.art.WHITE),
+    ("black", gh3.art.BLACK),
+    ("character_hub_hilite_bookend", gh3.art.CHARACTER_HUB_HILITE_BOOKEND),
+    ("Control_pill_body", gh3.art.HELPER_PILL_BODY),
+    ("Control_pill_end", gh3.art.HELPER_PILL_END),
+    ("Control_Pill_Fill", gh3.art.PILL_128_FILL),
+    ("Venue_BG", gh3.art.MENU_VENUE_BG),
+    ("options_main_poster", gh3.art.OPTIONS_MAIN_POSTER),
+    ("options_main_highlight", gh3.art.OPTIONS_MAIN_HIGHLIGHT),
+    ("options_main_monster", gh3.art.OPTIONS_MAIN_MONSTER),
+    ("tape_H_03", gh3.art.TAPE_H_03),
+    ("tape_H_04", gh3.art.TAPE_H_04),
+    ("tape_H_02", gh3.art.TAPE_H_02),
+    ("tape_V_02", gh3.art.TAPE_V_02),
+    ("Options_Audio_Poster", gh3.art.OPTIONS_AUDIO_POSTER),
+    ("Options_Audio_Knob", gh3.art.OPTIONS_AUDIO_KNOB),
+    ("Options_Audio_Knob_Line", gh3.art.OPTIONS_AUDIO_KNOB_LINE),
+    ("Options_Audio_Pointer_V2", gh3.art.OPTIONS_AUDIO_POINTER_V2),
+    ("Options_Audio_Bellystrings", gh3.art.OPTIONS_AUDIO_BELLYSTRINGS),
+    ("Options_Audio_Ping", gh3.art.OPTIONS_AUDIO_PING),
+    ("Tape_H_01", gh3.art.TAPE_H_01),
+    ("Tape_V_01", gh3.art.TAPE_V_01),
+    ("options_video_poster", gh3.art.OPTIONS_VIDEO_POSTER),
+    ("options_video_on", gh3.art.OPTIONS_VIDEO_ON),
+    ("options_video_off", gh3.art.OPTIONS_VIDEO_OFF),
+    ("Options_Controller_Poster", gh3.art.OPTIONS_CONTROLLER_POSTER),
+    ("Options_Controller_Poster2", gh3.art.OPTIONS_CONTROLLER_POSTER2),
+    ("Options_Controller_CheckBG", gh3.art.OPTIONS_CONTROLLER_CHECKBG),
+    ("Options_Controller_X", gh3.art.OPTIONS_CONTROLLER_X),
+    ("Options_Controller_Check", gh3.art.OPTIONS_CONTROLLER_CHECK),
+    ("Options_Controller_Highlight", gh3.art.OPTIONS_CONTROLLER_HIGHLIGHT),
+    ("data_settings_poster", gh3.art.DATA_SETTINGS_POSTER),
+    ("data_settings_hilite", gh3.art.DATA_SETTINGS_HILITE),
+    ("data_settings_xmark", gh3.art.DATA_SETTINGS_XMARK),
+    ("data_settings_checkmark", gh3.art.DATA_SETTINGS_CHECKMARK),
+    ("options_videos_poster", gh3.art.OPTIONS_VIDEOS_POSTER),
+    ("Toprockers_Tape_1", gh3.art.TAPE_01),
+    ("Toprockers_Tape_2", gh3.art.TAPE_02),
+    ("controller_2p_arrow", gh3.art.CONTROLLER_2P_ARROW),
+    ("toprockers_bg", gh3.art.TOPROCKERS_BG),
+    ("toprockers_poster", gh3.art.TOPROCKERS_POSTER),
+    ("Toprockers_Bar_1", gh3.art.TOP_ROCKERS_BAR_1),
+    ("Toprockers_Bar_2", gh3.art.TOP_ROCKERS_BAR_2),
+    ("Toprockers_Skull", gh3.art.TOP_ROCKERS_HILITE_SKULL),
+    ("training_guitar", gh3.art.TUTORIAL_GUITAR),
+    ("training_guitar_button_down", gh3.art.TUTORIAL_GUITAR_BUTTON_DOWN),
+    ("Venue_Overlay", gh3.art.MENU_VENUE_OVERLAY),
+    ("band_name_ticket", gh3.art.BAND_NAME_TICKET),
+    ("band_name_graphic01", gh3.art.BAND_NAME_GRAPHIC01),
+    ("band_name_graphic02", gh3.art.BAND_NAME_GRAPHIC02),
+    ("band_name_graphic03", gh3.art.BAND_NAME_GRAPHIC03),
+    ("band_name_ticket_bar_overlay", gh3.art.BAND_NAME_TICKET_BAR_OVERLAY),
+    ("setlist_icon_generic", gh3.art.SETLIST_ICON_GENERIC),
+    ("store_frame_bottom_bg", gh3.art.STORE_FRAME_BOTTOM_BG),
+    ("store_song_45", gh3.art.STORE_SONG_45),
+    ("store_song_default", gh3.art.STORE_SONG_DEFAULT),
+    ("store_song_default_FR", gh3.art.STORE_SONG_DEFAULT_FR),
+    ("store_song_default_DE", gh3.art.STORE_SONG_DEFAULT_DE),
+    ("store_song_default_IT", gh3.art.STORE_SONG_DEFAULT_IT),
+    ("store_song_default_SP", gh3.art.STORE_SONG_DEFAULT_SP),
+    ("store_song_record_frame", gh3.art.STORE_SONG_RECORD_FRAME),
+    ("store_tag_price", gh3.art.STORE_TAG_PRICE),
+    ("store_tag_sold", gh3.art.STORE_TAG_SOLD),
+    ("store_video_generic", gh3.art.STORE_VIDEO_GENERIC),
+    ("window_fill_body_large", gh3.art.WINDOW_FILL_BODY_LARGE),
+    ("window_fill_body_short", gh3.art.WINDOW_FILL_BODY_SHORT),
+    ("window_fill_cap", gh3.art.WINDOW_FILL_CAP),
+    ("window_frame_body_short", gh3.art.WINDOW_FRAME_BODY_SHORT),
+    ("window_frame_body_tall", gh3.art.WINDOW_FRAME_BODY_TALL),
+    ("window_frame_cap", gh3.art.WINDOW_FRAME_CAP),
+    ("window_header_01", gh3.art.WINDOW_HEADER_01),
+    ("window_header_02", gh3.art.WINDOW_HEADER_02),
+    ("Char_Select_Frame_BG", gh3.art.CHAR_SELECT_FRAME_BG),
+    ("Char_Select_Hilite1", gh3.art.CHAR_SELECT_HILITE1),
+    ("FallofTroyDoppelganger", gh3.art.FALLOFTROYDOPPELGANGER),
+    ("BretMichealsBandGoThatFar", gh3.art.BRETMICHEALSBANDGOTHATFAR),
+    ("Dope_PosterCover_edsel", gh3.art.DOPE_POSTERCOVER_EDSEL),
+    ("HeroesDelSilencioAvalancha", gh3.art.HEROESDELSILENCIOAVALANCHA),
+    ("KaiserChiefsYoursTrulyAngry_Mob", gh3.art.KAISERCHIEFSYOURSTRULYANGRY_MOB),
+    ("KillswitchEngageAsDaylightDies", gh3.art.KILLSWITCHENGAGEASDAYLIGHTDIES),
+    ("LacunaCoilKarmaCode", gh3.art.LACUNACOILKARMACODE),
+    ("LionsLions", gh3.art.LIONSLIONS),
+    ("RevolverheldRevolverheld", gh3.art.REVOLVERHELDREVOLVERHELD),
+    ("SensesFailStillSearching", gh3.art.SENSESFAILSTILLSEARCHING),
+    ("StoneRosesStoneRoses", gh3.art.STONEROSESSTONEROSES),
+    ("TheSleepingQuestionsAndAnswers", gh3.art.THESLEEPINGQUESTIONSANDANSWERS),
+    ("endlesssporadic", gh3.art.ENDLESSSPORADIC),
+    ("prototype_continuum_cover", gh3.art.PROTOTYPE_CONTINUUM_COVER),
+    ("store_song_ScoutsStSebastian", gh3.art.STORE_SONG_SCOUTSSTSEBASTIAN),
+    ("band_name_underline", gh3.art.BAND_NAME_UNDERLINE),
+    ("Autosave_Poster", gh3.art.AUTOSAVE_POSTER),
+    ("Autosave_Underline", gh3.art.AUTOSAVE_UNDERLINE),
+    ("Dialog_BG", gh3.art.DIALOG_MENU_BG),
+    ("Dialog_Title_BG", gh3.art.DIALOG_TITLE_BG),
+    ("Dialog_Frame_Joiner", gh3.art.DIALOG_FRAME_JOINER),
+    ("Dialog_Highlight", gh3.art.DIALOG_MENU_HILIGHT),
+    ("GH3_Pause_Frame_01", gh3.art.MENU_PAUSE_FRAME_1),
+    ("GH3_Pause_Frame_02", gh3.art.MENU_PAUSE_FRAME_2),
+    ("menu_pause_frame_banner", gh3.art.MENU_PAUSE_FRAME_BANNER),
+    ("GH3_Pause_bunny", gh3.art.MENU_PAUSE_BUNNY),
+    ("GH3_Pause_Bunny_Flame1", gh3.art.MENU_PAUSE_BUNNY_FLAME01),
+    ("GH3_Pause_Bunny_Flame2", gh3.art.MENU_PAUSE_BUNNY_FLAME02),
+    ("GH3_Pause_Bunny_Flame3", gh3.art.MENU_PAUSE_BUNNY_FLAME03),
+    ("GH3_Pause_Bunny_Flame4", gh3.art.MENU_PAUSE_BUNNY_FLAME04),
+    ("GH3_Pause_Bunny_Flame5", gh3.art.MENU_PAUSE_BUNNY_FLAME05),
+    ("GH3_Pause_Bunny_Flame6", gh3.art.MENU_PAUSE_BUNNY_FLAME06),
+    ("GH3_Pause_Bunny_Flame7", gh3.art.MENU_PAUSE_BUNNY_FLAME07),
+    ("newspaper_circle", gh3.art.CIRCLE_64),
+    ("HUD_score_nixie_2a", gh3.art.HUD_SCORE_NIXIE_2A),
+    ("Options_Calibrate_BG", gh3.art.OPTIONS_CALIBRATE_BG),
+    ("Options_Calibrate_Hilite", gh3.art.OPTIONS_CALIBRATE_HIGHLIGHT),
+    ("Options_Calibrate_Note", gh3.art.OPTIONS_CALIBRATE_NOTE),
+    ("Options_Calibrate_Paper", gh3.art.OPTIONS_CALIBRATE_PAPER),
+    ("Options_Calibrate_Poster", gh3.art.OPTIONS_CALIBRATE_POSTER),
+    ("Options_Calibrate_Target", gh3.art.OPTIONS_CALIBRATE_TARGET),
+    ("Online_Arrow", gh3.art.XB_ONLINE_ARROW),
+    ("Options_Calibrate_Starpower_BG", gh3.art.OPTIONS_CALIBRATE_STARPOWER_BG),
+    ("Options_Calibrate_Starpower_BG2", gh3.art.OPTIONS_CALIBRATE_STARPOWER_BG2),
+    ("Options_Calibrate_Starpower_BG3", gh3.art.OPTIONS_CALIBRATE_STARPOWER_BG3),
+    ("Options_Calibrate_Starpower_Posterwall", gh3.art.OPTIONS_CALIBRATE_STARPOWER_POSTERWALL),
+    ("Options_Calibrate_Starpower_Pow", gh3.art.OPTIONS_CALIBRATE_STARPOWER_POW),
+    ("Options_Calibrate_Starpower_Pow_DE", gh3.art.OPTIONS_CALIBRATE_STARPOWER_POW_DE),
+    ("Options_Calibrate_Starpower_Pow_FR", gh3.art.OPTIONS_CALIBRATE_STARPOWER_POW_FR),
+    ("Options_Calibrate_Starpower_Pow_IT", gh3.art.OPTIONS_CALIBRATE_STARPOWER_POW_IT),
+    ("Options_Calibrate_Starpower_Pow_SP", gh3.art.OPTIONS_CALIBRATE_STARPOWER_POW_SP),
+    ("Options_Whammy_Poster_1", gh3.art.OPTIONS_WHAMMY_POSTER_1),
+    ("Options_Whammy_Poster_2", gh3.art.OPTIONS_WHAMMY_POSTER_2),
+    ("Song_Summary_Circle_2p", gh3.art.SONG_SUMMARY_CIRCLE_2P),
+    ("endcredits_BG", gh3.art.ENDCREDITS_BG),
+    ("endcredits_photo_01", gh3.art.ENDCREDITS_PHOTO_01),
+    ("endcredits_photo_02", gh3.art.ENDCREDITS_PHOTO_02),
+    ("endcredits_photo_03", gh3.art.ENDCREDITS_PHOTO_03),
+    ("endcredits_photo_04", gh3.art.ENDCREDITS_PHOTO_04),
+    ("endcredits_photo_05", gh3.art.ENDCREDITS_PHOTO_05),
+    ("endcredits_photo_06", gh3.art.ENDCREDITS_PHOTO_06),
+    ("endcredits_photo_07", gh3.art.ENDCREDITS_PHOTO_07),
+    ("endcredits_photo_08", gh3.art.ENDCREDITS_PHOTO_08),
+    ("endcredits_photo_09", gh3.art.ENDCREDITS_PHOTO_09),
+    ("endcredits_photo_10", gh3.art.ENDCREDITS_PHOTO_10),
+    ("endcredits_photo_11", gh3.art.ENDCREDITS_PHOTO_11),
+    ("endcredits_photo_12", gh3.art.ENDCREDITS_PHOTO_12),
+    ("endcredits_photo_13", gh3.art.ENDCREDITS_PHOTO_13),
+    ("endcredits_photo_14", gh3.art.ENDCREDITS_PHOTO_14),
+    ("endcredits_photo_15", gh3.art.ENDCREDITS_PHOTO_15),
+    ("endcredits_photo_16", gh3.art.ENDCREDITS_PHOTO_16),
+    ("endcredits_photo_17", gh3.art.ENDCREDITS_PHOTO_17),
+    ("endcredits_photo_18", gh3.art.ENDCREDITS_PHOTO_18),
+    ("endcredits_photo_19", gh3.art.ENDCREDITS_PHOTO_19),
+    ("endcredits_photo_20", gh3.art.ENDCREDITS_PHOTO_20),
+    ("endcredits_photo_21", gh3.art.ENDCREDITS_PHOTO_21),
+    ("endcredits_photo_22", gh3.art.ENDCREDITS_PHOTO_22),
+    ("endcredits_photo_23", gh3.art.ENDCREDITS_PHOTO_23),
+    ("endcredits_photo_24", gh3.art.ENDCREDITS_PHOTO_24),
+    ("endcredits_photo_25", gh3.art.ENDCREDITS_PHOTO_25),
+    ("endcredits_photo_26", gh3.art.ENDCREDITS_PHOTO_26),
+    ("endcredits_photo_27", gh3.art.ENDCREDITS_PHOTO_27),
+    ("endcredits_photo_28", gh3.art.ENDCREDITS_PHOTO_28),
+    ("endcredits_photo_29", gh3.art.ENDCREDITS_PHOTO_29),
+    ("endcredits_photo_30", gh3.art.ENDCREDITS_PHOTO_30),
+    ("endcredits_photo_31", gh3.art.ENDCREDITS_PHOTO_31),
+    ("endcredits_photo_32", gh3.art.ENDCREDITS_PHOTO_32),
+    ("endcredits_photo_33", gh3.art.ENDCREDITS_PHOTO_33),
+    ("endcredits_photo_34", gh3.art.ENDCREDITS_PHOTO_34),
+    ("endcredits_photo_35", gh3.art.ENDCREDITS_PHOTO_35),
+    ("endcredits_photo_36", gh3.art.ENDCREDITS_PHOTO_36),
+    ("endcredits_photo_37", gh3.art.ENDCREDITS_PHOTO_37),
+    ("endcredits_photo_38", gh3.art.ENDCREDITS_PHOTO_38),
+    ("endcredits_photo_39", gh3.art.ENDCREDITS_PHOTO_39),
+    ("endcredits_photo_40", gh3.art.ENDCREDITS_PHOTO_40),
+    ("endcredits_photo_41", gh3.art.ENDCREDITS_PHOTO_41),
+    ("endcredits_photo_42", gh3.art.ENDCREDITS_PHOTO_42),
+    ("endcredits_photo_43", gh3.art.ENDCREDITS_PHOTO_43),
+    ("endcredits_photo_44", gh3.art.ENDCREDITS_PHOTO_44),
+    ("endcredits_photo_45", gh3.art.ENDCREDITS_PHOTO_45),
+    ("endcredits_photo_46", gh3.art.ENDCREDITS_PHOTO_46),
+    ("endcredits_photo_47", gh3.art.ENDCREDITS_PHOTO_47),
+    ("endcredits_photo_48", gh3.art.ENDCREDITS_PHOTO_48),
+    ("endcredits_photo_49", gh3.art.ENDCREDITS_PHOTO_49),
+    ("endcredits_photo_50", gh3.art.ENDCREDITS_PHOTO_50),
+    ("endcredits_photo_51", gh3.art.ENDCREDITS_PHOTO_51),
+    ("endcredits_photo_52", gh3.art.ENDCREDITS_PHOTO_52),
+    ("endcredits_photo_53", gh3.art.ENDCREDITS_PHOTO_53),
+    ("endcredits_photo_54", gh3.art.ENDCREDITS_PHOTO_54),
+    ("endcredits_photo_55", gh3.art.ENDCREDITS_PHOTO_55),
+    ("endcredits_photo_56", gh3.art.ENDCREDITS_PHOTO_56),
+    ("endcredits_photo_57", gh3.art.ENDCREDITS_PHOTO_57),
+    ("endcredits_photo_58", gh3.art.ENDCREDITS_PHOTO_58),
+    ("endcredits_photo_59", gh3.art.ENDCREDITS_PHOTO_59),
+    ("endcredits_photo_60", gh3.art.ENDCREDITS_PHOTO_60),
+    ("endcredits_photo_61", gh3.art.ENDCREDITS_PHOTO_61),
+    ("endcredits_photo_62", gh3.art.ENDCREDITS_PHOTO_62),
+    ("endcredits_photo_63", gh3.art.ENDCREDITS_PHOTO_63),
+    ("endcredits_photo_64", gh3.art.ENDCREDITS_PHOTO_64),
+    ("endcredits_photo_65", gh3.art.ENDCREDITS_PHOTO_65),
+    ("endcredits_photo_66", gh3.art.ENDCREDITS_PHOTO_66),
+    ("endcredits_photo_67", gh3.art.ENDCREDITS_PHOTO_67),
+    ("endcredits_photo_68", gh3.art.ENDCREDITS_PHOTO_68),
+    ("endcredits_photo_69", gh3.art.ENDCREDITS_PHOTO_69),
+    ("endcredits_photo_70", gh3.art.ENDCREDITS_PHOTO_70),
+    ("endcredits_photo_71", gh3.art.ENDCREDITS_PHOTO_71),
+    ("endcredits_photo_72", gh3.art.ENDCREDITS_PHOTO_72),
+    ("endcredits_photo_73", gh3.art.ENDCREDITS_PHOTO_73),
+    ("endcredits_photo_74", gh3.art.ENDCREDITS_PHOTO_74),
+    ("endcredits_photo_75", gh3.art.ENDCREDITS_PHOTO_75),
+    ("endcredits_photo_76", gh3.art.ENDCREDITS_PHOTO_76),
+    ("endcredits_photo_77", gh3.art.ENDCREDITS_PHOTO_77),
+    ("endcredits_photo_78", gh3.art.ENDCREDITS_PHOTO_78),
+    ("Difficulty_1p_BG", gh3.art.DIFFICULTY_1P_BG),
+    ("Difficulty_2p_BG", gh3.art.DIFFICULTY_2P_BG),
+    ("difficulty_title_en", gh3.art.DIFFICULTY_TITLE_EN),
+    ("difficulty_title_de", gh3.art.DIFFICULTY_TITLE_DE),
+    ("difficulty_title_fr", gh3.art.DIFFICULTY_TITLE_FR),
+    ("difficulty_title_it", gh3.art.DIFFICULTY_TITLE_IT),
+    ("difficulty_title_sp", gh3.art.DIFFICULTY_TITLE_SP),
+    ("gradient_128", gh3.art.GRADIENT_128),
+    ("Cash_reward_bg", gh3.art.CASH_REWARD_BG),
+    ("Sponsored_Pill", gh3.art.SPONSORED_PILL),
+    ("Newspaper_BG", gh3.art.NEWSPAPER_BG),
+    ("Newspaper_BG_2P", gh3.art.NEWSPAPER_BG_2P),
+    ("battle_help_bg", gh3.art.BATTLE_HELP_BG),
+    ("battle_help_flourish", gh3.art.BATTLE_HELP_FLOURISH),
+    ("battle_help_bullet", gh3.art.BATTLE_HELP_BULLET),
+    ("battle_help_boss_bg_slash", gh3.art.BATTLE_HELP_BOSS_BG_SLASH),
+    ("battle_help_boss_bg_morello", gh3.art.BATTLE_HELP_BOSS_BG_MORELLO),
+    ("battle_help_boss_bg_satan", gh3.art.BATTLE_HELP_BOSS_BG_SATAN),
+    ("Encore_Flash", gh3.art.ENCORE_FLASH),
+    ("Encore_Balloon", gh3.art.ENCORE_BALLOON),
+    ("Encore_Menu_BG", gh3.art.ENCORE_MENU_BG),
+    ("Encore_Menu_Bookend", gh3.art.ENCORE_MENU_BOOKEND),
+    ("Encore_Star_Outline", gh3.art.ENCORE_STAR_OUTLINE),
+    ("Encore_Star_Fill", gh3.art.ENCORE_STAR_FILL),
+    ("Encore_Highlight", gh3.art.ENCORE_HIGHLIGHT),
+    // The PS2 memory-card save/load dialog backdrop (ps2_trcs_menu.qb.q).
+    // Encore_Arm_01..08 are aliases of Encore_Arm_1..8 and unused; replacing
+    // one keeps TEXTURES at MAX_TEXTURES (527).
+    ("Encore_Arm_1", gh3.art.ENCORE_ARM_01),
+    ("Encore_Arm_2", gh3.art.ENCORE_ARM_02),
+    ("Encore_Arm_3", gh3.art.ENCORE_ARM_03),
+    ("Encore_Arm_4", gh3.art.ENCORE_ARM_04),
+    ("Encore_Arm_5", gh3.art.ENCORE_ARM_05),
+    ("Encore_Arm_6", gh3.art.ENCORE_ARM_06),
+    ("Encore_Arm_7", gh3.art.ENCORE_ARM_07),
+    ("Encore_Arm_8", gh3.art.ENCORE_ARM_08),
+    ("brick_textbox_bg", gh3.art.BOOT_BRICK_TEXTBOX),
+    ("Encore_Arm_02", gh3.art.ENCORE_ARM_02),
+    ("Encore_Arm_03", gh3.art.ENCORE_ARM_03),
+    ("Encore_Arm_04", gh3.art.ENCORE_ARM_04),
+    ("Encore_Arm_05", gh3.art.ENCORE_ARM_05),
+    ("Encore_Arm_06", gh3.art.ENCORE_ARM_06),
+    ("Encore_Arm_07", gh3.art.ENCORE_ARM_07),
+    ("Encore_Arm_08", gh3.art.ENCORE_ARM_08),
+    ("Song_Summary_BG", gh3.art.SONG_SUMMARY_BG),
+    ("Song_Summary_BG_HELL", gh3.art.SONG_SUMMARY_BG_HELL),
+    ("Song_Summary_BG_HELL_2P", gh3.art.SONG_SUMMARY_BG_HELL_2P),
+    ("Song_Summary_Wing_2p", gh3.art.SONG_SUMMARY_WING_2P),
+    ("Song_Summary_Wing_2p_Flipped", gh3.art.SONG_SUMMARY_WING_2P_FLIPPED),
+    ("Song_Summary_Guitar_Winner_2p", gh3.art.SONG_SUMMARY_GUITAR_WINNER_2P),
+    ("Song_Summary_Guitar_Loser_2p", gh3.art.SONG_SUMMARY_GUITAR_LOSER_2P),
+    ("Song_Summary_Icon_Winner_2p", gh3.art.SONG_SUMMARY_ICON_WINNER_2P),
+    ("Song_Summary_Icon_Loser_2p", gh3.art.SONG_SUMMARY_ICON_LOSER_2P),
+    ("Song_Summary_Score_BG_2p", gh3.art.SONG_SUMMARY_SCORE_BG_2P),
+    ("Song_Summary_Menu_Hilite", gh3.art.SONG_SUMMARY_MENU_HILITE),
+    ("Song_Summary_Notestreak_Fill", gh3.art.SONG_SUMMARY_NOTESTREAK_FILL),
+    ("Song_Summary_Notetotal", gh3.art.SONG_SUMMARY_NOTETOTAL),
+    ("Song_Summary_Score_Fill_L", gh3.art.SONG_SUMMARY_SCORE_FILL_L),
+    ("Song_Summary_Score_Fill_R", gh3.art.SONG_SUMMARY_SCORE_FILL_R),
+    ("Song_Summary_Score_Star", gh3.art.SONG_SUMMARY_SCORE_STAR),
+    ("Song_Summary_Guitarist", gh3.art.SONG_SUMMARY_GUITARIST),
+    ("Song_Summary_Logo_AP", gh3.art.SONG_SUMMARY_LOGO_AP),
+    ("Song_Summary_Logo_BACKYARD", gh3.art.SONG_SUMMARY_LOGO_BACKYARD),
+    ("Song_Summary_Logo_BAR", gh3.art.SONG_SUMMARY_LOGO_BAR),
+    ("Song_Summary_Logo_Decibel", gh3.art.SONG_SUMMARY_LOGO_DECIBEL),
+    ("Song_Summary_Logo_GPlayer", gh3.art.SONG_SUMMARY_LOGO_GPLAYER),
+    ("Song_Summary_Logo_HELL", gh3.art.SONG_SUMMARY_LOGO_HELL),
+    ("Song_Summary_Logo_Kerrang", gh3.art.SONG_SUMMARY_LOGO_KERRANG),
+    ("Song_Summary_Logo_Paste", gh3.art.SONG_SUMMARY_LOGO_PASTE),
+    ("Song_Summary_Menu_Icon_AP", gh3.art.SONG_SUMMARY_MENU_ICON_AP),
+    ("Song_Summary_Menu_Icon_BACKYARD", gh3.art.SONG_SUMMARY_MENU_ICON_BACKYARD),
+    ("Song_Summary_Menu_Icon_BAR", gh3.art.SONG_SUMMARY_MENU_ICON_BAR),
+    ("Song_Summary_Menu_Icon_Decibel", gh3.art.SONG_SUMMARY_MENU_ICON_DECIBEL),
+    ("Song_Summary_Menu_Icon_GPlayer", gh3.art.SONG_SUMMARY_MENU_ICON_GPLAYER),
+    ("Song_Summary_Menu_Icon_HELL", gh3.art.SONG_SUMMARY_MENU_ICON_HELL),
+    ("Song_Summary_Menu_Icon_Kerrang", gh3.art.SONG_SUMMARY_MENU_ICON_KERRANG),
+    ("Song_Summary_Menu_Icon_Paste", gh3.art.SONG_SUMMARY_MENU_ICON_PASTE),
+    ("Song_Summary_Percent_Fill_AP", gh3.art.SONG_SUMMARY_PERCENT_FILL_AP),
+    ("Song_Summary_Percent_Fill_BACKYARD", gh3.art.SONG_SUMMARY_PERCENT_FILL_BACKYARD),
+    ("Song_Summary_Percent_Fill_BAR", gh3.art.SONG_SUMMARY_PERCENT_FILL_BAR),
+    ("Song_Summary_Percent_Fill_Decibel", gh3.art.SONG_SUMMARY_PERCENT_FILL_DECIBEL),
+    ("Song_Summary_Percent_Fill_GPlayer", gh3.art.SONG_SUMMARY_PERCENT_FILL_GPLAYER),
+    ("Song_Summary_Percent_Fill_HELL", gh3.art.SONG_SUMMARY_PERCENT_FILL_HELL),
+    ("Song_Summary_Percent_Fill_Kerrang", gh3.art.SONG_SUMMARY_PERCENT_FILL_KERRANG),
+    ("Song_Summary_Percent_Fill_Paste", gh3.art.SONG_SUMMARY_PERCENT_FILL_PASTE),
+    ("Song_Summary_Sidebar_AP", gh3.art.SONG_SUMMARY_SIDEBAR_AP),
+    ("Song_Summary_Sidebar_BACKYARD", gh3.art.SONG_SUMMARY_SIDEBAR_BACKYARD),
+    ("Song_Summary_Sidebar_BAR", gh3.art.SONG_SUMMARY_SIDEBAR_BAR),
+    ("Song_Summary_Sidebar_Decibel", gh3.art.SONG_SUMMARY_SIDEBAR_DECIBEL),
+    ("Song_Summary_Sidebar_GPlayer", gh3.art.SONG_SUMMARY_SIDEBAR_GPLAYER),
+    ("Song_Summary_Sidebar_HELL", gh3.art.SONG_SUMMARY_SIDEBAR_HELL),
+    ("Song_Summary_Sidebar_Kerrang", gh3.art.SONG_SUMMARY_SIDEBAR_KERRANG),
+    ("Song_Summary_Sidebar_Paste", gh3.art.SONG_SUMMARY_SIDEBAR_PASTE),
+    ("Setlist_BG_Head", gh3.art.SETLIST_BG_HEAD),
+    ("Setlist_BG_Loop", gh3.art.SETLIST_BG_LOOP),
+    ("Setlist_Page1_Head", gh3.art.SETLIST_PAGE1_HEAD),
+    ("Setlist_Page1_Head_Lines", gh3.art.SETLIST_PAGE1_HEAD_LINES),
+    ("Setlist_Page1_Line_Red", gh3.art.SETLIST_PAGE1_LINE_RED),
+    ("Setlist_Page1_Line_Solid1", gh3.art.SETLIST_PAGE1_LINE_SOLID_1),
+    ("Setlist_Page1_Line_Solid2", gh3.art.SETLIST_PAGE1_LINE_SOLID_2),
+    ("Setlist_Page1_Line_Solid3", gh3.art.SETLIST_PAGE1_LINE_SOLID_3),
+    ("Setlist_Page1_Line_Dotted1", gh3.art.SETLIST_PAGE1_LINE_DOTTED_1),
+    ("Setlist_Page1_Line_Dotted2", gh3.art.SETLIST_PAGE1_LINE_DOTTED_2),
+    ("Setlist_Page1_Line_Dotted3", gh3.art.SETLIST_PAGE1_LINE_DOTTED_3),
+    ("Setlist_Page1_Loop", gh3.art.SETLIST_PAGE1_LOOP),
+    ("Setlist_Page1_Loop_Star1", gh3.art.SETLIST_PAGE1_LOOP_STAR1),
+    ("Setlist_Page1_Loop_Star2", gh3.art.SETLIST_PAGE1_LOOP_STAR2),
+    ("Setlist_Page1_Loop_Star3", gh3.art.SETLIST_PAGE1_LOOP_STAR3),
+    ("Setlist_Page1_Title", gh3.art.SETLIST_PAGE1_TITLE),
+    ("Setlist_Page1_Title_de", gh3.art.SETLIST_PAGE1_TITLE_DE),
+    ("Setlist_Page1_Title_fr", gh3.art.SETLIST_PAGE1_TITLE_FR),
+    ("Setlist_Page1_Title_it", gh3.art.SETLIST_PAGE1_TITLE_IT),
+    ("Setlist_Page1_Title_sp", gh3.art.SETLIST_PAGE1_TITLE_SP),
+    ("Setlist_Page2_Head", gh3.art.SETLIST_PAGE2_HEAD),
+    ("Setlist_Page2_Loop", gh3.art.SETLIST_PAGE2_LOOP),
+    ("Setlist_Clip", gh3.art.SETLIST_CLIP),
+    ("Setlist_Shoeprint", gh3.art.SETLIST_SHOEPRINT),
+    ("Setlist_Gum", gh3.art.SETLIST_GUM),
+    ("setlist_coin", gh3.art.SETLIST_COIN),
+    ("setlist_wrigleys_gum", gh3.art.SETLIST_WRIGLEYS_GUM),
+    ("setlist_ernieBall", gh3.art.SETLIST_ERNIEBALL),
+    ("setlist_button_GunsNRoses", gh3.art.SETLIST_BUTTON_GUNSNROSES),
+    ("Setlist_Goldstar", gh3.art.SETLIST_GOLDSTAR),
+    ("Beat_Game_BG", gh3.art.BEAT_GAME_BG),
+    ("setlist_icon_BACKYARD", gh3.art.SETLIST_ICON_BACKYARD),
+    ("setlist_icon_BAR", gh3.art.SETLIST_ICON_BAR),
+    ("setlist_icon_DESERT", gh3.art.SETLIST_ICON_DESERT),
+    ("setlist_icon_DOWNLOAD", gh3.art.SETLIST_ICON_DOWNLOAD),
+    ("setlist_icon_HELL", gh3.art.SETLIST_ICON_HELL),
+    ("setlist_icon_MEGADOME", gh3.art.SETLIST_ICON_MEGADOME),
+    ("setlist_icon_ODEON", gh3.art.SETLIST_ICON_ODEON),
+    ("setlist_icon_PRISON", gh3.art.SETLIST_ICON_PRISON),
+    ("setlist_icon_VIDEOSHOOT", gh3.art.SETLIST_ICON_VIDEOSHOOT),
+    ("Mag_Photo_Guitarist_Axel_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Axel_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Axel_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Axel_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Axel_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Axel_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Axel_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Axel_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Axel_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Axel_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Axel_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Axel_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Axel_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Axel_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Axel_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Axel_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Casey_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Casey_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Casey_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Casey_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Casey_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Casey_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Casey_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Casey_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Casey_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Casey_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Casey_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Casey_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Casey_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Casey_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Casey_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Casey_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Izzy_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Izzy_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Izzy_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Izzy_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Izzy_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Izzy_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Izzy_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Izzy_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Izzy_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Judy_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Judy_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Judy_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Judy_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Judy_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Judy_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Judy_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Judy_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Judy_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Judy_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Judy_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Judy_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Judy_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Judy_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Judy_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Judy_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Johnny_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Johnny_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Johnny_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Johnny_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Johnny_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Johnny_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Johnny_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Johnny_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Johnny_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Lars_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Lars_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Lars_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Lars_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Lars_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Lars_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Lars_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Lars_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Lars_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Lars_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Lars_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Lars_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Lars_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Lars_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Lars_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Lars_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Midori_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Midori_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Midori_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Midori_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Midori_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Midori_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Midori_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Midori_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Midori_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Midori_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Midori_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Midori_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Midori_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Midori_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Midori_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Midori_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Xavier_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Xavier_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Xavier_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Xavier_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Xavier_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Xavier_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Xavier_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Xavier_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Xavier_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Satan_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Satan_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Satan_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Satan_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Satan_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Satan_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Satan_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Satan_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Satan_Outfit2_Style1", gh3.art.Mag_Photo_Guitarist_Satan_Outfit2_Style1),
+    ("Mag_Photo_Guitarist_Satan_Outfit2_Style2", gh3.art.Mag_Photo_Guitarist_Satan_Outfit2_Style2),
+    ("Mag_Photo_Guitarist_Satan_Outfit2_Style3", gh3.art.Mag_Photo_Guitarist_Satan_Outfit2_Style3),
+    ("Mag_Photo_Guitarist_Satan_Outfit2_Style4", gh3.art.Mag_Photo_Guitarist_Satan_Outfit2_Style4),
+    ("Mag_Photo_Guitarist_Fowlvis_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Fowlvis_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Fowlvis_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Fowlvis_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Fowlvis_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Fowlvis_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Fowlvis_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Fowlvis_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Robot_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Robot_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Robot_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Robot_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Robot_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Robot_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Robot_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Robot_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Slash_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Slash_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Morello_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Morello_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Ripper_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Ripper_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Ripper_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Ripper_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Ripper_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Ripper_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Ripper_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Ripper_Outfit1_Style4),
+    ("Mag_Photo_Guitarist_Rockgod_Outfit1_Style1", gh3.art.Mag_Photo_Guitarist_Rockgod_Outfit1_Style1),
+    ("Mag_Photo_Guitarist_Rockgod_Outfit1_Style2", gh3.art.Mag_Photo_Guitarist_Rockgod_Outfit1_Style2),
+    ("Mag_Photo_Guitarist_Rockgod_Outfit1_Style3", gh3.art.Mag_Photo_Guitarist_Rockgod_Outfit1_Style3),
+    ("Mag_Photo_Guitarist_Rockgod_Outfit1_Style4", gh3.art.Mag_Photo_Guitarist_Rockgod_Outfit1_Style4),
+    ("Char_Select_Hilite2", gh3.art.CHAR_SELECT_HILITE2),
+    ("logo_guitarcenter_128", gh3.art.LOGO_GUITARCENTER_128),
+    ("guitar_select_2p_frame", gh3.art.GUITAR_SELECT_2P_FRAME),
+    ("guitar_select_2p_wing", gh3.art.GUITAR_SELECT_2P_WING),
+    ("circle_pen", gh3.art.CIRCLE_PEN),
+    ("Char_Select_Default", gh3.art.CHAR_SELECT_DEFAULT),
+    ("Char_Select_Menu_Arrow", gh3.art.CHAR_SELECT_MENU_ARROW),
+    ("Char_Select_Axel_Off", gh3.art.CHAR_SELECT_AXEL_OFF),
+    ("Char_Select_Axel_On", gh3.art.CHAR_SELECT_AXEL_ON),
+    ("Char_Select_Casey_Off", gh3.art.CHAR_SELECT_CASEY_OFF),
+    ("Char_Select_Casey_On", gh3.art.CHAR_SELECT_CASEY_ON),
+    ("Char_Select_Izzy_Off", gh3.art.CHAR_SELECT_IZZY_OFF),
+    ("Char_Select_Izzy_On", gh3.art.CHAR_SELECT_IZZY_ON),
+    ("Char_Select_Judy_Off", gh3.art.CHAR_SELECT_JUDY_OFF),
+    ("Char_Select_Judy_On", gh3.art.CHAR_SELECT_JUDY_ON),
+    ("Char_Select_Lars_Off", gh3.art.CHAR_SELECT_LARS_OFF),
+    ("Char_Select_Lars_On", gh3.art.CHAR_SELECT_LARS_ON),
+    ("Char_Select_Midori_Off", gh3.art.CHAR_SELECT_MIDORI_OFF),
+    ("Char_Select_Midori_On", gh3.art.CHAR_SELECT_MIDORI_ON),
+    ("Char_Select_Napalm_Off", gh3.art.CHAR_SELECT_NAPALM_OFF),
+    ("Char_Select_Napalm_On", gh3.art.CHAR_SELECT_NAPALM_ON),
+    ("Char_Select_Slash_Off", gh3.art.CHAR_SELECT_SLASH_OFF),
+    ("Char_Select_Slash_On", gh3.art.CHAR_SELECT_SLASH_ON),
+    ("Char_Select_Xavier_Off", gh3.art.CHAR_SELECT_XAVIER_OFF),
+    ("Char_Select_Xavier_On", gh3.art.CHAR_SELECT_XAVIER_ON),
+    ("Char_Select_Satan_Off", gh3.art.CHAR_SELECT_SATAN_OFF),
+    ("Char_Select_Satan_On", gh3.art.CHAR_SELECT_SATAN_ON),
+    ("Char_Select_Morello_Off", gh3.art.CHAR_SELECT_MORELLO_OFF),
+    ("Char_Select_Morello_On", gh3.art.CHAR_SELECT_MORELLO_ON),
+    ("Char_Select_Fowlvis_On", gh3.art.CHAR_SELECT_FOWLVIS_ON),
+    ("Char_Select_Fowlvis_Off", gh3.art.CHAR_SELECT_FOWLVIS_OFF),
+    ("Char_Select_Robot_On", gh3.art.CHAR_SELECT_ROBOT_ON),
+    ("Char_Select_Robot_Off", gh3.art.CHAR_SELECT_ROBOT_OFF),
+    ("Unlock_Dialog_BG", gh3.art.UNLOCK_DIALOG_BG),
+    ("sponsor_bg", gh3.art.SPONSOR_BG),
+    ("sponsor_photo_krank", gh3.art.SPONSOR_PHOTO_KRANK),
+    ("sponsor_photo_crate", gh3.art.SPONSOR_PHOTO_CRATE),
+    ("sponsor_photo_ernieBall", gh3.art.SPONSOR_PHOTO_ERNIEBALL),
+    ("sponsor_photo_AT", gh3.art.SPONSOR_PHOTO_AT),
+    ("sponsor_photo_zildjian", gh3.art.SPONSOR_PHOTO_ZILDJIAN),
+    ("sponsor_photo_mackie", gh3.art.SPONSOR_PHOTO_MACKIE),
+    ("sponsor_photo_line6", gh3.art.SPONSOR_PHOTO_LINE6),
+    ("sponsor_papermag", gh3.art.SPONSOR_PAPERMAG),
+    ("Sponsor_Logo_AT", gh3.art.SPONSOR_LOGO_AT),
+    ("Sponsor_Logo_Line6", gh3.art.SPONSOR_LOGO_LINE6),
+    ("Sponsor_Logo_Zildjian", gh3.art.SPONSOR_LOGO_ZILDJIAN),
+    ("Sponsor_Logo_Mackie", gh3.art.SPONSOR_LOGO_MACKIE),
+    ("Sponsor_Logo_Krank", gh3.art.SPONSOR_LOGO_KRANK),
+    ("Sponsor_Logo_ErnieBall", gh3.art.SPONSOR_LOGO_ERNIEBALL),
+    ("Sponsor_Logo_Crate", gh3.art.SPONSOR_LOGO_CRATE),
+    ("Unlock_BG", gh3.art.UNLOCK_BG),
+    ("Unlock_Velvet", gh3.art.UNLOCK_VELVET),
+    ("Unlock_Padlock", gh3.art.UNLOCK_PADLOCK),
+    ("Unlock_Starburst", gh3.art.UNLOCK_STARBURST),
+    ("unlock_dragon", gh3.art.UNLOCK_DRAGON),
+    ("unlock_disposed", gh3.art.UNLOCK_DISPOSED),
+    ("unlock_nemesis", gh3.art.UNLOCK_NEMESIS),
+    ("unlock_beach", gh3.art.UNLOCK_BEACH),
+    ("unlock_truthangels", gh3.art.UNLOCK_TRUTHANGELS),
+    ("unlock_fortune4", gh3.art.UNLOCK_FORTUNE4),
+    ("unlock_assassin", gh3.art.UNLOCK_ASSASSIN),
+    ("unlock_pendulaxe", gh3.art.UNLOCK_PENDULAXE),
+    ("unlock_neversoft", gh3.art.UNLOCK_NEVERSOFT),
+    ("unlock_jefe", gh3.art.UNLOCK_JEFE),
+    ("unlock_jolly", gh3.art.UNLOCK_JOLLY),
+    ("unlock_rojimbo", gh3.art.UNLOCK_ROJIMBO),
+    ("unlock_distant", gh3.art.UNLOCK_DISTANT),
+    ("unlock_bat", gh3.art.UNLOCK_BAT),
+    ("unlock_moon", gh3.art.UNLOCK_MOON),
+    ("unlock_fortune", gh3.art.UNLOCK_FORTUNE),
+    ("Venue_Poster_Desert", gh3.art.VENUE_POSTER_DESERT),
+    ("Venue_Poster_Backyard", gh3.art.VENUE_POSTER_BACKYARD),
+    ("Venue_Poster_Odeon", gh3.art.VENUE_POSTER_ODEON),
+    ("Venue_Poster_Megadome", gh3.art.VENUE_POSTER_MEGADOME),
+    ("Venue_Poster_Moose", gh3.art.VENUE_POSTER_MOOSE),
+    ("Venue_Poster_Prison", gh3.art.VENUE_POSTER_PRISON),
+    ("menu_venue_poster_hell", gh3.art.MENU_VENUE_POSTER_HELL),
+    ("menu_venue_poster_videoShoot", gh3.art.MENU_VENUE_POSTER_VIDEOSHOOT),
+    ("Detailed_stats_BG", gh3.art.DETAILED_STATS_BG),
+    ("Detailed_stats_divider", gh3.art.DETAILED_STATS_DIVIDER),
+    ("Detailed_stats_sheet_bottom", gh3.art.DETAILED_STATS_SHEET_BOTTOM),
+    ("Detailed_stats_sheet_L", gh3.art.DETAILED_STATS_SHEET_L),
+    ("Detailed_stats_sheet_R", gh3.art.DETAILED_STATS_SHEET_R),
+    ("Detailed_stats_sheet_top", gh3.art.DETAILED_STATS_SHEET_TOP),
+    ("loading_text", gh3.art.LOADING_TEXT),
+    ("loading_background", gh3.art.LOADING_BACKGROUND),
+    ("Instrument_2p_Hilite", gh3.art.IMG_2P_INSTRUMENT_HILITE),
+    ("Instrument_2p_Hilite_End_1a", gh3.art.IMG_2P_INSTRUMENT_HILITE_END_1A),
+    ("Instrument_2p_Hilite_End_1b", gh3.art.IMG_2P_INSTRUMENT_HILITE_END_1B),
+    ("Instrument_2p_Hilite_End_2a", gh3.art.IMG_2P_INSTRUMENT_HILITE_END_2A),
+    ("Instrument_2p_Hilite_End_2b", gh3.art.IMG_2P_INSTRUMENT_HILITE_END_2B),
+    ("Instrument_2p_Poster", gh3.art.IMG_2P_INSTRUMENT_POSTER),
+]
+
+
+pub fn add_textures(mut vm: gh3.qb.Vm, art: [u8]) {
+    for i in 0u64..TEXTURES.len() {
+        let (file, img) = TEXTURES[i]
+        if gh3.draw.has(art, img) {
+            gh3.qb.add_texture(mut vm, gh3.qb.qbkey(file), gh3.draw.img_w(art, img).cast_unsigned(),
+                gh3.draw.img_h(art, img).cast_unsigned())
+        }
+    }
+}
+
+fn image(art: [u8], key: u32) -> u32 {
+    for i in 0u64..TEXTURES.len() {
+        let (file, img) = TEXTURES[i]
+        if gh3.qb.qbkey(file) == key { return img }
+    }
+    0xffffffffu32
+}
+
+/// Set up `vm`, put the default user options in the global tags the way the
+/// boot script does, and run `create_main_menu`. Sound is not played: the
+/// preview marks `isMenuMusicOn` as 1 so the spawned `Menu_Music_On` returns
+/// at its first check instead of calling the sound engine.
+pub fn build(mut vm: gh3.qb.Vm, blob: [u8], art: [u8]) -> bool {
+    gh3.qb.init(mut vm, blob)
+    add_textures(mut vm, art)
+    let root = gh3.qb.qbkey("root_window")
+    gh3.qb.add_element(mut vm, root)
+    let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey("isMenuMusicOn"), gh3.qb.int(1i32))
+    gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("setup_user_option_tags"))
+    if vm.error != gh3.qb.OK || gh3.qb.global_value(vm, gh3.qb.qbkey("isMenuMusicOn")).a != 1u32 {
+        return false
+    }
+    // setup_globaltags calls setup_store_tags at boot (guitar_globaltags.qb.q):
+    // it starts the store video and bonus video unlock tags at 0, which the
+    // options VIDEOS screen reads to gray out locked rows.
+    gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("setup_store_tags"))
+    if vm.error != gh3.qb.OK { return false }
+    gh3.qb.seed_band_tags(mut vm, blob)
+    gh3.quickplay.ensure_tags(mut vm)
+    gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("create_main_menu"))
+    vm.error == gh3.qb.OK
+}
+
+/// Run the focus event the creation script launches, on the element it names.
+/// (create_main_menu ends with LaunchEvent focus on vmenu_main_menu, which
+/// focuses the first item and moves the highlight bookends into place.)
+pub fn focus_menu(mut vm: gh3.qb.Vm, blob: [u8]) {
+    if vm.error != gh3.qb.OK { return }
+    let target = gh3.qb.qbkey("vmenu_main_menu")
+    if gh3.qb.element_exists(vm, target) {
+        gh3.qb.arg(mut vm, gh3.qb.qbkey("type"), gh3.qb.name(gh3.qb.qbkey("focus")))
+        gh3.qb.arg(mut vm, gh3.qb.qbkey("target"), gh3.qb.name(target))
+        gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("LaunchEvent"))
+    }
+}
+
+/// Element indices by `z_priority`, lowest first, then sprites before text at
+/// the same z; equal ones stay in creation order. The layer rule puts the
+/// manage-band band name above its dark underline sprite (same z_priority 3,
+/// the sprite made after the text), as the screen is meant to look; the
+/// original's tie-break at equal z was not read from the executable.
+fn order(vm: gh3.qb.Vm, mut list: [u32; 512]) -> u32 {
+    let n = gh3.qb.element_count(vm)
+    for i in 0u32..n {
+        let e = gh3.qb.element_at(vm, i)
+        let z = e.z_priority
+        let text = e.kind == gh3.qb.KIND_TEXT || e.kind == gh3.qb.KIND_TEXTBLOCK
+        let k = i
+        while k > 0u32 {
+            let p = gh3.qb.element_at(vm, list[(k - 1u32).to_u64()])
+            let ptext = p.kind == gh3.qb.KIND_TEXT || p.kind == gh3.qb.KIND_TEXTBLOCK
+            // Prev must stay before current: lower z, or same z as a sprite
+            // before text.
+            let prev_after = p.z_priority > z || (p.z_priority == z && ptext && !text)
+            if !prev_after { break }
+            list[k.to_u64()] = list[(k - 1u32).to_u64()]
+            k -= 1u32
+        }
+        list[k.to_u64()] = i
+    }
+    n
+}
+
+fn full(c: u32) -> u32 {
+    let v = c * 255u32 / 128u32
+    if v > 255u32 { 255u32 } else { v }
+}
+
+fn tint(rgba: u32) -> u32 {
+    full(rgba & 255u32) | (full((rgba >> 8u32) & 255u32) << 8u32) | (full((rgba >> 16u32) & 255u32) << 16u32)
+}
+
+fn opacity(rgba: u32, alpha: f32) -> f32 { std.f32.clamp((rgba >> 24u32).to_f32() / 128.0 * alpha, 0.0, 1.0) }
+
+/// A CWindowElement (and any ancestor window) clips its descendants to its
+/// placed rectangle; windowelements in the menus are scrolled text viewports.
+@repr(C) @derive(Copy)
+struct Clip {
+    on: bool = false,
+    x0: f32 = 0.0f32,
+    y0: f32 = 0.0f32,
+    x1: f32 = 0.0f32,
+    y1: f32 = 0.0f32,
+    depth_test: bool = false,
+    depth_value: f32 = 0.0f32,
+}
+
+fn clip_of(vm: gh3.qb.Vm, e: gh3.qb.Element) -> Clip {
+    let c = Clip {}
+    let parent = e.parent
+    let depth = 0u32
+    while parent != 0u32 && depth < 16u32 {
+        let pe = gh3.qb.element(vm, parent)
+        if pe.kind == gh3.qb.KIND_WINDOW {
+            let pp = gh3.qb.placed(vm, pe.id)
+            let x0 = pp.ul_x
+            let y0 = pp.ul_y
+            let x1 = x0 + pe.dims_x * pp.sx
+            let y1 = y0 + pe.dims_y * pp.sy
+            if !c.on {
+                c.on = true
+                c.x0 = x0
+                c.y0 = y0
+                c.x1 = x1
+                c.y1 = y1
+            } else {
+                c.x0 = std.f32.max(c.x0, x0)
+                c.y0 = std.f32.max(c.y0, y0)
+                c.x1 = std.f32.min(c.x1, x1)
+                c.y1 = std.f32.min(c.y1, y1)
+            }
+        }
+        parent = pe.parent
+        depth += 1u32
+    }
+    c
+}
+
+/// Draw every element into the framebuffer. With `outlines` only the box of
+/// each sprite and text is drawn, visible or not, and no game art is used.
+pub fn draw(mut fb: [u32], vm: gh3.qb.Vm, blob: [u8], art: [u8], outlines: bool) -> Drawn {
+    draw_depth(mut fb, [], vm, blob, art, outlines)
+}
+
+/// Draw every element, testing elements with a `z3d` depth hint against the
+/// 3D scene's 1/w depth buffer (the store price tags; docs/STORE3D.md).
+pub fn draw_depth(mut fb: [u32], depth: [f32], vm: gh3.qb.Vm, blob: [u8], art: [u8], outlines: bool) -> Drawn {
+    let done = Drawn { sprites: 0u32, texts: 0u32, unseen: 0u32, no_texture: 0u32, no_font: 0u32 }
+    let list: [u32; 512] = [0u32; 512]
+    let n = order(vm, mut list)
+    for i in 0u32..n {
+        let e = gh3.qb.element_at(vm, list[i.to_u64()])
+        if e.kind != gh3.qb.KIND_SPRITE && e.kind != gh3.qb.KIND_TEXT && e.kind != gh3.qb.KIND_TEXTBLOCK { continue }
+        let p = gh3.qb.placed(vm, e.id)
+        let c0 = clip_of(vm, e)
+        let zt = e.has_z3d && depth.len() == 518400u64 && e.z3d > 0.0001f32
+        let clip = Clip { on: c0.on, x0: c0.x0, y0: c0.y0, x1: c0.x1, y1: c0.y1,
+            depth_test: zt, depth_value: if zt { 1.0f32 / e.z3d } else { 0.0f32 } }
+        let a = opacity(e.rgba, p.alpha)
+        // A text element whose fill is transparent but whose shadow is not
+        // still draws its shadow (create_ps2_trc_text's second title pass).
+        let text_shadow_only = (e.kind == gh3.qb.KIND_TEXT || e.kind == gh3.qb.KIND_TEXTBLOCK) &&
+            e.shadow && e.text_len > 0u32 && opacity(e.shadow_rgba, p.alpha) > 0.0
+        let unseen = p.hidden || (a <= 0.0 && !text_shadow_only)
+        if unseen {
+            done.unseen += 1u32
+            if !outlines { continue }
+        }
+        if e.kind == gh3.qb.KIND_SPRITE {
+            // A sprite with no texture (as_highlight_sprite, frame_background)
+            // is a solid quad: draw it through the white image when art.bin
+            // has one (inferred; the PS2 material default was not checked).
+            let img = if e.texture == 0u32 { gh3.art.WHITE } else { image(art, e.texture) }
+            if !gh3.draw.has(art, img) {
+                done.no_texture += 1u32
+                continue
+            }
+            if outlines {
+                outline(mut fb, p.ul_x, p.ul_y, e.dims_x * p.sx, e.dims_y * p.sy, p.rot,
+                    if unseen { 0x606060u32 } else { 0x40ff40u32 })
+            } else {
+                sprite(mut fb, depth, art, img, e, p, a, clip)
+            }
+            done.sprites += 1u32
+        } else {
+            let font = font_of(e.font)
+            if font == NO_FONT {
+                done.no_font += 1u32
+                continue
+            }
+            if e.text_len == 0u32 {
+                if !unseen { done.unseen += 1u32 }
+                continue
+            }
+            let bytes = gh3.qb.text_of(vm, blob, e)
+            if e.kind == gh3.qb.KIND_TEXTBLOCK {
+                block(mut fb, depth, art, font, bytes, e, p, a, outlines, unseen, clip)
+            } else {
+                text(mut fb, depth, art, font, bytes, e, p, a, outlines, unseen, clip)
+            }
+            done.texts += 1u32
+        }
+    }
+    done
+}
+
+fn sprite(mut fb: [u32], depth: [f32], art: [u8], img: u32, e: gh3.qb.Element, p: gh3.qb.Placed, a: f32, clip: Clip) {
+    let w = e.dims_x * p.sx
+    let h = e.dims_y * p.sy
+    let c = std.f32.cos(p.rot)
+    let s = std.f32.sin(p.rot)
+    let q = gh3.draw.sprite(art, img, p.ul_x + 0.5 * (w * c - h * s), p.ul_y + 0.5 * (w * s + h * c))
+    q.w = w
+    q.h = h
+    // GH3's flags name the axis: flip_v mirrors left-right (about the vertical
+    // axis) and flip_h mirrors top-bottom (about the horizontal axis), as
+    // Dialog_Title_BG left halves and Dialog_Highlight hi_left expect.
+    q.rot = if e.flip_h { p.rot + 3.14159265 } else { p.rot }
+    q.mirror = e.flip_v != e.flip_h
+    q.tint = tint(e.rgba)
+    q.alpha = a
+    q.clip = clip.on
+    q.clip_x0 = clip.x0
+    q.clip_y0 = clip.y0
+    q.clip_x1 = clip.x1
+    q.clip_y1 = clip.y1
+    q.depth_test = clip.depth_test
+    q.depth_value = clip.depth_value
+    gh3.draw.draw_depth(mut fb, depth, art, q)
+}
+
+// --- text ----------------------------------------------------------------
+
+const NO_FONT: u32 = 0u32
+const NUM_A7: u32 = 1u32
+const NUM_A9: u32 = 2u32
+const TEXT_A4: u32 = 3u32
+const TITLE: u32 = 4u32
+const BUTTONS: u32 = 5u32
+
+fn font_of(key: u32) -> u32 {
+    if key == gh3.qb.qbkey("num_a7") { NUM_A7 }
+    else if key == gh3.qb.qbkey("num_a9") { NUM_A9 }
+    else if key == gh3.qb.qbkey("text_a4") { TEXT_A4 }
+    else if key == gh3.qb.qbkey("fontgrid_title_gh3") { TITLE }
+    else if key == gh3.qb.qbkey("buttonsps2") { BUTTONS }
+    else { NO_FONT }
+}
+
+struct Glyph {
+    img: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dy: i32,
+}
+
+fn glyph(font: u32, c: u8) -> Glyph {
+    let k = c.to_u64()
+    if font == NUM_A7 {
+        let i = gh3.art.FONT_NUM_A7_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_NUM_A7_IMAGE,
+            x: gh3.art.FONT_NUM_A7_X[i].to_i32(), y: gh3.art.FONT_NUM_A7_Y[i].to_i32(),
+            w: gh3.art.FONT_NUM_A7_W[i].to_i32(), h: gh3.art.FONT_NUM_A7_H[i].to_i32(),
+            dy: gh3.art.FONT_NUM_A7_BASE.to_i32() - gh3.art.FONT_NUM_A7_BASELINE[i].to_i32(),
+        }
+    } else if font == NUM_A9 {
+        let i = gh3.art.FONT_NUM_A9_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_NUM_A9_IMAGE,
+            x: gh3.art.FONT_NUM_A9_X[i].to_i32(), y: gh3.art.FONT_NUM_A9_Y[i].to_i32(),
+            w: gh3.art.FONT_NUM_A9_W[i].to_i32(), h: gh3.art.FONT_NUM_A9_H[i].to_i32(),
+            dy: gh3.art.FONT_NUM_A9_BASE.to_i32() - gh3.art.FONT_NUM_A9_BASELINE[i].to_i32(),
+        }
+    } else if font == TITLE {
+        let i = gh3.art.FONT_FONTGRID_TITLE_GH3_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_FONTGRID_TITLE_GH3_IMAGE,
+            x: gh3.art.FONT_FONTGRID_TITLE_GH3_X[i].to_i32(), y: gh3.art.FONT_FONTGRID_TITLE_GH3_Y[i].to_i32(),
+            w: gh3.art.FONT_FONTGRID_TITLE_GH3_W[i].to_i32(), h: gh3.art.FONT_FONTGRID_TITLE_GH3_H[i].to_i32(),
+            dy: gh3.art.FONT_FONTGRID_TITLE_GH3_BASE.to_i32() -
+                gh3.art.FONT_FONTGRID_TITLE_GH3_BASELINE[i].to_i32(),
+        }
+    } else if font == BUTTONS {
+        let i = gh3.art.FONT_BUTTONSPS2_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_BUTTONSPS2_IMAGE,
+            x: gh3.art.FONT_BUTTONSPS2_X[i].to_i32(), y: gh3.art.FONT_BUTTONSPS2_Y[i].to_i32(),
+            w: gh3.art.FONT_BUTTONSPS2_W[i].to_i32(), h: gh3.art.FONT_BUTTONSPS2_H[i].to_i32(),
+            dy: gh3.art.FONT_BUTTONSPS2_BASE.to_i32() - gh3.art.FONT_BUTTONSPS2_BASELINE[i].to_i32(),
+        }
+    } else {
+        let i = gh3.art.FONT_TEXT_A4_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_TEXT_A4_IMAGE,
+            x: gh3.art.FONT_TEXT_A4_X[i].to_i32(), y: gh3.art.FONT_TEXT_A4_Y[i].to_i32(),
+            w: gh3.art.FONT_TEXT_A4_W[i].to_i32(), h: gh3.art.FONT_TEXT_A4_H[i].to_i32(),
+            dy: gh3.art.FONT_TEXT_A4_BASE.to_i32() - gh3.art.FONT_TEXT_A4_BASELINE[i].to_i32(),
+        }
+    }
+}
+
+fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10u32 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10u32 }
+    else { 32u32 }
+}
+
+/// A `\bN` button meta character in the buttonsps2 font.
+fn button_glyph(b: u32) -> Glyph {
+    let k = gh3.art.FONT_BUTTONSPS2_BUTTONS[b.to_u64()].to_u64()
+    Glyph {
+        img: gh3.art.FONT_BUTTONSPS2_IMAGE,
+        x: gh3.art.FONT_BUTTONSPS2_X[k].to_i32(), y: gh3.art.FONT_BUTTONSPS2_Y[k].to_i32(),
+        w: gh3.art.FONT_BUTTONSPS2_W[k].to_i32(), h: gh3.art.FONT_BUTTONSPS2_H[k].to_i32(),
+        dy: gh3.art.FONT_BUTTONSPS2_BASE.to_i32() - gh3.art.FONT_BUTTONSPS2_BASELINE[k].to_i32(),
+    }
+}
+
+fn advance(font: u32, c: u8) -> f32 {
+    if c == ' ' {
+        if font == TEXT_A4 { return gh3.art.FONT_TEXT_A4_SPACE.to_f32() }
+        if font == TITLE { return gh3.art.FONT_FONTGRID_TITLE_GH3_SPACE.to_f32() }
+        if font == BUTTONS { return gh3.art.FONT_BUTTONSPS2_SPACE.to_f32() }
+    }
+    glyph(font, c).w.to_f32()
+}
+
+/// Whether t[i..] is `\bN` of a button in the buttonsps2 font.
+fn at_button(font: u32, t: [u8], i: u64) -> bool {
+    font == BUTTONS && t[i] == '\\' && i + 2u64 < t.len() && t[i + 1u64] == 'b' &&
+        hex_value(t[i + 2u64]) < 32u32
+}
+
+fn line_height(font: u32) -> f32 {
+    if font == NUM_A7 { gh3.art.FONT_NUM_A7_HEIGHT.to_f32() }
+    else if font == NUM_A9 { gh3.art.FONT_NUM_A9_HEIGHT.to_f32() }
+    else if font == TITLE { gh3.art.FONT_FONTGRID_TITLE_GH3_HEIGHT.to_f32() }
+    else if font == BUTTONS { gh3.art.FONT_BUTTONSPS2_HEIGHT.to_f32() }
+    else { gh3.art.FONT_TEXT_A4_HEIGHT.to_f32() }
+}
+
+/// The width of a line at scale 1: the advances, with `spacing` between them.
+fn text_width(font: u32, t: [u8], spacing: u32) -> f32 {
+    let w = 0.0f32
+    let units = 0u32
+    let i = 0u64
+    while i < t.len() {
+        if t[i] == '^' { i += 1u64; continue }
+        if at_button(font, t, i) {
+            w += button_glyph(hex_value(t[i + 2u64])).w.to_f32()
+            i += 3u64
+        } else {
+            w += advance(font, t[i])
+            i += 1u64
+        }
+        units += 1u32
+        if units > 1u32 { w += spacing.to_f32() }
+    }
+    w
+}
+
+fn text(mut fb: [u32], depth: [f32], art: [u8], font: u32, t: [u8], e: gh3.qb.Element, p: gh3.qb.Placed, a: f32, outlines: bool,
+    unseen: bool, clip: Clip) {
+    let w = text_width(font, t, e.font_spacing) * p.sx
+    let h = line_height(font) * p.sy
+    let c = std.f32.cos(p.rot)
+    let s = std.f32.sin(p.rot)
+    let jx = (e.just_x + 1.0) * 0.5 * w
+    let jy = (e.just_y + 1.0) * 0.5 * h
+    let x = p.x - (jx * c - jy * s)
+    let y = p.y - (jx * s + jy * c)
+    if outlines {
+        outline(mut fb, x, y, w, h, p.rot, if unseen { 0x606060u32 } else { 0x40c0ffu32 })
+        return
+    }
+    if e.shadow {
+        line(mut fb, depth, art, font, t, x + e.shadow_x, y + e.shadow_y, e, p, tint(e.shadow_rgba),
+            opacity(e.shadow_rgba, p.alpha), clip)
+    }
+    line(mut fb, depth, art, font, t, x, y, e, p, tint(e.rgba), a, clip)
+}
+
+fn range_width(font: u32, t: [u8], from: u64, to: u64, spacing: u32) -> f32 {
+    if from >= to || to > t.len() { return 0.0f32 }
+    text_width(font, t[from..to], spacing)
+}
+
+fn block_newline(t: [u8], i: u64) -> bool {
+    if t[i] == '\n' { return true }
+    t[i] == '\\' && i + 1u64 < t.len() && t[i + 1u64] == 'n'
+}
+
+fn draw_block_line(mut fb: [u32], depth: [f32], art: [u8], font: u32, t: [u8], from: u64, to: u64, e: gh3.qb.Element,
+    p: gh3.qb.Placed, a: f32, outlines: bool, unseen: bool, y: f32, clip: Clip) {
+    // internal_scale scales the block's glyphs inside its dims (credits use
+    // scale_head/scale_body/scale_title/scale_small).
+    let isc = if e.internal_scale > 0.0f32 { e.internal_scale } else { 1.0f32 }
+    let q = p
+    q.sx = p.sx * isc
+    q.sy = p.sy * isc
+    let w = range_width(font, t, from, to, e.font_spacing) * q.sx
+    let x = if e.internal_just_x < 0.0 { p.ul_x }
+        else if e.internal_just_x > 0.0 { p.ul_x + e.dims_x * p.sx - w }
+        else { p.ul_x + (e.dims_x * p.sx - w) * 0.5 }
+    if outlines {
+        outline(mut fb, x, y, w, line_height(font) * q.sy, p.rot, if unseen { 0x606060u32 } else { 0x40c0ffu32 })
+        return
+    }
+    if e.shadow {
+        line(mut fb, depth, art, font, t[from..to], x + e.shadow_x, y + e.shadow_y, e, q, tint(e.shadow_rgba),
+            opacity(e.shadow_rgba, p.alpha), clip)
+    }
+    line(mut fb, depth, art, font, t[from..to], x, y, e, q, tint(e.rgba), a, clip)
+}
+
+/// A multi-line text block (store item title and blurb): words wrap at the
+/// block's dims_x before its scale, `\n` (or a literal backslash-n) breaks a
+/// line, and internal_just_x aligns each line left/centre/right.
+fn block(mut fb: [u32], depth: [f32], art: [u8], font: u32, t: [u8], e: gh3.qb.Element, p: gh3.qb.Placed, a: f32,
+    outlines: bool, unseen: bool, clip: Clip) {
+    let isc = if e.internal_scale > 0.0f32 { e.internal_scale } else { 1.0f32 }
+    let limit = if e.dims_x > 0.0 { e.dims_x / isc } else { 100000.0f32 }
+    let sp = e.font_spacing
+    let line_h = line_height(font) * p.sy * e.line_spacing * isc
+    let y = p.ul_y
+    let line_no = 0u32
+    let i = 0u64
+    while i < t.len() {
+        while i < t.len() && t[i] == ' ' { i += 1u64 }
+        if i >= t.len() { break }
+        if block_newline(t, i) {
+            i += if t[i] == '\\' { 2u64 } else { 1u64 }
+            line_no += 1u32
+            continue
+        }
+        let start = i
+        let end = i
+        while end < t.len() && !block_newline(t, end) {
+            if t[end] == ' ' {
+                end += 1u64
+                continue
+            }
+            let j = end
+            while j < t.len() && !block_newline(t, j) && t[j] != ' ' { j += 1u64 }
+            if range_width(font, t, start, j, sp) > limit && end > start {
+                break
+            }
+            end = j
+            if end < t.len() && t[end] == ' ' { end += 1u64 }
+        }
+        while end > start && t[end - 1u64] == ' ' { end -= 1u64 }
+        if end > start {
+            draw_block_line(mut fb, depth, art, font, t, start, end, e, p, a, outlines, unseen,
+                y + line_no.to_f32() * line_h, clip)
+            line_no += 1u32
+        }
+        i = if end > start { end } else { end + 1u64 }
+        // Skip a newline at the current position so it starts a fresh line.
+        while i < t.len() && t[i] == ' ' { i += 1u64 }
+    }
+}
+
+fn line(mut fb: [u32], depth: [f32], art: [u8], font: u32, t: [u8], x: f32, y: f32, e: gh3.qb.Element, p: gh3.qb.Placed,
+    color: u32, alpha: f32, clip: Clip) {
+    let c = std.f32.cos(p.rot)
+    let s = std.f32.sin(p.rot)
+    let pen = 0.0f32
+    let i = 0u64
+    while i < t.len() {
+        // `^` is the original's highlight marker (localize_ps2_strings
+        // marks Memory Card phrases): it takes no width and draws nothing.
+        if t[i] == '^' { i += 1u64; continue }
+        let button = at_button(font, t, i)
+        let q = if button { button_glyph(hex_value(t[i + 2u64])) } else { glyph(font, t[i]) }
+        let space = !button && t[i] == ' '
+        let full_h = if gh3.draw.has(art, q.img) { gh3.draw.img_h(art, q.img) } else { 0 }
+        let rows = if q.y + q.h > full_h { full_h - q.y } else { q.h }
+        if !space && rows > 0 {
+            let dy = q.dy.to_f32() * p.sy
+            let b = gh3.draw.sprite(art, q.img, x + pen * c - dy * s, y + pen * s + dy * c)
+            b.u0 = q.x
+            b.v0 = q.y
+            b.u1 = q.x + q.w
+            b.v1 = q.y + rows
+            b.w = q.w.to_f32() * p.sx
+            b.h = rows.to_f32() * p.sy
+            b.jx = -1.0
+            b.jy = -1.0
+            b.rot = p.rot
+            b.tint = color
+            b.alpha = alpha
+            b.clip = clip.on
+            b.clip_x0 = clip.x0
+            b.clip_y0 = clip.y0
+            b.clip_x1 = clip.x1
+            b.clip_y1 = clip.y1
+            b.depth_test = clip.depth_test
+            b.depth_value = clip.depth_value
+            gh3.draw.draw_depth(mut fb, depth, art, b)
+        }
+        let adv = if button { q.w.to_f32() } else { advance(font, t[i]) }
+        pen += (adv + e.font_spacing.to_f32()) * p.sx
+        i += if button { 3u64 } else { 1u64 }
+    }
+}
+
+// --- outlines ------------------------------------------------------------
+
+fn outline(mut fb: [u32], x: f32, y: f32, w: f32, h: f32, rot: f32, color: u32) {
+    let c = std.f32.cos(rot)
+    let s = std.f32.sin(rot)
+    let px: [f32; 4] = [x, x + w * c, x + w * c - h * s, x - h * s]
+    let py: [f32; 4] = [y, y + w * s, y + w * s + h * c, y + h * c]
+    for k in 0u64..4u64 {
+        let j = (k + 1u64) % 4u64
+        segment(mut fb, px[k] * 0.75, py[k] * 0.75, px[j] * 0.75, py[j] * 0.75, color)
+    }
+}
+
+fn segment(mut fb: [u32], x0: f32, y0: f32, x1: f32, y1: f32, color: u32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let steps = std.f32.min(std.f32.max(std.f32.abs(dx), std.f32.abs(dy)) + 1.0, 4000.0).to_u32()
+    for i in 0u32..steps + 1u32 {
+        let t = i.to_f32() / steps.to_f32()
+        let x = x0 + dx * t
+        let y = y0 + dy * t
+        if x >= 0.0 && y >= 0.0 && x < 960.0 && y < 540.0 {
+            fb[(y.to_u32() * 960u32 + x.to_u32()).to_u64()] = 0xff000000u32 | color
+        }
+    }
+}

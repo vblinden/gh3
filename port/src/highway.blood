@@ -1,0 +1,847 @@
+namespace gh3.highway
+
+// The 2D highway: scrolling neck, strings, fret bars, sustains, notes, now
+// bar, side bars and hit effects. Numbers and formulas: docs/HIGHWAY.md.
+// Screen units are the original's 1280x720. Two-player co-op uses the
+// highway_2d.qb.q *2 values (height 270, top width 170, width offset 1.33,
+// tiling 1.4, fade 25, x offset 235) for each player.
+
+pub const PLAYLINE: f32 = 655.0
+pub const HEIGHT: f32 = 350.0
+pub const TOP: f32 = 305.0
+const TOP_HALF: f32 = 80.0
+const BOTTOM_HALF: f32 = 256.0
+const ROWS: u64 = 1152u64
+const TILING: f32 = 1.5
+const PERSP_FACT: f32 = 1.00089
+const PERSP_EXP: f32 = 1.00154
+const BUTTON_UP: f32 = 20.0
+const SINK_MS: f32 = 100.0
+const HIT_FX_MS: f32 = 250.0
+
+// guitar_tweaks.qb.q two-player values.
+pub const X_OFFSET_P2: f32 = 235.0
+const HEIGHT2: f32 = 270.0
+const TOP2: f32 = 385.0
+const TOP_HALF2: f32 = 85.0
+const BOTTOM_HALF2: f32 = 198.05
+const TILING2: f32 = 1.4
+const FADE2: f32 = 25.0
+
+@repr(C)
+pub struct Highway {
+    /// Height (0 top, 1 playline) of each of the 1152 texture rows.
+    pub accum: [f32; 1153],
+    /// Texture row at each framebuffer row from 228 to 539 (single and 2P).
+    pub row_at: [f32; 320],
+    pub row_at2: [f32; 320],
+    /// Now-bar buttons: units above rest, after a hit.
+    pub up: [f32; 5],
+    /// Age of the hit effect per lane, ms.
+    pub fx: [f32; 5],
+    pub fx_star: [bool; 5],
+    /// Sustain widths travelling up from the playline, 1..2.
+    pub wibble: [f32; 144],
+    pub wibble_t: f32,
+    /// Miss pulse, ms left of 200.
+    pub pulse: f32,
+    /// Star power tint 0..1 and time for its animations.
+    pub power: f32,
+    pub time: f32,
+}
+
+@repr(C) @derive(Copy)
+struct Geo {
+    two: bool,
+    top: f32,
+    height: f32,
+    top_half: f32,
+    bottom_half: f32,
+    tiling: f32,
+    fade: f32,
+    ox: f32,
+    playline: f32,
+}
+
+fn make_geo(two: bool, ox: f32) -> Geo {
+    if two {
+        Geo { two: true, top: TOP2, height: HEIGHT2, top_half: TOP_HALF2, bottom_half: BOTTOM_HALF2,
+            tiling: TILING2, fade: FADE2, ox: ox, playline: PLAYLINE }
+    } else {
+        Geo { two: false, top: TOP, height: HEIGHT, top_half: TOP_HALF, bottom_half: BOTTOM_HALF,
+            tiling: TILING, fade: 30.0f32, ox: 0.0f32, playline: PLAYLINE }
+    }
+}
+
+/// Milliseconds a note needs from the top to the playline (one player).
+pub fn travel_ms(difficulty: u32) -> f32 {
+    if difficulty == 0u32 { 2500.0 } else if difficulty == 1u32 { 2000.0 } else if difficulty == 2u32 { 1750.0 } else { 1500.0 }
+}
+
+/// Hyperspeed scales scroll_time (and game_speed) by the level's factor in
+/// guitar_difficulty.qb.q; the port shortens the highway travel time.
+pub fn travel_for(difficulty: u32, hyperspeed: u32) -> f32 {
+    travel_ms(difficulty) * gh3.qb.hyperspeed_factor(hyperspeed)
+}
+
+/// Two-player scroll time: difficulty_setup applies p2_scroll_time_factor 0.8
+/// to scroll_time, and the visible travel is scroll_time - destroy_time (1 s).
+pub fn travel_for_play(difficulty: u32, hyperspeed: u32, two: bool) -> f32 {
+    if !two { return travel_for(difficulty, hyperspeed) }
+    let base: f32 = if difficulty == 0u32 { 3500.0 } else if difficulty == 1u32 { 3000.0 }
+        else if difficulty == 2u32 { 2750.0 } else { 2500.0 }
+    let scroll = base * 0.8f32 * gh3.qb.hyperspeed_factor(hyperspeed)
+    let t = scroll - 1000.0f32
+    if t < 100.0f32 { 100.0f32 } else { t }
+}
+
+/// Note size from height f (0 top, 1 playline). generate_pos_table in
+/// highway_2d.qb.q builds gem_end_scale from gem_start_scale1 with
+/// widthOffsetFactor1 2.2; Cheat_LargeGems sets gem_start_scale1 to 1.0
+/// (2x) and the toggle restores 0.5. docs/HIGHWAY.md.
+pub fn gem_scale(ch: gh3.qb.CheatState, f: f32) -> f32 {
+    ch.gem_start + ch.gem_start * ch.width_offset * f
+}
+
+/// gem_scale for the two-player highway values (gem_start_scale2 0.54,
+/// widthOffsetFactor2 1.33, large gems 1.08).
+fn gem_scale_geo(ch: gh3.qb.CheatState, f: f32, two: bool) -> f32 {
+    if !two { return gem_scale(ch, f) }
+    let start = if ch.large_gems { 1.08f32 } else { 0.54f32 }
+    start + start * 1.33f32 * f
+}
+
+/// Half sustain width in 960-pixel screen units at height f: the disc's
+/// whammy_top_width (half width at 12.8 units per 1280) times
+/// (1 + whammy_width_offset * f) * 0.75. Cheat_LargeGems sets it to 20.
+pub fn sustain_half_width(ch: gh3.qb.CheatState, f: f32) -> f32 {
+    (ch.whammy_top + ch.whammy_top * ch.whammy_offset * f) * 0.75
+}
+
+fn sustain_half_width_geo(ch: gh3.qb.CheatState, f: f32, two: bool) -> f32 {
+    if !two { return sustain_half_width(ch, f) }
+    let top = if ch.large_gems { 18.4f32 } else { 9.2f32 }
+    (top + top * 1.5f32 * f) * 0.75
+}
+
+/// Cheat_PerformanceMode removes the whammy glow (make_star_whammy /
+/// make_normal_whammy 0x2b5cd8 / 0x2b5978).
+pub fn whammy_glow_visible(ch: gh3.qb.CheatState) -> bool { !ch.performance }
+
+fn build_rows(mut h: Highway, top: f32, height: f32, two: bool) {
+    let r: u64 = 0u64
+    for k in 0u64..320u64 {
+        let f = ((k.to_f32() + 228.5) * 4.0 / 3.0 - top) / height
+        if f <= 0.0 {
+            if two { h.row_at2[k] = 0.0 } else { h.row_at[k] = 0.0 }
+            continue
+        }
+        while r < 1151u64 && h.accum[r + 1u64] < f { r += 1u64 }
+        let a = h.accum[r]
+        let b = h.accum[r + 1u64]
+        // Below the last row the texture continues at the same rate.
+        let v = r.to_f32() + (f - a) / (b - a)
+        if two { h.row_at2[k] = v } else { h.row_at[k] = v }
+    }
+}
+
+pub fn init(mut h: Highway) {
+    let d: f32 = 1.0
+    let sum: f32 = 0.0
+    h.accum[0u64] = 0.0
+    for i in 1u64..1153u64 {
+        sum += d
+        h.accum[i] = sum
+        d = std.f32.pow(d * PERSP_FACT, PERSP_EXP)
+    }
+    let full = h.accum[1024u64]
+    for i in 0u64..1153u64 { h.accum[i] = h.accum[i] / full }
+    // The port uses the one-player perspective table for both sizes; the
+    // original indexes heightPerspFactTable by height-162 (docs/HIGHWAY.md).
+    build_rows(mut h, TOP, HEIGHT, false)
+    build_rows(mut h, TOP2, HEIGHT2, true)
+    reset(mut h)
+}
+
+pub fn reset(mut h: Highway) {
+    for i in 0u64..5u64 {
+        h.up[i] = 0.0
+        h.fx[i] = 1.0e6
+        h.fx_star[i] = false
+    }
+    for i in 0u64..144u64 { h.wibble[i] = 1.0 }
+    h.wibble_t = 0.0
+    h.pulse = 0.0
+    h.power = 0.0
+    h.time = 0.0
+}
+
+/// A note was hit: raise its buttons and start the flames.
+pub fn hit(mut h: Highway, mask: u32, star: bool) {
+    for i in 0u64..5u64 {
+        if (mask & (1u32 << i.to_u32())) != 0u32 {
+            h.up[i] = BUTTON_UP
+            h.fx[i] = 0.0
+            h.fx_star[i] = star
+        }
+    }
+}
+
+/// intro_buttonup_ripple: one button rises without a hit's flame.
+pub fn raise(mut h: Highway, lane: u64) { h.up[lane] = BUTTON_UP }
+
+/// How far below its place the highway is during the intro, in 720p units:
+/// move_highway_2d, started at highway_start_time -2000.
+fn intro_drop(now: f32) -> f32 {
+    let since = now + 2000.0
+    if since <= 0.0 { return 720.0 }
+    let y = 720.0f32
+    let v = -720.0f32
+    let k = 1.0f32
+    let frames = std.f32.min(since * 0.06, 600.0).to_u32()
+    for _ in 0u32..frames {
+        y += v / 60.0
+        v = v * k
+        k = k - 0.00044
+        if y <= 0.0 { return 0.0 }
+    }
+    y
+}
+
+pub fn miss(mut h: Highway) {
+    if h.pulse <= 0.0 { h.pulse = 200.0 }
+}
+
+fn update_travel(mut h: Highway, dt_ms: f32, travel: f32, whammy: f32, star_power: bool) {
+    for i in 0u64..5u64 {
+        h.up[i] = std.f32.max(h.up[i] - BUTTON_UP * dt_ms / SINK_MS, 0.0)
+        h.fx[i] = h.fx[i] + dt_ms
+    }
+    h.pulse = std.f32.max(h.pulse - dt_ms, 0.0)
+    h.time = h.time + dt_ms
+    let step = dt_ms / 250.0
+    h.power = if star_power { std.f32.min(h.power + step, 1.0) } else { std.f32.max(h.power - step, 0.0) }
+    // whammy_wibble_speed 2: twice the speed of the notes, 128 steps long.
+    h.wibble_t = h.wibble_t + dt_ms / travel * 256.0
+    while h.wibble_t >= 1.0 {
+        h.wibble_t = h.wibble_t - 1.0
+        for k in 0u64..143u64 { h.wibble[143u64 - k] = h.wibble[142u64 - k] }
+        h.wibble[0u64] = 1.0 + whammy
+    }
+}
+
+/// Advance the animations with an explicit note travel time.
+pub fn update_travel_ms(mut h: Highway, dt_ms: f32, travel: f32, whammy: f32, star_power: bool) {
+    update_travel(mut h, dt_ms, travel, whammy, star_power)
+}
+
+/// Advance the animations (one player). `whammy` is 0..1.
+pub fn update(mut h: Highway, dt_ms: f32, difficulty: u32, whammy: f32, star_power: bool, hyperspeed: u32) {
+    update_travel(mut h, dt_ms, travel_for_play(difficulty, hyperspeed, false), whammy, star_power)
+}
+
+pub fn update_ex(mut h: Highway, dt_ms: f32, difficulty: u32, whammy: f32, star_power: bool,
+                 hyperspeed: u32, two: bool) {
+    update_travel(mut h, dt_ms, travel_for_play(difficulty, hyperspeed, two), whammy, star_power)
+}
+
+/// Height 0..1 (more when past the playline) of something due in `ahead` ms.
+fn place(h: Highway, ahead: f32, travel: f32) -> f32 {
+    let r = (1.0 - ahead / travel) * 1024.0
+    if r <= 0.0 { return 0.0 }
+    if r >= 1151.0 { return h.accum[1151u64] + (r - 1151.0) * (h.accum[1152u64] - h.accum[1151u64]) }
+    let i = r.to_u32().to_u64()
+    h.accum[i] + (h.accum[i + 1u64] - h.accum[i]) * (r - i.to_f32())
+}
+
+fn lane_top(lane: f32, geo: Geo) -> f32 {
+    let c = 640.0 + geo.ox
+    (c - geo.top_half) + (2.0 * geo.top_half / 5.0) * (lane + 0.5)
+}
+
+fn lane_bottom(lane: f32, geo: Geo) -> f32 {
+    let c = 640.0 + geo.ox
+    (c - geo.bottom_half) + (2.0 * geo.bottom_half / 5.0) * (lane + 0.5)
+}
+
+fn lane_x(lane: f32, f: f32, geo: Geo) -> f32 {
+    let t = lane_top(lane, geo)
+    let b = lane_bottom(lane, geo)
+    t + (b - t) * f
+}
+
+fn lane_angle(lane: f32, geo: Geo) -> f32 {
+    std.f32.atan2(lane_top(lane, geo) - lane_bottom(lane, geo), geo.height)
+}
+
+fn fade_at(py: i32, geo: Geo) -> u32 {
+    let y = (py.to_f32() + 0.5) * 4.0 / 3.0
+    let a = (y - geo.top) / geo.fade
+    if a <= 0.0 { 0u32 } else if a >= 1.0 { 256u32 } else { (a * 256.0).to_u32() }
+}
+
+fn rows_for(h: Highway, geo: Geo, k: u64) -> f32 {
+    if geo.two { h.row_at2[k] } else { h.row_at[k] }
+}
+
+fn neck(mut g: gh3.Game, art: [u8], img: u32, now: f32, travel: f32, hw: Highway, geo: Geo) {
+    if !gh3.draw.has(art, img) { return }
+    let tw = gh3.draw.img_w(art, img)
+    let th = gh3.draw.img_h(art, img)
+    let base = gh3.draw.img_at(art, img)
+    // Normal colour white; star power [64, 160, 160]; black pulse on a miss.
+    let q = if hw.pulse > 100.0 { (hw.pulse - 100.0) / 100.0 } else { 1.0 - hw.pulse / 100.0 }
+    let dim = if hw.pulse > 0.0 { q } else { 1.0 }
+    let p = hw.power
+    let cr = ((255.0 - 191.0 * p) * dim).to_u32() + 1u32
+    let cg = ((255.0 - 95.0 * p) * dim).to_u32() + 1u32
+    let cb = cg
+    let scroll = now / travel
+    let sfrac = scroll * geo.tiling - std.f32.floor(scroll * geo.tiling)
+    let cx = (640.0 + geo.ox) * 0.75
+    for py in 228i32..540i32 {
+        let fade = fade_at(py, geo)
+        if fade == 0u32 { continue }
+        let k = (py - 228).to_u64()
+        let y = (py.to_f32() + 0.5) * 4.0 / 3.0
+        let f = (y - geo.top) / geo.height
+        let half = (geo.top_half + (geo.bottom_half - geo.top_half) * f) * 0.75
+        // Texture rows covered by this line, averaged when far away.
+        let r0 = rows_for(hw, geo, k)
+        let r1 = if k < 319u64 { rows_for(hw, geo, k + 1u64) } else { r0 + 1.0 }
+        let span = (r1 - r0) / 1024.0 * geo.tiling * th.to_f32()
+        let taps: i32 = if span > 3.0 { 4 } else if span > 1.4 { 2 } else { 1 }
+        let v = ((r0 / 1024.0 * geo.tiling) - sfrac + 4.0) * th.to_f32()
+        let x0 = std.f32.ceil(std.f32.max(cx - half, 0.0) - 0.5).to_i32()
+        let x1 = std.f32.ceil(std.f32.min(cx + half, 960.0) - 0.5).to_i32()
+        let du = (tw.to_f32() / (2.0 * half) * 65536.0).to_i32()
+        let u = ((x0.to_f32() + 0.5 - cx + half) / (2.0 * half) * tw.to_f32() * 65536.0).to_i32()
+        let lines: [u64; 4] = [0u64; 4]
+        for t in 0i32..taps {
+            let tv = (v + span * (t.to_f32() + 0.5) / taps.to_f32()).to_i32() % th
+            lines[t.to_u64()] = base + (tv * tw * 4).to_u64()
+        }
+        let row = (py * 960).to_u64()
+        for px in x0..x1 {
+            let hu = if u < 32768 { 0 } else { u - 32768 }
+            u += du
+            let a = hu >> 16
+            let b = if a + 1 >= tw { tw - 1 } else { a + 1 }
+            let wb = ((hu >> 8) & 255).to_u32()
+            let wa = 256u32 - wb
+            let oa = ((if a >= tw { tw - 1 } else { a }) * 4).to_u64()
+            let ob = (b * 4).to_u64()
+            let r: u32 = 0u32
+            let gr: u32 = 0u32
+            let bl: u32 = 0u32
+            for t in 0i32..taps {
+                let l = lines[t.to_u64()]
+                r += art[l + oa].to_u32() * wa + art[l + ob].to_u32() * wb
+                gr += art[l + oa + 1u64].to_u32() * wa + art[l + ob + 1u64].to_u32() * wb
+                bl += art[l + oa + 2u64].to_u32() * wa + art[l + ob + 2u64].to_u32() * wb
+            }
+            let n = taps.to_u32() * 256u32
+            let i = row + px.to_u64()
+            g.fb[i] = gh3.draw.mix(g.fb[i], ((r / n) * cr) >> 8u32, ((gr / n) * cg) >> 8u32, ((bl / n) * cb) >> 8u32, fade)
+        }
+    }
+}
+
+/// A sustain from height `near` up to `far` in one lane.
+fn tail(mut g: gh3.Game, art: [u8], img: u32, lane: f32, near: f32, far: f32, wide: bool, add: bool,
+        bright: u32, ch: gh3.qb.CheatState, hw: Highway, geo: Geo) {
+    if !gh3.draw.has(art, img) || near <= far { return }
+    let tw = gh3.draw.img_w(art, img)
+    let th = gh3.draw.img_h(art, img).to_f32()
+    let base = gh3.draw.img_at(art, img)
+    let y0 = std.f32.max((geo.top + geo.height * far) * 0.75, 228.0).to_i32()
+    let y1 = std.f32.min((geo.top + geo.height * near) * 0.75, 539.0).to_i32()
+    let far_row = row_of(hw, far, geo)
+    for py in y0..y1 {
+        let fade = fade_at(py, geo)
+        if fade == 0u32 { continue }
+        let row = rows_for(hw, geo, (py - 228).to_u64())
+        // The rounded end takes the first 32 rows, 40 % to 75 % of the texture.
+        let c = std.f32.clamp((row - far_row) / 32.0, 0.0, 1.0)
+        let v = ((0.4 + 0.35 * c) * th).to_i32()
+        let y = (py.to_f32() + 0.5) * 4.0 / 3.0
+        let f = (y - geo.top) / geo.height
+        let step = 128 - (row / 8.0).to_i32()
+        let wob: f32 = if wide && step >= 0 { hw.wibble[(if step > 143 { 143 } else { step }).to_u64()] } else { 1.0 }
+        let half = sustain_half_width_geo(ch, f, geo.two) * wob
+        let cx = lane_x(lane, f, geo) * 0.75
+        let x0 = std.f32.ceil(cx - half - 0.5).to_i32()
+        let x1 = std.f32.ceil(cx + half - 0.5).to_i32()
+        let line = base + (v * tw * 4).to_u64()
+        let out = (py * 960).to_u64()
+        for px in x0..x1 {
+            if px < 0 || px >= 960 { continue }
+            let u = (((px.to_f32() + 0.5 - cx + half) / (2.0 * half)) * tw.to_f32()).to_i32()
+            let o = line + ((if u < 0 { 0 } else if u >= tw { tw - 1 } else { u }) * 4).to_u64()
+            let a = (((art[o + 3u64].to_u32() * 257u32) >> 8u32) * fade) >> 8u32
+            if a == 0u32 { continue }
+            let i = out + px.to_u64()
+            let r = art[o].to_u32()
+            let gr = art[o + 1u64].to_u32()
+            let b = art[o + 2u64].to_u32()
+            g.fb[i] = if add { gh3.draw.plus(g.fb[i], r, gr, b, (a * bright) >> 8u32) }
+                else { gh3.draw.mix(g.fb[i], r, gr, b, a) }
+        }
+    }
+}
+
+fn row_of(hw: Highway, f: f32, geo: Geo) -> f32 {
+    if f <= 0.0 { return 0.0 }
+    let k = ((geo.top + geo.height * f) * 0.75 - 228.5).to_i32()
+    rows_for(hw, geo, (if k < 0 { 0 } else if k > 319 { 319 } else { k }).to_u64())
+}
+
+fn bar(mut g: gh3.Game, art: [u8], img: u32, f: f32, geo: Geo) {
+    let s = gh3.draw.sprite(art, img, 640.0 + geo.ox, geo.top + geo.height * f)
+    let k = (0.15 + 0.33 * f) * 4.140625
+    s.w = s.w * k
+    s.h = s.h * k
+    s.jy = 1.0
+    s.fade = true
+    gh3.draw.draw(mut g.fb, art, s)
+}
+
+/// Measure, beat and (in slow songs) half-beat lines.
+fn fret_bars(mut g: gh3.Game, charts: [u8], art: [u8], rec: u64, now: f32, travel: f32,
+             hw: Highway, geo: Geo) {
+    let at = gh3.draw.rd_u32(charts, rec + 96u64).to_u64()
+    let n = gh3.draw.rd_u32(charts, rec + 100u64)
+    let ts_at = gh3.draw.rd_u32(charts, rec + 104u64).to_u64()
+    let ts_n = gh3.draw.rd_u32(charts, rec + 108u64)
+    let ts: u32 = 0u32
+    let start: u32 = 0u32
+    let num: u32 = 4u32
+    let den: u32 = 4u32
+    // First visible beat.
+    let lo: u32 = 0u32
+    let hi: u32 = n
+    let from = (now - 400.0).to_i32()
+    while lo < hi {
+        let mid = (lo + hi) / 2u32
+        if gh3.draw.rd_i32(charts, at + mid.to_u64() * 4u64) < from { lo = mid + 1u32 } else { hi = mid }
+    }
+    let first = if lo > 0u32 { lo - 1u32 } else { 0u32 }
+    for i in first..n {
+        let t = gh3.draw.rd_i32(charts, at + i.to_u64() * 4u64)
+        if t.to_f32() - now > travel { break }
+        // Time signature in force, and the beat it started on.
+        while ts < ts_n && gh3.draw.rd_i32(charts, ts_at + ts.to_u64() * 12u64) <= t {
+            let ts_t = gh3.draw.rd_i32(charts, ts_at + ts.to_u64() * 12u64)
+            num = gh3.draw.rd_u32(charts, ts_at + ts.to_u64() * 12u64 + 4u64)
+            den = gh3.draw.rd_u32(charts, ts_at + ts.to_u64() * 12u64 + 8u64)
+            let a: u32 = 0u32
+            let b: u32 = n
+            while a < b {
+                let mid = (a + b) / 2u32
+                if gh3.draw.rd_i32(charts, at + mid.to_u64() * 4u64) < ts_t { a = mid + 1u32 } else { b = mid }
+            }
+            start = a
+            ts += 1u32
+        }
+        let whole = num == 0u32 || (i - start) % num == 0u32
+        let img = if whole { gh3.art.FRETBAR_LARGE01 } else { gh3.art.FRETBAR_MED01 }
+        bar(mut g, art, img, place(hw, t.to_f32() - now, travel), geo)
+        if i + 1u32 < n {
+            let next = gh3.draw.rd_i32(charts, at + (i + 1u32).to_u64() * 4u64)
+            let limit = if den == 8u32 { 120.0 } else { 180.0 }
+            let mid = (t + next) / 2
+            if next > t && 60000.0 / (next - t).to_f32() < limit && mid.to_f32() - now < travel {
+                bar(mut g, art, gh3.art.FRETBAR_SMALL01, place(hw, mid.to_f32() - now, travel), geo)
+            }
+        }
+    }
+}
+
+const NOTE: [u32; 5] = [gh3.art.BUTTON_GREEN01, gh3.art.BUTTON_RED01, gh3.art.BUTTON_YELLOW01, gh3.art.BUTTON_BLUE01, gh3.art.BUTTON_ORANGE01]
+const NOTE_HOPO: [u32; 5] = [gh3.art.BUTTON_GREEN_HAMMER01, gh3.art.BUTTON_RED_HAMMER01, gh3.art.BUTTON_YELLOW_HAMMER01, gh3.art.BUTTON_BLUE01_HAMMER, gh3.art.BUTTON_ORANGE_HAMMER01]
+const STAR: [u32; 5] = [gh3.art.STAR_GREEN_01, gh3.art.STAR_RED_01, gh3.art.STAR_YELLOW_01, gh3.art.STAR_BLUE_01, gh3.art.STAR_ORANGE_01]
+const STAR_HOPO: [u32; 5] = [gh3.art.STAR_GREEN_HAMMER01, gh3.art.STAR_RED_HAMMER01, gh3.art.STAR_YELLOW_HAMMER01, gh3.art.STAR_BLUE_HAMMER01, gh3.art.STAR_ORANGE_HAMMER01]
+const TAIL: [u32; 5] = [gh3.art.WHAMMYBAR_GREEN, gh3.art.WHAMMYBAR_RED, gh3.art.WHAMMYBAR_YELLOW, gh3.art.WHAMMYBAR_BLUE, gh3.art.WHAMMYBAR_ORANGE]
+const GLOW: [u32; 5] = [gh3.art.WHAMMYBAR_GREEN_GLOW, gh3.art.WHAMMYBAR_RED_GLOW, gh3.art.WHAMMYBAR_YELLOW_GLOW, gh3.art.WHAMMYBAR_BLUE_GLOW, gh3.art.WHAMMYBAR_ORANGE_GLOW]
+const MID: [u32; 5] = [gh3.art.NOWBAR_GREEN_MID02, gh3.art.NOWBAR_RED_MID02, gh3.art.NOWBAR_YELLOW_MID02, gh3.art.NOWBAR_BLUE_MID02, gh3.art.NOWBAR_ORANGE_MID02]
+const LIP: [u32; 5] = [gh3.art.NOWBAR_GREEN_LIP, gh3.art.NOWBAR_RED_LIP, gh3.art.NOWBAR_YELLOW_LIP, gh3.art.NOWBAR_BLUE_LIP, gh3.art.NOWBAR_ORANGE_LIP]
+const HEAD: [u32; 5] = [gh3.art.NOWBAR_GREEN_CAP01, gh3.art.NOWBAR_RED_CAP01, gh3.art.NOWBAR_YELLOW_CAP01, gh3.art.NOWBAR_BLUE_CAP01, gh3.art.NOWBAR_ORANGE_CAP01]
+const HEAD_LIT: [u32; 5] = [gh3.art.NOWBAR_GREEN_CAPL01, gh3.art.NOWBAR_RED_CAPL01, gh3.art.NOWBAR_YELLOW_CAPL01, gh3.art.NOWBAR_BLUE_CAPL01, gh3.art.NOWBAR_ORANGE_CAPL01]
+const DOWN: [u32; 5] = [gh3.art.NOWBAR_GREEN_DOWN, gh3.art.NOWBAR_RED_DOWN01, gh3.art.NOWBAR_YELLOW_DOWN01, gh3.art.NOWBAR_BLUE_DOWN01, gh3.art.NOWBAR_ORANGE_DOWN01]
+
+fn button_part(mut g: gh3.Game, art: [u8], img: u32, lane: u64, dy: f32, ky: f32, geo: Geo) {
+    let s = gh3.draw.sprite(art, img, lane_x(lane.to_f32(), 1.0, geo), geo.playline - dy)
+    s.w = s.w * 1.6
+    s.h = s.h * ky
+    s.jy = 1.0
+    gh3.draw.draw(mut g.fb, art, s)
+}
+
+fn button(mut g: gh3.Game, art: [u8], lane: u64, held: bool, up: f32, geo: Geo) {
+    button_part(mut g, art, MID[lane], lane, 0.0, 1.6, geo)
+    button_part(mut g, art, gh3.art.NOWBAR_NECK, lane, 5.0, (up + 16.0) / 8.0, geo)
+    let head = if !held { HEAD[lane] } else if up > 0.0 { HEAD_LIT[lane] } else { DOWN[lane] }
+    button_part(mut g, art, head, lane, up, 1.6, geo)
+    button_part(mut g, art, LIP[lane], lane, 0.0, 1.6, geo)
+}
+
+fn side_geom(geo: Geo, side: u32) -> (f32, f32, f32) {
+    // highway_2d.qb: sidebar_x = sbx + (sbx - stx) * 0.25 - sidebar_x_offset, a
+    // quarter of the way past the bottom edge; right is mirrored.
+    let c = 640.0 + geo.ox
+    let sbx = c - geo.bottom_half
+    let stx = c - geo.top_half
+    let so = if geo.two { 4.5f32 } else { 4.0f32 }
+    let left = sbx + (sbx - stx) * 0.25f32 - so
+    let x = if side == 0u32 { left } else { (c + 640.0) - left }
+    let y = geo.playline + geo.height * 0.25f32
+    let a = if geo.two { std.f32.atan2(geo.bottom_half - geo.top_half, geo.height) }
+        else { std.f32.atan2(176.0f32, HEIGHT) }
+    (x, y, if side == 0u32 { a } else { -a })
+}
+
+fn side_bars(mut g: gh3.Game, art: [u8], beat: bool, health: f32, star_power: bool, ready: bool, geo: Geo) {
+    let c: u32 = if beat { 0xffffffu32 }
+        else if star_power { 0xffffc0u32 }
+        else if health < 0.66 { 0x5050ffu32 }
+        else if ready { 0xffc080u32 }
+        else { 0xffffc0u32 }
+    let yscale = if geo.two { 1.5f32 } else { 2.0f32 }
+    for side in 0u32..2u32 {
+        let (x, y, a) = side_geom(geo, side)
+        let s = gh3.draw.sprite(art, gh3.art.SIDEBAR01, x, y)
+        s.w = s.w * 0.6
+        s.h = s.h * yscale
+        s.jy = 1.0
+        s.rot = a
+        s.tint = c
+        s.fade = true
+        gh3.draw.draw(mut g.fb, art, s)
+    }
+}
+
+/// Star power: a glow outside both edges, drawn under the neck.
+fn glow(mut g: gh3.Game, art: [u8], hw: Highway, geo: Geo) {
+    if hw.power <= 0.0 { return }
+    let k = if geo.two { 0.75f32 } else { 1.0f32 }
+    for side in 0u32..2u32 {
+        let left = side == 0u32
+        let (x, y, r) = side_geom(geo, side)
+        let dx: f32 = if left { -55.0 * k } else { 55.0 * k }
+        let s = gh3.draw.sprite(art, gh3.art.STARPOWER_SIDEGRADE,
+            x + dx * std.f32.cos(r) - 55.0 * k * std.f32.sin(r),
+            y + dx * std.f32.sin(r) + 55.0 * k * std.f32.cos(r))
+        s.w = 128.0 * k
+        s.h = 563.2 * k
+        s.jy = 1.0
+        s.rot = r
+        s.mirror = !left
+        s.alpha = hw.power
+        s.add = true
+        s.fade = true
+        gh3.draw.draw(mut g.fb, art, s)
+    }
+}
+
+/// Lightning along the side bars: 8 frames of 80 ms.
+fn bolts(mut g: gh3.Game, art: [u8], hw: Highway, geo: Geo) {
+    if hw.power <= 0.0 { return }
+    let k = if geo.two { 0.75f32 } else { 1.0f32 }
+    for side in 0u32..2u32 {
+        let left = side == 0u32
+        let (x, y, a) = side_geom(geo, side)
+        let s = gh3.draw.sprite(art, gh3.art.BIG_LIGHNING01, x, y)
+        s = gh3.draw.frame(art, s, 8, 1, (hw.time / 80.0).to_i32() + if left { 0 } else { 3 })
+        s.w = 64.0 * k
+        s.h = 512.0 * k
+        s.jy = 1.0
+        s.rot = a
+        s.mirror = left
+        s.alpha = hw.power
+        s.add = true
+        s.fade = true
+        gh3.draw.draw(mut g.fb, art, s)
+    }
+}
+
+fn dlane(l: u64, lefty: bool) -> u64 { if lefty { 4u64 - l } else { l } }
+fn dlane_f(l: u64, lefty: bool) -> f32 { dlane(l, lefty).to_f32() }
+
+fn is_star(pl: gh3.play.Play, i: u32) -> bool { pl.in_star[i.to_u64()] }
+
+/// Draw one player's highway at song time `now` ms. `two` selects the
+/// two-player geometry; `ox` is the container offset (-235 player 1,
+/// +235 player 2). Returns the next first-note index.
+pub fn draw_view(mut g: gh3.Game, charts: [u8], art: [u8], neck_img: u32, now: f32,
+                 pl: gh3.play.Play, hw: Highway, difficulty: u32, song: u32,
+                 two: bool, ox: f32, first_in: u32) -> u32 {
+    let ch = g.menu.cheats
+    let geo = make_geo(two, ox)
+    let boss = g.boss.active && pl.boss_mode
+    if boss {
+        let (bx, by) = gh3.boss.highway_offset(g.boss, 0u32, now)
+        geo.ox += bx
+        geo.top += by
+        geo.playline += by
+    }
+    let drop = intro_drop(now)
+    geo.top += drop
+    geo.playline += drop
+    let travel = if boss { gh3.boss.travel_ms(difficulty, ch.hyperspeed) }
+        else { travel_for_play(difficulty, ch.hyperspeed, two) }
+    let lefty = boss && gh3.boss.lefty_gems_active(g.boss, 0u32, now)
+    let rec = 8u64 + song.to_u64() * 128u64
+    let count = pl.note_count
+    let bars = gh3.draw.rd_u32(charts, rec + 96u64).to_u64()
+    let nbars = gh3.draw.rd_u32(charts, rec + 100u64)
+    glow(mut g, art, hw, geo)
+    neck(mut g, art, neck_img, now, travel, hw, geo)
+    fret_bars(mut g, charts, art, rec, now - 14.0, travel, hw, geo)
+    let yscale = if two { 1.0f32 } else { 1.6f32 }
+    for l in 0u64..5u64 {
+        let s = gh3.draw.sprite(art, gh3.art.STRING, lane_x(l.to_f32(), 1.0, geo), geo.playline)
+        s.w = s.w * 1.3
+        s.h = s.h * yscale
+        s.jy = 1.0
+        s.rot = lane_angle(l.to_f32(), geo)
+        s.tint = 0xc8c8c8u32
+        s.fade = true
+        gh3.draw.draw(mut g.fb, art, s)
+    }
+    let beat = near_beat(charts, bars, nbars, now)
+    side_bars(mut g, art, beat, pl.health, pl.star_active, pl.star_power >= 50.0, geo)
+    bolts(mut g, art, hw, geo)
+    // Notes in view: from the first one still on screen to the top.
+    let first = first_in
+    while first < count && gone_pl(pl, charts, first, now) { first += 1u32 }
+    let last = first
+    while last < count && gh3.play.note_time_ms(pl, charts, last) - now < travel { last += 1u32 }
+    // Sustains first, far to near.
+    for k in first..last {
+        let i = last - 1u32 - (k - first)
+        let len = gh3.play.note_len_ms(pl, charts, i)
+        let t = gh3.play.note_time_ms(pl, charts, i)
+        if !sustained(charts, bars, nbars, t, len) { continue }
+        let mask = if boss { gh3.play.judged_pattern(pl, charts, i) } else { gh3.play.note_raw_mask(pl, charts, i) }
+        let st = pl.note_state[i.to_u64()]
+        let holding = st == gh3.play.NOTE_HOLDING
+        let dead = st == gh3.play.NOTE_MISSED || st == gh3.play.NOTE_DROPPED
+        if st == gh3.play.NOTE_HIT { continue }
+        let near = if holding { 1.0 } else { place(hw, t - now, travel) }
+        let far = place(hw, t + len - now, travel)
+        for l in 0u64..5u64 {
+            if (mask & (1u32 << l.to_u32())) == 0u32 { continue }
+            let img = if dead { gh3.art.WHAMMYBAR_DEAD } else if pl.star_active { gh3.art.WHAMMYBAR_STARPOWER } else { TAIL[l] }
+            // Cheat_PerformanceMode removes the whammy glow (make_star_whammy /
+            // make_normal_whammy 0x2b5cd8 / 0x2b5d78 pass the glow alpha 0).
+            if holding && whammy_glow_visible(ch) {
+                let glowimg = if pl.star_active { gh3.art.WHAMMYBAR_STARPOWER_GLOW } else { GLOW[l] }
+                tail(mut g, art, glowimg, dlane_f(l, lefty), near, far, true, false, 256u32, ch, hw, geo)
+            }
+            tail(mut g, art, img, dlane_f(l, lefty), near, far, holding, false, 256u32, ch, hw, geo)
+        }
+    }
+    for l in 0u64..5u64 {
+        if hw.up[l] <= 0.0 { button(mut g, art, dlane(l, lefty), (pl.held & (1u32 << l.to_u32())) != 0u32, hw.up[l], geo) }
+    }
+    for k in first..last {
+        let i = last - 1u32 - (k - first)
+        let st = pl.note_state[i.to_u64()]
+        if st != gh3.play.NOTE_PENDING && st != gh3.play.NOTE_MISSED { continue }
+        let mask = if boss { gh3.play.judged_pattern(pl, charts, i) } else { gh3.play.note_raw_mask(pl, charts, i) }
+        let f = place(hw, gh3.play.note_time_ms(pl, charts, i) - now, travel)
+        let star = is_star(pl, i)
+        let hopo = pl.hopo[i.to_u64()]
+        for l in 0u64..5u64 {
+            if (mask & (1u32 << l.to_u32())) == 0u32 { continue }
+            if boss && gh3.boss.gem_hidden(g.boss, 0u32, i, l.to_u32(), now) { continue }
+            let img = if star { if hopo { STAR_HOPO[l] } else { STAR[l] } }
+                else if pl.star_active { if hopo { gh3.art.BUTTON_STARPOWER_HAMMER01 } else { gh3.art.BUTTON_STARPOWER01 } }
+                else if hopo { NOTE_HOPO[l] } else { NOTE[l] }
+            let s = gh3.draw.sprite(art, img, lane_x(dlane_f(l, lefty), f, geo),
+                geo.top + geo.height * f)
+            // gem_start_scale1 0.5, gem_end = start * (1 + widthOffsetFactor 2.2).
+            // Cheat_LargeGems sets gem_start_scale1 to 1.0 (twice the size).
+            let kk = gem_scale_geo(ch, f, two)
+            if star {
+                s = gh3.draw.frame(art, s, 4, 4, (hw.time / 33.3).to_i32())
+                if pl.star_active { s.tint = 0xffff80u32 }
+                kk = kk * 1.3
+                s.w = s.w / 4.0
+                s.h = s.h / 4.0
+            }
+            s.w = s.w * kk
+            s.h = s.h * kk
+            s.jy = if star { 0.5 } else { 0.83 }
+            s.fade = true
+            gh3.draw.draw(mut g.fb, art, s)
+        }
+    }
+    for l in 0u64..5u64 {
+        if hw.up[l] > 0.0 { button(mut g, art, dlane(l, lefty), (pl.held & (1u32 << l.to_u32())) != 0u32, hw.up[l], geo) }
+    }
+    // Sustain sparks while holding, flames after a hit.
+    let hm = hold_mask(pl)
+    for l in 0u64..5u64 {
+        let holding = (hm & (1u32 << l.to_u32())) != 0u32
+        if holding {
+            let s = gh3.draw.sprite(art, gh3.art.WHAMMY_HOLD_01, lane_x(dlane_f(l, lefty), 1.0, geo), geo.playline - hw.up[l])
+            s = gh3.draw.frame(art, s, 4, 4, (hw.time / 16.7).to_i32())
+            s.w = 128.0
+            s.h = 128.0
+            s.jy = 1.0
+            s.add = true
+            gh3.draw.draw(mut g.fb, art, s)
+        }
+        let age = hw.fx[l]
+        if age < HIT_FX_MS {
+            let k = (age / HIT_FX_MS * 16.0).to_i32()
+            let s = gh3.draw.sprite(art, if hw.fx_star[l] { gh3.art.NOTE_HIT01_BLUE } else { gh3.art.NOTE_HIT01 },
+                lane_x(dlane_f(l, lefty), 1.0, geo), geo.playline)
+            s = gh3.draw.frame(art, s, 4, 4, k)
+            s.w = 96.0
+            s.h = 192.0
+            s.jy = 1.0
+            s.add = true
+            gh3.draw.draw(mut g.fb, art, s)
+        }
+    }
+    first
+}
+
+/// The boss's (player 2) rhythm highway on the right: x_offset_p2 = 235, the
+/// boss neck texture, the rhythm chart's pending gems and no player input.
+pub fn draw_boss(mut g: gh3.Game, charts: [u8], art: [u8], now: f32) {
+    if !g.boss.active { return }
+    let ch = g.menu.cheats
+    let travel = gh3.boss.travel_ms(g.difficulty, ch.hyperspeed)
+    let geo = make_geo(true, X_OFFSET_P2)
+    let (bx, by) = gh3.boss.highway_offset(g.boss, 1u32, now)
+    geo.ox += bx
+    geo.top += by
+    geo.playline += by
+    let drop = intro_drop(now)
+    geo.top += drop
+    geo.playline += drop
+    let lefty = gh3.boss.lefty_gems_active(g.boss, 1u32, now)
+    let neck_img = if g.boss.kind == gh3.boss.KIND_SLASH { gh3.art.HIGHWAY_SLASH_FM_01 }
+        else if g.boss.kind == gh3.boss.KIND_TOM { gh3.art.HIGHWAY_TOMM_FM_01 }
+        else if g.boss.kind == gh3.boss.KIND_DEVIL { gh3.art.HIGHWAY_DEVIL_FM_01 }
+        else { gh3.art.HIGHWAY_AXEL_FM_01 }
+    let rec = 8u64 + g.song.to_u64() * 128u64
+    let bars = gh3.draw.rd_u32(charts, rec + 96u64).to_u64()
+    let nbars = gh3.draw.rd_u32(charts, rec + 100u64)
+    neck(mut g, art, neck_img, now, travel, g.hw, geo)
+    fret_bars(mut g, charts, art, rec, now - 14.0, travel, g.hw, geo)
+    for l in 0u64..5u64 {
+        if (g.boss.broken_mask[1u64] & (1u32 << l.to_u32())) != 0u32 { continue }
+        let s = gh3.draw.sprite(art, gh3.art.STRING, lane_x(l.to_f32(), 1.0, geo), geo.playline)
+        s.w = s.w * 1.3
+        s.h = s.h * 1.0
+        s.jy = 1.0
+        s.rot = lane_angle(l.to_f32(), geo)
+        s.tint = 0xc8c8c8u32
+        s.fade = true
+        gh3.draw.draw(mut g.fb, art, s)
+    }
+    let beat = near_beat(charts, bars, nbars, now)
+    side_bars(mut g, art, beat, g.boss.p2_health, false, false, geo)
+    let count = g.boss.rhythm_count
+    let first = g.boss.p2_cur
+    if first > count { first = count }
+    let last = first
+    while last < count && gh3.boss.rhythm_time_ms(g.boss, charts, last) - now < travel { last += 1u32 }
+    // Pending sustains, far to near.
+    for k in first..last {
+        let i = last - 1u32 - (k - first)
+        let len = gh3.boss.rhythm_len_ms(g.boss, charts, i)
+        let t = gh3.boss.rhythm_time_ms(g.boss, charts, i)
+        if !sustained(charts, bars, nbars, t, len) { continue }
+        let mask = gh3.boss.p2_visual_pattern(g.boss, charts, i) & 31u32
+        let near = place(g.hw, t - now, travel)
+        let far = place(g.hw, t + len - now, travel)
+        for l in 0u64..5u64 {
+            if (mask & (1u32 << l.to_u32())) == 0u32 { continue }
+            tail(mut g, art, TAIL[l], dlane_f(l, lefty), near, far, false, false, 256u32, ch, g.hw, geo)
+        }
+    }
+    for l in 0u64..5u64 {
+        let d = dlane(l, lefty)
+        button_part(mut g, art, MID[l], d, 0.0, 1.6, geo)
+        button_part(mut g, art, gh3.art.NOWBAR_NECK, d, 5.0, 2.0, geo)
+        button_part(mut g, art, HEAD[l], d, 0.0, 1.6, geo)
+        button_part(mut g, art, LIP[l], d, 0.0, 1.6, geo)
+    }
+    for k in first..last {
+        let i = last - 1u32 - (k - first)
+        let raw_mask = gh3.boss.rhythm_raw_mask(g.boss, charts, i)
+        let mask = gh3.boss.p2_visual_pattern(g.boss, charts, i) & 31u32
+        let f = place(g.hw, gh3.boss.rhythm_time_ms(g.boss, charts, i) - now, travel)
+        let hopo = g.boss.rhythm_hopo[i.to_u64()]
+        let _ = raw_mask
+        for l in 0u64..5u64 {
+            if (mask & (1u32 << l.to_u32())) == 0u32 { continue }
+            if gh3.boss.gem_hidden(g.boss, 1u32, i, l.to_u32(), now) { continue }
+            let img = if hopo { NOTE_HOPO[l] } else { NOTE[l] }
+            let s = gh3.draw.sprite(art, img, lane_x(dlane_f(l, lefty), f, geo), geo.top + geo.height * f)
+            let kk = gem_scale_geo(ch, f, true)
+            s.w = s.w * kk
+            s.h = s.h * kk
+            s.jy = 0.83
+            s.fade = true
+            gh3.draw.draw(mut g.fb, art, s)
+        }
+    }
+}
+
+/// Single-player entry point (kept for the existing game and tests).
+pub fn draw(mut g: gh3.Game, charts: [u8], art: [u8], neck_img: u32, now: f32) {
+    if g.boss.active {
+        let d = g.play.difficulty
+        g.first_note = draw_view(mut g, charts, art, neck_img, now, g.play, g.hw, d, g.song,
+            true, -X_OFFSET_P2, g.first_note)
+    } else {
+        g.first_note = draw_view(mut g, charts, art, neck_img, now, g.play, g.hw, g.difficulty, g.song,
+            false, 0.0f32, g.first_note)
+    }
+}
+
+fn gone_pl(pl: gh3.play.Play, charts: [u8], i: u32, now: f32) -> bool {
+    let end = gh3.play.note_time_ms(pl, charts, i) + gh3.play.note_len_ms(pl, charts, i)
+    now - end > 700.0
+}
+
+fn near_beat(charts: [u8], at: u64, n: u32, now: f32) -> bool {
+    let lo: u32 = 0u32
+    let hi: u32 = n
+    let t = now.to_i32()
+    while lo < hi {
+        let mid = (lo + hi) / 2u32
+        if gh3.draw.rd_i32(charts, at + mid.to_u64() * 4u64) <= t { lo = mid + 1u32 } else { hi = mid }
+    }
+    lo > 0u32 && t - gh3.draw.rd_i32(charts, at + (lo - 1u32).to_u64() * 4u64) < 100
+}
+
+/// Only notes longer than half a beat have a sustain (get_current_whammy_length).
+fn sustained(charts: [u8], bars: u64, n: u32, t: f32, len: f32) -> bool {
+    if len <= 60.0 { return false }
+    let lo: u32 = 0u32
+    let hi: u32 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u32
+        if gh3.draw.rd_i32(charts, bars + mid.to_u64() * 4u64).to_f32() <= t { lo = mid + 1u32 } else { hi = mid }
+    }
+    if n < 2u32 { return true }
+    let i = if lo == 0u32 { 0u32 } else if lo >= n { n - 2u32 } else { lo - 1u32 }
+    let a = gh3.draw.rd_i32(charts, bars + i.to_u64() * 4u64)
+    let b = gh3.draw.rd_i32(charts, bars + (i + 1u32).to_u64() * 4u64)
+    len > (b - a).to_f32() * 0.5
+}
+
+fn hold_mask(pl: gh3.play.Play) -> u32 {
+    let m: u32 = 0u32
+    for i in 0u64..4u64 {
+        if pl.holds[i].active { m = m | pl.holds[i].pattern }
+    }
+    m
+}

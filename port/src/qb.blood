@@ -1,0 +1,3585 @@
+namespace gh3.qb
+
+// Runs scripts compiled by tools/build_qb.py from the disc's QB bytecode.
+// The blob is passed into every call and never copied. All state is in `Vm`,
+// of fixed size, so running allocates nothing. docs/SCRIPT.md describes the
+// format, the engine commands and what is missing.
+
+pub const NONE: u32 = 0u32
+pub const INT: u32 = 1u32
+pub const FLOAT: u32 = 2u32
+pub const NAME: u32 = 3u32
+pub const STRING: u32 = 4u32
+pub const PAIR: u32 = 5u32
+pub const STRUCT: u32 = 6u32
+pub const ARRAY: u32 = 7u32
+pub const VECTOR: u32 = 8u32
+pub const WSTRING: u32 = 9u32
+/// `$name` kept inside a struct or array; read as the global it names.
+pub const GLOBALREF: u32 = 10u32
+/// A string formatted or joined at run time, in a slot of the VM's string
+/// table (`a` = slot, `b` = length). Copied into an element's own text slot
+/// when it is set as text.
+pub const RSTRING: u32 = 11u32
+/// Bytes per run-time string slot, and how many slots one VM holds.
+pub const RSTRING_SLOT: u32 = 208u32
+pub const RSTRING_SLOTS: u32 = 160u32
+
+/// Input bit (unused by buttons) set by a host whose active pad identifies
+/// itself as a guitar controller; lets IsGuitarController answer for 0/1.
+pub const INPUT_GUITAR: u32 = 1u32 << 27u32
+
+pub const OK: u32 = 0u32
+pub const ERR_UNSUPPORTED: u32 = 1u32
+pub const ERR_NO_PARAM: u32 = 2u32
+pub const ERR_NO_GLOBAL: u32 = 3u32
+pub const ERR_NO_FIELD: u32 = 4u32
+pub const ERR_TYPE: u32 = 5u32
+pub const ERR_FULL: u32 = 6u32
+pub const ERR_NO_ELEMENT: u32 = 7u32
+pub const ERR_NO_SCRIPT: u32 = 8u32
+pub const ERR_RUNAWAY: u32 = 9u32
+pub const ERR_BLOB: u32 = 10u32
+
+const WAIT_NONE: u32 = 0u32
+const WAIT_COUNT: u32 = 1u32
+const WAIT_TIME: u32 = 2u32
+const WAIT_MORPH: u32 = 3u32
+
+const MAX_PARAMS: u32 = 96u32
+const MAX_ARGS: u32 = 64u32
+const MAX_MARKS: u32 = 12u32
+const MAX_STACK: u32 = 16u32
+const MAX_DEPTH: u32 = 12u32
+const MAX_LEVELS: u32 = 4u32
+const MAX_THREADS: u32 = 12u32
+const MAX_GLOBALS: u32 = 1600u32
+const MAX_TAG_FIELDS: u32 = 2048u32
+const MAX_PUSHED_TAGS: u32 = 2048u32
+/// Fields of one half of the pool that run-time structs and arrays live in.
+const HEAP_HALF: u32 = 2048u32
+/// Set in the first index of a struct or array that lives in the pool.
+const HEAP: u32 = 0x80000000u32
+const MAX_SITES: u32 = 16u32
+const MAX_TEXTURES: u32 = 527u32
+const MAX_CHOICES: u32 = 16u32
+const NOT_COUNTED: u32 = 0xffffffffu32
+/// Instructions one thread may run without waiting. GlobalTags_UnlockAll_
+/// Everything (the Enter Cheat everything code) runs ~150k instructions in
+/// one update across the tag loops, so the ceiling leaves room for it.
+const MAX_RUN: u32 = 500000u32
+/// The seed the game gives Mth::InitialRand as it starts (0x238608).
+pub const FIRST_SEED: u32 = 0x06683303u32
+
+// QbKeys of the parameters and flags the commands read.
+const K_TIME: u32 = 0x906b67bau32
+const K_TIME_OFFSET: u32 = 0xff037ad9u32
+const K_OUT: u32 = 0x46159266u32
+const K_SECONDS: u32 = 0xd029f619u32
+const K_SECOND: u32 = 0x49e0ee96u32
+const K_GAMEFRAME: u32 = 0xfc37df05u32
+const K_GAMEFRAMES: u32 = 0xb99ae3d6u32
+const K_GAME: u32 = 0xdcd4ce73u32
+const K_FRAME: u32 = 0x4a07c332u32
+const K_FRAMES: u32 = 0x019176c5u32
+const K_IGNORESLOMO: u32 = 0xb32979f7u32
+const K_ID: u32 = 0x40c698afu32
+const K_POS: u32 = 0x7f261953u32
+const K_ALPHA: u32 = 0x2f1fc695u32
+const K_SCALE: u32 = 0x13b9da7bu32
+const K_ROT_ANGLE: u32 = 0xed344e1bu32
+const K_RGBA: u32 = 0x3f6bcdbau32
+const K_JUST: u32 = 0x8b60022fu32
+const K_DIMS: u32 = 0x34a68574u32
+const K_Z_PRIORITY: u32 = 0x57710f31u32
+const K_LOCAL_ID: u32 = 0xa2a5defeu32
+const K_TEXT: u32 = 0xc4745838u32
+const K_TEXTURE: u32 = 0x7d99f28du32
+const K_FONT: u32 = 0x2f6bf72du32
+const K_TYPE: u32 = 0x7321a8d6u32
+const K_PARENT: u32 = 0xc2719fb0u32
+const K_MOTION: u32 = 0x0a015e17u32
+const K_HIDE: u32 = 0x5b6634d4u32
+const K_UNHIDE: u32 = 0xb60d1f35u32
+const K_RELATIVE_SCALE: u32 = 0xe1f4711fu32
+const K_RELATIVE_ROT_ANGLE: u32 = 0x9a393eb6u32
+const K_NOT_FOCUSABLE: u32 = 0x1d944426u32
+const K_FOCUSABLE: u32 = 0x5cdecf29u32
+const K_RELATIVE: u32 = 0x91a4c826u32
+const K_LEFT: u32 = 0x85981897u32
+const K_TOP: u32 = 0xe126e035u32
+const K_RIGHT: u32 = 0x4b358aebu32
+const K_BOTTOM: u32 = 0x76a08d5bu32
+const K_LINEAR: u32 = 0xf221474cu32
+const K_SMOOTH: u32 = 0x8addac1fu32
+const K_EASE_IN: u32 = 0xb3eaf72eu32
+const K_EASE_OUT: u32 = 0x26b6e535u32
+const K_TRUE: u32 = 0x0203b372u32
+const K_FALSE: u32 = 0xd43297cfu32
+const K_SETPROPS: u32 = 0x6c63c7c5u32
+const K_DOMORPH: u32 = 0xdd0c8df3u32
+const K_DIE: u32 = 0xc6870028u32
+const K_PRESERVE_PARENT: u32 = 0xf42548f8u32
+const K_DONT_RECURSE: u32 = 0x4d374a6du32
+const K_STRUCTURENAME: u32 = 0xfd2c9e38u32
+const K_ARRAY_SIZE: u32 = 0x7f5b3d4du32
+const K_STRUCTURE: u32 = 0x90fec815u32
+const K_NAME: u32 = 0xa1dc81f9u32
+const K_CHECKSUMNAME: u32 = 0x76fa7a8fu32
+const K_TEXTNAME: u32 = 0xff0db407u32
+const K_ADDTOSTRINGLOOKUP: u32 = 0xe8dc80d1u32
+const K_D: u32 = 0x6722b533u32
+const K_I: u32 = 0x1993c98eu32
+const K_STRING: u32 = 0x61414d56u32
+const K_USECOMMAS: u32 = 0xf138085fu32
+const K_INTEGER_WIDTH: u32 = 0xada5b338u32
+const K_DECIMALPLACES: u32 = 0xd8e2e09fu32
+const K_CHAR_ARRAY: u32 = 0x3c5ec9e9u32
+const K_UPPERCASESTRING: u32 = 0xfe366b7bu32
+const K_WIDTH: u32 = 0x73e5bad0u32
+const K_HEIGHT: u32 = 0x0ab21af0u32
+const K_SETTAGS: u32 = 0xa58079ebu32
+const K_YOFF: u32 = 0x1c714ba4u32
+const K_FONT_SPACING: u32 = 0x5ac356ecu32
+const K_FLIP_V: u32 = 0x5ac86d1cu32
+const K_FLIP_H: u32 = 0xa0c7507fu32
+const K_SHADOW: u32 = 0x8a897dd2u32
+const K_NOSHADOW: u32 = 0xe6f68d9du32
+const K_NO_SHADOW: u32 = 0x95b5b9a0u32
+const K_SHADOW_OFFS: u32 = 0x2a1fe0ccu32
+const K_SHADOW_RGBA: u32 = 0x1e7bb1f5u32
+const K_GLOBALNAME: u32 = 0x60f6f242u32
+const K_NEWVALUE: u32 = 0x4b40630du32
+const K_ALLOW_EXPANSION: u32 = 0x322839a2u32
+const K_PLATFORM: u32 = 0xc6ad2f34u32
+const K_PS2: u32 = 0x988a3508u32
+
+// QbKeys for the menu scripts (decomp/gh3.s and expanded/names.tsv).
+const K_BLEND: u32 = 0x54628ed7u32
+const K_INTERNAL_JUST: u32 = 0x67e093e4u32
+const K_EXCLUSIVE_DEVICE: u32 = 0x7d654c18u32
+const K_SPACING_BETWEEN: u32 = 0x4b4e14abu32
+const K_DONT_ALLOW_WRAP: u32 = 0x5dea5c64u32
+const K_ALLOW_WRAP: u32 = 0x43a7692du32
+const K_PADDING_SCALE: u32 = 0x6d853b88u32
+const K_REGULAR_SPACE_AMOUNT: u32 = 0xf24adedbu32
+const K_ENABLE_PAD_HANDLING: u32 = 0x4bd08bfeu32
+const K_DISABLE_PAD_HANDLING: u32 = 0xc22541ccu32
+const K_REPLACE_HANDLERS: u32 = 0x3f93a1efu32
+const K_EVENT_HANDLERS: u32 = 0x475bf03cu32
+const K_PARAM: u32 = 0x5b058376u32
+const K_VOL: u32 = 0xf6a36814u32
+const K_VOL_PERCENT: u32 = 0x688845c3u32
+const K_MAX: u32 = 0x6289dd76u32
+const K_MANAGEMENT: u32 = 0xf4b16ab0u32
+const K_TARGET: u32 = 0xb990d003u32
+const K_DATA: u32 = 0x520c0c9cu32
+const K_BROADCAST: u32 = 0x640e830au32
+const K_FOCUS: u32 = 0x9d3fb516u32
+const K_UNFOCUS: u32 = 0x4adf0cd3u32
+const K_TAGS: u32 = 0x90436bd9u32
+const K_NOT_FOCUSABLE_BIT: u32 = 0x1d944426u32
+const K_FOCUSABLE_BIT: u32 = 0x5cdecf29u32
+
+
+// QbKeys the gameplay HUD commands use (decomp symbol comments and tool qb.py).
+const K_PLAYER_STATUS: u32 = 0x1bff0c3du32
+const K_PLAYER1_STATUS: u32 = 0xd95930acu32
+const K_PLAYER2_STATUS: u32 = 0x57d6374fu32
+const K_PLAYER: u32 = 0x67e6859au32
+const K_P1: u32 = 0xc0c794ccu32
+const K_P2: u32 = 0x59cec576u32
+const K_SCORE: u32 = 0xcd66c8aeu32
+const K_CURRENT_HEALTH: u32 = 0x36ec0682u32
+const K_HEALTH_SCALE: u32 = 0x487af1b1u32
+const K_STAR_POWER_AMOUNT: u32 = 0x35db08deu32
+const K_CURRENT_RUN: u32 = 0xa675a409u32
+const K_STAR_POWER_USED: u32 = 0x92be3d33u32
+const K_STAR_POWER_READY_P1: u32 = 0x9a04def1u32
+const K_STAR_POWER_READY_P2: u32 = 0x030d8f4bu32
+const K_OLD_ANIMATE_P1: u32 = 0x884db458u32
+const K_OLD_ANIMATE_P2: u32 = 0x1144e5e2u32
+const K_G_HUD_2D_STRUCT_USED: u32 = 0xd469bcb6u32
+const K_SCORE_FRAME_WIDTH: u32 = 0x7576bd67u32
+const K_SMALL_BULB_SCALE: u32 = 0x3ba8536bu32
+const K_BIG_BULB_SCALE: u32 = 0x5eea633bu32
+const K_GAME_MODE: u32 = 0x8320d478u32
+const K_P1_CAREER: u32 = 0x76362f1eu32
+const K_P1_QUICKPLAY: u32 = 0x03928a27u32
+const K_P2_CAREER: u32 = 0xf8b928fdu32
+const K_P2_COOP: u32 = 0xa572dcb2u32
+const K_P2_FACEOFF: u32 = 0x4ba430f2u32
+const K_P2_PRO_FACEOFF: u32 = 0xc3fa2bf0u32
+const K_P2_BATTLE: u32 = 0x597b534du32
+const K_BOSS_BATTLE: u32 = 0x201b78bdu32
+const K_IS_NETWORK_GAME: u32 = 0x8737eedau32
+const K_IS_ATTRACT_MODE: u32 = 0x420e6cceu32
+const K_END_CREDITS: u32 = 0x2b277f68u32
+const K_CURRENT_NUM_PLAYERS: u32 = 0xa2660d69u32
+const K_PLAYING_SONG_FOR_REAL: u32 = 0xa5a03ee1u32
+const K_CURRENT_FRAME_TOGGLE: u32 = 0x500d9785u32
+const K_GETTAGS: u32 = 0x3611c136u32
+const K_GETSINGLETAG: u32 = 0x62c11cb9u32
+const K_OLD_ALPHA: u32 = 0x898b0c73u32
+const K_HUD2D_ROCK_BG_GREEN: u32 = 0x5fcbc630u32
+const K_HUD2D_ROCK_BG_RED: u32 = 0x47b51d89u32
+const K_HUD2D_ROCK_BG_YELLOW: u32 = 0x683972c8u32
+const K_HUD2D_ROCK_NEEDLE: u32 = 0x6b4fc24au32
+const K_HUD2D_ROCK_LIGHTS_RED: u32 = 0x3a2c24f0u32
+const K_HUD2D_ROCK_LIGHTS_GREEN: u32 = 0xfe33f11eu32
+const K_HUD2D_ROCK_LIGHTS_YELLOW: u32 = 0xb44e8730u32
+const K_HUD2D_NOTE_STREAK_TEXT: u32 = 0x0f39253eu32
+const K_HUD2D_COUNTER_DRUM_ICON: u32 = 0x5100179au32
+const K_HUD2D_SCORE_TEXT: u32 = 0xac92aa41u32
+const K_HUD2D_ROCK_TUBE: u32 = 0xc00d2cafu32
+const K_LIGHT_0: u32 = 0xb2f82657u32
+const K_LIGHT_1: u32 = 0xc5ff16c1u32
+const K_LIGHT_2: u32 = 0x5cf6477bu32
+const K_LIGHT_0_GREEN: u32 = 0x316255c3u32
+const K_LIGHT_1_GREEN: u32 = 0x97155e77u32
+const K_LIGHT_2_GREEN: u32 = 0xa6fd44eau32
+const K_LIGHT_0_PURPLE: u32 = 0x7662e684u32
+const K_LIGHT_1_PURPLE: u32 = 0xbac8e61au32
+const K_LIGHT_2_PURPLE: u32 = 0x3447e1f9u32
+const K_LIGHT_0_BLUE: u32 = 0x677f40d9u32
+const K_LIGHT_1_BLUE: u32 = 0xac23937cu32
+const K_LIGHT_2_BLUE: u32 = 0x2ab7e1d2u32
+const K_HUD_MOVE_NOTE_SCOREBAR: u32 = 0x453a9a1au32
+const K_HUD_FLIP_NOTE_STREAK_NUM: u32 = 0x7594995eu32
+const K_HUD_SHOW_NOTE_STREAK_COMBO: u32 = 0xde8387acu32
+const K_HUD_FLASH_RED_BG_P1: u32 = 0x503e82e5u32
+const K_HUD_FLASH_RED_BG_P2: u32 = 0xc937d35fu32
+const K_HUD_FLASH_RED_BG_KILL: u32 = 0x484413d5u32
+const K_GH_SFX_NOTE_STREAK_SINGLE: u32 = 0xb16536a9u32
+const K_HUD2D_ROCK_GLOW_P1: u32 = 0xbafcc40eu32
+const K_HUD2D_ROCK_GLOW_P2: u32 = 0x23f595b4u32
+const K_HUD_ACTIVATED_STAR_POWER: u32 = 0x64c98ee3u32
+const K_IN: u32 = 0xa01371b1u32
+const K_DIAL_NUM: u32 = 0xff54a8dau32
+const K_COMBO: u32 = 0x4ec3cfb5u32
+const K_PARAMS: u32 = 0x7031f10cu32
+
+@repr(C) @derive(Copy)
+pub struct Value {
+    pub kind: u32 = 0u32,
+    /// The int, float bits, QbKey, pair x bits, or first field or byte.
+    pub a: u32 = 0u32,
+    /// Pair y bits, or the number of fields or bytes.
+    pub b: u32 = 0u32,
+}
+
+/// A parameter, a struct field or, with key 0, a flag or an array item.
+@repr(C) @derive(Copy)
+pub struct Field {
+    pub key: u32 = 0u32,
+    pub value: Value = Value {},
+}
+
+@repr(C) @derive(Copy)
+pub struct Frame {
+    pc: u32 = 0u32,
+    count: u32 = 0u32,
+    params: [Field; 96] = [Field {}; 96],
+    /// Turns left of the counted repeats, by nesting.
+    loops: [u32; 4] = [0u32; 4],
+    /// What the enclosing switches test.
+    switches: [Value; 4] = [Value {}; 4],
+    /// CFuncs::ScriptOnExitRun callback attached to this script call.
+    on_exit: u32 = 0u32,
+}
+
+/// What a thread waits for, apart from the thread so it is cheap to copy.
+@repr(C) @derive(Copy)
+pub struct Wait {
+    kind: u32 = 0u32,
+    ticks: u32 = 0u32,
+    /// Seconds left of a timed wait.
+    remaining: f32 = 0.0f32,
+    /// A timed wait has been looked at once.
+    seen: bool = false,
+    /// The element whose morph is waited for.
+    id: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Thread {
+    pub active: bool = false,
+    /// QbKey of the script this thread runs, for KillSpawnedScript by name.
+    pub script: u32 = 0u32,
+    /// `id` of spawnscriptnow, for KillSpawnedScript by id.
+    pub spawn_id: u32 = 0u32,
+    /// The screen element a RunScriptOnScreenElement / event handler script is bound to.
+    pub object_id: u32 = 0u32,
+    /// Parameters of the last OnExitRun attached on this thread.
+    on_exit_params: Value = Value {},
+    wait: Wait = Wait {},
+    /// What the last command or returning script said, for `if`.
+    flag: bool = false,
+    depth: u32 = 0u32,
+    sp: u32 = 0u32,
+    stack: [Value; 16] = [Value {}; 16],
+    frames: [Frame; 12] = [Frame {}; 12],
+}
+
+/// The memory of one RandomNoRepeat or RandomPermute (Script::CStoredRandom).
+@repr(C) @derive(Copy)
+pub struct Site {
+    pc: u32 = 0u32,
+    count: u32 = 0u32,
+    at: u32 = 0u32,
+    order: [u8; 16] = [0u8; 16],
+}
+
+/// Mth::Rnd 0x10c050 or Rnd2 0x10c0b8.
+@repr(C) @derive(Copy)
+pub struct Rng {
+    a: u32 = 0u32,
+    b: u32 = 0u32,
+    c: u32 = 0u32,
+}
+
+/// The size of one texture, for the commands that ask.
+@repr(C) @derive(Copy)
+pub struct TexSize {
+    key: u32 = 0u32,
+    width: u32 = 0u32,
+    height: u32 = 0u32,
+}
+
+/// One field of a global tag section (GuitarFuncs::sGlobalTags).
+@repr(C) @derive(Copy)
+pub struct GlobalTag {
+    pub section: u32 = 0u32,
+    pub key: u32 = 0u32,
+    pub value: Value = Value {},
+}
+
+/// One field saved by PushGlobalTags for a later PopGlobalTags; an entry with
+/// key 0 marks the end of a pushed section (and clears it on pop).
+@repr(C) @derive(Copy)
+pub struct PushedTag {
+    pub stack: u32 = 0u32,
+    pub section: u32 = 0u32,
+    pub key: u32 = 0u32,
+    pub value: Value = Value {},
+}
+
+@repr(C) @derive(Copy)
+struct Layout {
+    scripts: u64 = 0u64,
+    script_count: u32 = 0u32,
+    code: u64 = 0u64,
+    consts: u64 = 0u64,
+    fields: u64 = 0u64,
+    globals: u64 = 0u64,
+    strings: u64 = 0u64,
+}
+
+@repr(C)
+pub struct Vm {
+    pub error: u32 = 0u32,
+    /// The command, parameter, global or field the error is about.
+    pub error_key: u32 = 0u32,
+    /// Instructions run since `init`.
+    pub steps: u64 = 0u64,
+    pub song_ms: f32 = 0.0f32,
+    /// The game clock morphs run on: updates so far, in microseconds and ms.
+    game_us: u64 = 0u64,
+    pub game_ms: u32 = 0u32,
+    layout: Layout = Layout {},
+    rng: Rng = Rng {},
+    rng2: Rng = Rng {},
+    global_count: u32 = 0u32,
+    globals: [Field; 1600] = [Field {}; 1600],
+    screen: Screen = Screen {},
+    texture_count: u32 = 0u32,
+    textures: [TexSize; 527] = [TexSize {}; 527],
+    /// Morphs asked of elements that do not exist, which do nothing.
+    pub missed_morphs: u32 = 0u32,
+    /// Gameplay HUD state (hud_gameplay.blood).
+    pub hud: HudGame = HudGame {},
+    /// Run-time strings made by FormatText, string joining, GetUpperCaseString
+    /// and StringToCharArray: RSTRING values name a slot here (first fit by
+    /// content, append only until the fixed table is full). The last
+    /// SoundEventFast event follows.
+    pub rstr_buf: [u8; 33280] = [0u8; 33280],
+    pub rstr_len: [u32; 160] = [0u32; 160],
+    pub rstr_count: u32 = 0u32,
+    pub format_len: u32 = 0u32,
+
+    pub last_sound: u32 = 0u32,
+    pub sound_events: u32 = 0u32,
+    /// Movie player hook: the last movie requested by the scripts and how
+    /// many PlayMovie calls asked for one. There is no PSS player here, so
+    /// IsMoviePlaying stays false and PlayMovieAndWait returns at once.
+    pub last_movie: u32 = 0u32,
+    pub movie_plays: u32 = 0u32,
+    /// The `func` of the last NetSessionFunc call (state only; no network).
+    pub last_net_func: u32 = 0u32,
+    /// Global tags: GuitarFuncs::sGlobalTags without the hash buckets.
+    pub tag_count: u32 = 0u32,
+    pub global_tags: [GlobalTag; 2048] = [GlobalTag {}; 2048],
+    /// Saved global tag sections from PushGlobalTags, popped in reverse.
+    pub pushed_count: u32 = 0u32,
+    pushed_tags: [PushedTag; 2048] = [PushedTag {}; 2048],
+    /// Game::ScriptSetMenuAutoRepeatTimes (0x1c7838), in whole ms.
+    pub menu_repeat_first_ms: u32 = 0u32,
+    pub menu_repeat_second_ms: u32 = 0u32,
+    /// Last SetSoundBussParams values (decibels as given), and SetMenuMusicVolume.
+    pub buss_count: u32 = 0u32,
+    pub buss_keys: [u32; 8] = [0u32; 8],
+    pub buss_vol: [f32; 8] = [0.0f32; 8],
+    pub menu_music_volume: f32 = 0.0f32,
+    pub sound_param_count: u32 = 0u32,
+    pub last_sound_param: u32 = 0u32,
+    pub last_sound_param_vol: f32 = 0.0f32,
+    /// Held input bits and analog whammy/tilt for the guitar commands (the
+    /// host passes the same values to gh_tick; tests set them directly).
+    pub input_bits: u32 = 0u32,
+    pub whammy_input: u32 = 0u32,
+    /// Right-stick tilt up, 0 at rest .. 1000 fully tilted.
+    pub tilt_input: u32 = 0u32,
+    /// LaunchEvent calls, and the last one.
+    pub events: u32 = 0u32,
+    /// Store screens lay their vmenu rows out half a row lower than
+    /// layout_menu places them (see options_store.blood).
+    pub store_shift: bool = false,
+    pub store_menu: u32 = 0u32,
+    /// Store 3D scene state (docs/STORE3D.md): camera transition (from/to
+    /// prop index and its start time in vm.game_ms) and the rotating guitar
+    /// (musician_instrument index and the game time it was selected).
+    pub store_cam_from: u32 = 0u32,
+    pub store_cam_to: u32 = 0u32,
+    pub store_cam_ms: u32 = 0u32,
+    pub store_guitar: i32 = -1i32,
+    pub store_guitar_ms: u32 = 0u32,
+    /// Selected character slot and game time it was selected (idle clip schedule).
+    pub store_char: i32 = -1i32,
+    pub store_char_ms: u32 = 0u32,
+    /// Store light groups enabled by EnableLightGroup/DisableLightGroup: bit 0
+    /// Guitar_Center, bit 1 Guitar_Center_Band, bit 2 Guitar_Center_Guitar.
+    pub store_lights: u32 = 7u32,
+    pub last_event: u32 = 0u32,
+    pub last_event_target: u32 = 0u32,
+    /// Registered atom groups (their names) and the pause flag c_UnPauseGame clears.
+    pub atom_count: u32 = 0u32,
+    pub atoms: [u32; 8] = [0u32; 8],
+    pub paused: bool = false,
+    /// SetScreen/SetProgressive/SetStereoSound/SetScreenElementLock state.
+    /// The port has no TV mode or sound hardware to apply them to.
+    pub screen_widescreen: bool = false,
+    pub screen_aspect: f32 = 0.0f32,
+    pub screen_angle: f32 = 0.0f32,
+    pub screen_letterbox: bool = false,
+    pub screen_hardware_letterbox: bool = false,
+    pub progressive: bool = false,
+    pub stereo_sound: bool = true,
+    /// Fullscreen movie playback state (PlayMovie/IsMoviePlaying/...).
+    pub movie: gh3.movie.State = gh3.movie.State {},
+    /// DisplayLoadingScreen / hideloadingscreen calls seen by this VM: the
+    /// loading-screen lifecycle (loading.blood, docs/MENUFLOW.md).
+    pub loading_display: u32 = 0u32,
+    pub loading_hide: u32 = 0u32,
+    mark_count: u32 = 0u32,
+    marks: [u32; 12] = [0u32; 12],
+    arg_count: u32 = 0u32,
+    args: [Field; 64] = [Field {}; 64],
+    /// Start and end of the pool's half in use.
+    heap_base: u32 = 0u32,
+    heap_top: u32 = 0u32,
+    heap: [Field; 4096] = [Field {}; 4096],
+    site_count: u32 = 0u32,
+    sites: [Site; 16] = [Site {}; 16],
+    threads: [Thread; 12] = [Thread {}; 12],
+}
+
+// --- values -------------------------------------------------------------
+
+pub fn int(v: i32) -> Value { Value { kind: INT, a: v.cast_unsigned(), b: 0u32 } }
+pub fn float(v: f32) -> Value { Value { kind: FLOAT, a: std.f32.to_bits(v), b: 0u32 } }
+pub fn name(key: u32) -> Value { Value { kind: NAME, a: key, b: 0u32 } }
+pub fn pair(x: f32, y: f32) -> Value { Value { kind: PAIR, a: std.f32.to_bits(x), b: std.f32.to_bits(y) } }
+
+pub fn pair_x(v: Value) -> f32 { std.f32.from_bits(v.a) }
+pub fn pair_y(v: Value) -> f32 { std.f32.from_bits(v.b) }
+
+fn is_number(v: Value) -> bool { v.kind == INT || v.kind == FLOAT }
+
+pub fn number(v: Value) -> f32 {
+    if v.kind == INT { v.a.cast_signed().to_f32() } else { std.f32.from_bits(v.a) }
+}
+
+/// One byte through the CRC Crc::ExtendCRCWithString 0x1150d8 uses: ASCII
+/// lower-cased, '/' as '\\', CRC-32 without the final inversion.
+fn crc_byte(crc: u32, raw: u8) -> u32 {
+    let ch = raw
+    if ch >= 'A' && ch <= 'Z' { ch += 32u8 } else if ch == '/' { ch = '\\' }
+    let c = crc ^ ch.to_u32()
+    let out = c
+    for bit in 0u32..8u32 {
+        out = if out & 1u32 != 0u32 { (out >> 1u32) ^ 0xedb88320u32 } else { out >> 1u32 }
+    }
+    out
+}
+
+pub fn extend_crc(crc: u32, text: [u8]) -> u32 {
+    let c = crc
+    for i in 0u64..text.len() {
+        c = crc_byte(c, text[i])
+    }
+    c
+}
+
+fn is_string(v: Value) -> bool { v.kind == STRING || v.kind == RSTRING }
+
+/// The key FormatText uses for a one-character placeholder name: the QbKey
+/// of that character (ASCII letters lower-cased by the CRC).
+fn byte_key(raw: u8) -> u32 { crc_byte(0xffffffffu32, raw) }
+
+fn string_byte(vm: Vm, blob: [u8], v: Value, i: u32) -> u8 {
+    if v.kind == STRING { blob[vm.layout.strings + (v.a + i).to_u64()] }
+    else if v.kind == RSTRING { vm.rstr_buf[(v.a * RSTRING_SLOT + i).to_u64()] }
+    else { 0u8 }
+}
+
+fn strings_equal(vm: Vm, blob: [u8], x: Value, y: Value) -> bool {
+    if x.kind != STRING && x.kind != RSTRING { return false }
+    if y.kind != STRING && y.kind != RSTRING { return false }
+    if x.b != y.b { return false }
+    for i in 0u32..x.b {
+        if string_byte(vm, blob, x, i) != string_byte(vm, blob, y, i) { return false }
+    }
+    true
+}
+
+/// CRC of a string or run-time string value, continuing `crc`.
+pub fn crc_value(crc: u32, vm: Vm, blob: [u8], v: Value) -> u32 {
+    let c = crc
+    if v.kind == STRING || v.kind == RSTRING {
+        for i in 0u32..v.b { c = crc_byte(c, string_byte(vm, blob, v, i)) }
+    }
+    c
+}
+
+/// Bytes of a string-like value for tests and hosts; empty if not one.
+pub fn string_bytes(vm: Vm, blob: [u8], v: Value) -> [u8] {
+    if v.kind == RSTRING {
+        let at = (v.a * RSTRING_SLOT).to_u64()
+        return vm.rstr_buf[at..at + v.b.to_u64()]
+    }
+    if v.kind == STRING {
+        let at = vm.layout.strings + v.a.to_u64()
+        return blob[at..at + v.b.to_u64()]
+    }
+    blob[0u64..0u64]
+}
+
+/// A run-time string occupies ceil(length / RSTRING_SLOT) consecutive slots
+/// of rstr_buf. Most are one slot; long formatted strings (the beat-game
+/// motivation message is 190+ bytes) continue into the next slots. The value
+/// still carries only the start slot and byte length, so every reader indexes
+/// slot * RSTRING_SLOT + i across the contiguous table.
+const RSTRING_MAX: u32 = 512u32;
+
+/// Write one byte into the run-time string slot under construction.
+fn rstr_put(mut vm: Vm, slot: u32, pos: u32, c: u8) -> u32 {
+    let at = slot * RSTRING_SLOT + pos
+    if pos >= RSTRING_MAX || at >= RSTRING_SLOTS * RSTRING_SLOT {
+        fail_with(mut vm, ERR_FULL, 0u32)
+        return pos
+    }
+    vm.rstr_buf[at.to_u64()] = c
+    pos + 1u32
+}
+
+/// Finish the string in slot `vm.rstr_count`: reuse an identical earlier slot
+/// or keep this one. Returns (slot, length).
+fn rstr_commit(mut vm: Vm, n: u32) -> (u32, u32) {
+    let slot = vm.rstr_count
+    if slot >= RSTRING_SLOTS {
+        fail_with(mut vm, ERR_FULL, 0u32)
+        return (0u32, 0u32)
+    }
+    let used = if n == 0u32 { 1u32 } else { (n + RSTRING_SLOT - 1u32) / RSTRING_SLOT }
+    if slot + used > RSTRING_SLOTS {
+        fail_with(mut vm, ERR_FULL, 0u32)
+        return (0xffffffffu32, 0xffffffffu32)
+    }
+    for s in 0u32..slot {
+        if vm.rstr_len[s.to_u64()] == n {
+            let same = true
+            for i in 0u32..n {
+                if vm.rstr_buf[(slot * RSTRING_SLOT + i).to_u64()] != vm.rstr_buf[(s * RSTRING_SLOT + i).to_u64()] {
+                    same = false
+                    break
+                }
+            }
+            if same { return (s, n) }
+        }
+    }
+    vm.rstr_len[slot.to_u64()] = n
+    for k in 1u32..used { vm.rstr_len[(slot + k).to_u64()] = 0xffffffffu32 }
+    vm.rstr_count = slot + used
+    (slot, n)
+}
+
+fn pow10_i32(n: i32) -> i32 {
+    let p = 1i32
+    let i = 0i32
+    while i < n { p = p * 10i32; i += 1i32 }
+    p
+}
+
+/// Decimal int, with Str::PrintThousands commas when `commas`, zero-padded to
+/// `width` when positive.
+fn put_digits(mut vm: Vm, slot: u32, pos: u32, value: i32, commas: bool, width: i32) -> u32 {
+    let p = pos
+    let neg = value < 0i32
+    let x = if neg { 0i32 - value } else { value }
+    let digits: [u8; 16] = [0u8; 16]
+    let tmp: [u8; 16] = [0u8; 16]
+    let dl = 0u32
+    if x == 0i32 {
+        digits[0] = '0'
+        dl = 1u32
+    } else {
+        let t = 0u32
+        let r = x
+        while r > 0i32 && t < 16u32 {
+            tmp[t.to_u64()] = (48i32 + (r % 10i32)).to_u8()
+            t += 1u32
+            r = r / 10i32
+        }
+        let k = 0u32
+        while k < t {
+            digits[k.to_u64()] = tmp[(t - 1u32 - k).to_u64()]
+            k += 1u32
+        }
+        dl = t
+    }
+    if neg { p = rstr_put(mut vm, slot, p, '-') }
+    let total = if neg { dl + 1u32 } else { dl }
+    if width > 0i32 {
+        let z = if width.to_u32() > total { width.to_u32() - total } else { 0u32 }
+        for _ in 0u32..z { p = rstr_put(mut vm, slot, p, '0') }
+    }
+    let i = 0u32
+    while i < dl {
+        p = rstr_put(mut vm, slot, p, digits[i.to_u64()])
+        if commas {
+            let rem = dl - 1u32 - i
+            if rem > 0u32 && rem % 3u32 == 0u32 { p = rstr_put(mut vm, slot, p, ',') }
+        }
+        i += 1u32
+    }
+    p
+}
+
+/// Fixed-decimal float (%.[decimalplaces]f), rounded half up.
+fn put_float(mut vm: Vm, slot: u32, pos: u32, value: f32, decimals: i32) -> u32 {
+    let p = pos
+    let neg = value < 0.0f32
+    let av = if neg { 0.0f32 - value } else { value }
+    let d = if decimals < 0i32 { 0i32 } else if decimals > 9i32 { 9i32 } else { decimals }
+    let scale = pow10_i32(d)
+    let scaled = (av * scale.to_f32() + 0.5f32).to_i32()
+    let intpart = scaled / scale
+    let frac = scaled - intpart * scale
+    if neg { p = rstr_put(mut vm, slot, p, '-') }
+    p = put_digits(mut vm, slot, p, intpart, false, 0i32)
+    if d > 0i32 {
+        p = rstr_put(mut vm, slot, p, '.')
+        let div = pow10_i32(d - 1i32)
+        let k = 0i32
+        while k < d {
+            let digit = (frac / div) % 10i32
+            p = rstr_put(mut vm, slot, p, (48i32 + digit).to_u8())
+            div = div / 10i32
+            k += 1i32
+        }
+    }
+    p
+}
+
+fn put_component(mut vm: Vm, blob: [u8], slot: u32, pos: u32, v: Value, commas: bool, width: i32, decimals: i32) -> u32 {
+    let p = pos
+    if v.kind == INT {
+        put_digits(mut vm, slot, p, v.a.cast_signed(), commas, width)
+    } else if v.kind == FLOAT {
+        put_float(mut vm, slot, p, std.f32.from_bits(v.a), decimals)
+    } else if v.kind == STRING || v.kind == RSTRING {
+        let i = 0u32
+        while i < v.b && vm.error == OK {
+            p = rstr_put(mut vm, slot, p, string_byte(vm, blob, v, i))
+            i += 1u32
+        }
+        p
+    } else if v.kind == PAIR {
+        p = rstr_put(mut vm, slot, p, '(')
+        p = put_float(mut vm, slot, p, pair_x(v), 3i32)
+        p = rstr_put(mut vm, slot, p, ',')
+        p = put_float(mut vm, slot, p, pair_y(v), 3i32)
+        rstr_put(mut vm, slot, p, ')')
+    } else if v.kind == VECTOR {
+        p = rstr_put(mut vm, slot, p, '(')
+        for i in 0u32..3u32 {
+            if i > 0u32 { p = rstr_put(mut vm, slot, p, ',') }
+            let f = item(vm, blob, v.a + i).value
+            p = put_float(mut vm, slot, p, number(f), 3i32)
+        }
+        rstr_put(mut vm, slot, p, ')')
+    } else {
+        fail_with(mut vm, ERR_UNSUPPORTED, v.kind)
+        p
+    }
+}
+
+fn find_string_arg(vm: Vm, base: u32) -> (bool, Value) {
+    let k = arg_since(vm, base, K_STRING)
+    if k < vm.arg_count {
+        let v = vm.args[k.to_u64()].value
+        if is_string(v) { return (true, v) }
+    }
+    for i in base..vm.arg_count {
+        let v = vm.args[i.to_u64()].value
+        if is_string(v) { return (true, v) }
+    }
+    (false, Value {})
+}
+
+pub fn qbkey(text: str) -> u32 {
+    let b: [u8] = text
+    extend_crc(0xffffffffu32, b)
+}
+
+/// GuitarFuncs::guitar_controller 0x2af508: controller >= 2 is always a
+/// guitar handler; 0/1 answer true when the host reports a guitar-mapped pad.
+pub fn is_guitar_controller(vm: Vm, controller: i32) -> bool {
+    controller >= 2i32 || (controller >= 0i32 && (vm.input_bits & INPUT_GUITAR) != 0u32)
+}
+
+// --- the blob -----------------------------------------------------------
+
+fn rd(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+fn value_at(d: [u8], o: u64) -> Value { Value { kind: rd(d, o), a: rd(d, o + 4u64), b: rd(d, o + 8u64) } }
+
+fn constant(vm: Vm, blob: [u8], i: u32) -> Value { value_at(blob, vm.layout.consts + i.to_u64() * 12u64) }
+
+/// Field `i` of a struct or array, in the blob or in the pool.
+fn item(vm: Vm, blob: [u8], i: u32) -> Field {
+    if i >= HEAP { return vm.heap[(i - HEAP).to_u64()] }
+    let at = vm.layout.fields + i.to_u64() * 16u64
+    Field { key: rd(blob, at), value: value_at(blob, at + 4u64) }
+}
+
+/// Whether the struct has a field of this name, and its value. Anonymous
+/// struct and global-reference components are searched too, as
+/// CStruct::FindNamedComponentRecurse 0x27b008 does: `gh3_songlist_props` is
+/// `{$download_songlist_props $permanent_songlist_props}`.
+fn field_of(vm: Vm, blob: [u8], obj: Value, key: u32) -> (bool, Value) {
+    field_in(vm, blob, obj, key, 0u32)
+}
+
+fn field_in(vm: Vm, blob: [u8], obj: Value, key: u32, depth: u32) -> (bool, Value) {
+    if obj.kind != STRUCT || depth > 8u32 { return (false, Value {}) }
+    for i in 0u32..obj.b {
+        let f = item(vm, blob, obj.a + i)
+        if f.key == key { return (true, f.value) }
+    }
+    for i in 0u32..obj.b {
+        let f = item(vm, blob, obj.a + i)
+        if f.key != 0u32 { continue }
+        let v = f.value
+        if v.kind == STRUCT {
+            let (found, out) = field_in(vm, blob, v, key, depth + 1u32)
+            if found { return (true, out) }
+        } else if v.kind == GLOBALREF {
+            let g = global_value(vm, v.a)
+            let (found, out) = field_in(vm, blob, g, key, depth + 1u32)
+            if found { return (true, out) }
+        }
+    }
+    (false, Value {})
+}
+
+/// Whether the struct has this flag.
+fn has_item(vm: Vm, blob: [u8], obj: Value, flag: u32) -> bool {
+    if obj.kind == STRUCT {
+        for i in 0u32..obj.b {
+            let f = item(vm, blob, obj.a + i)
+            if f.key == 0u32 && f.value.kind == NAME && f.value.a == flag { return true }
+        }
+    }
+    false
+}
+
+/// Reset `vm` and take the globals' first values from the blob.
+pub fn init(mut vm: Vm, blob: [u8]) {
+    vm = Vm {}
+    seed(mut vm, FIRST_SEED)
+    if blob.len() < 24u64 || blob[0] != 'G' || blob[1] != 'H' || blob[2] != 'Q' || blob[3] != 'B' {
+        vm.error = ERR_BLOB
+        return
+    }
+    let scripts = rd(blob, 4u64)
+    let globals = rd(blob, 20u64)
+    vm.layout.script_count = scripts
+    vm.layout.scripts = 24u64
+    vm.layout.code = vm.layout.scripts + scripts.to_u64() * 12u64
+    vm.layout.consts = vm.layout.code + rd(blob, 8u64).to_u64() * 8u64
+    vm.layout.fields = vm.layout.consts + rd(blob, 12u64).to_u64() * 12u64
+    vm.layout.globals = vm.layout.fields + rd(blob, 16u64).to_u64() * 16u64
+    vm.layout.strings = vm.layout.globals + globals.to_u64() * 16u64
+    if globals > MAX_GLOBALS {
+        vm.error = ERR_FULL
+        return
+    }
+    vm.global_count = globals
+    for i in 0u32..globals {
+        let at = vm.layout.globals + i.to_u64() * 16u64
+        vm.globals[i.to_u64()] = Field { key: rd(blob, at), value: value_at(blob, at + 4u64) }
+    }
+}
+
+fn fail_with(mut vm: Vm, error: u32, key: u32) {
+    if vm.error == OK {
+        vm.error = error
+        vm.error_key = key
+    }
+}
+
+// --- globals and members -------------------------------------------------
+
+/// Index of the global, or `global_count`.
+fn global_index(vm: Vm, key: u32) -> u32 {
+    for i in 0u32..vm.global_count {
+        if vm.globals[i.to_u64()].key == key { return i }
+    }
+    vm.global_count
+}
+
+/// The value of a global, or NONE; for hosts and tests.
+pub fn global_value(vm: Vm, key: u32) -> Value {
+    let i = global_index(vm, key)
+    if i == vm.global_count { return Value {} }
+    vm.globals[i.to_u64()].value
+}
+
+/// A field of a struct stored in a global (recursively through anonymous
+/// structs), dereferenced. Used by the store 3D view for player1_status.
+pub fn global_field(vm: Vm, blob: [u8], global_key: u32, field_key: u32) -> Value {
+    let g = global_value(vm, global_key)
+    let (found, v) = field_of(vm, blob, g, field_key)
+    if !found { return Value {} }
+    deref_ro(vm, blob, v)
+}
+
+/// A field of a global tag section, for hosts and tests, or NONE.
+pub fn global_tag(vm: Vm, section: u32, key: u32) -> Value {
+    for i in 0u32..vm.tag_count {
+        let t = vm.global_tags[i.to_u64()]
+        if t.section == section && t.key == key { return t.value }
+    }
+    Value {}
+}
+
+/// The value of a STRING constant in `blob` whose bytes are `text`; NONE if
+/// there is none. Used to seed tag values and by tests.
+pub fn string_const(vm: Vm, blob: [u8], text: [u8]) -> Value {
+    let n = rd(blob, 12u64)
+    for i in 0u32..n {
+        let v = value_at(blob, vm.layout.consts + i.to_u64() * 12u64)
+        if v.kind == STRING && v.b == text.len().to_u32() {
+            let at = vm.layout.strings + v.a.to_u64()
+            let same = true
+            for k in 0u64..text.len() { if blob[at + k] != text[k] { same = false } }
+            if same { return v }
+        }
+    }
+    Value {}
+}
+
+/// Write one global tag (GuitarFuncs::sGlobalTags), replacing an existing
+/// field or adding one. Fails with ERR_FULL when the 256 slots are used up.
+pub fn set_global_tag(mut vm: Vm, section: u32, key: u32, value: Value) {
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == section && vm.global_tags[i.to_u64()].key == key {
+            vm.global_tags[i.to_u64()].value = value
+            return
+        }
+    }
+    if vm.tag_count == MAX_TAG_FIELDS {
+        fail_with(mut vm, ERR_FULL, key)
+        return
+    }
+    vm.global_tags[vm.tag_count.to_u64()] = GlobalTag { section: section, key: key, value: value }
+    vm.tag_count += 1u32
+}
+
+/// False if no compiled script uses a global of this name.
+pub fn set_global(mut vm: Vm, key: u32, v: Value) -> bool {
+    let i = global_index(vm, key)
+    if i == vm.global_count { return false }
+    vm.globals[i.to_u64()].value = v
+    true
+}
+
+fn global(mut vm: Vm, key: u32) -> Value {
+    let i = global_index(vm, key)
+    if i == vm.global_count {
+        fail_with(mut vm, ERR_NO_GLOBAL, key)
+        return Value {}
+    }
+    vm.globals[i.to_u64()].value
+}
+
+fn deref(mut vm: Vm, v: Value) -> Value {
+    if v.kind == GLOBALREF { global(mut vm, v.a) } else { v }
+}
+
+/// `obj.key`, where `obj` is a struct or the name of a global struct.
+fn member(mut vm: Vm, blob: [u8], obj: Value, key: u32) -> Value {
+    let v = obj
+    if v.kind == NAME { v = global(mut vm, v.a) }
+    if v.kind != STRUCT {
+        fail_with(mut vm, ERR_TYPE, key)
+        return Value {}
+    }
+    let (found, out) = field_of(vm, blob, v, key)
+    if !found {
+        fail_with(mut vm, ERR_NO_FIELD, key)
+        return Value {}
+    }
+    deref(mut vm, out)
+}
+
+/// `obj.key` where both sides come from the stack: a field of a struct, or the
+/// dot product of two pairs (CExpressionEvaluator::execute_operation 0x28ec70).
+fn dynamic_member(mut vm: Vm, blob: [u8], obj: Value, key: Value) -> Value {
+    if key.kind == NAME { return member(mut vm, blob, obj, key.a) }
+    let o = deref(mut vm, obj)
+    if key.kind == PAIR && o.kind == PAIR {
+        return float(pair_x(o) * pair_x(key) + pair_y(o) * pair_y(key))
+    }
+    fail_with(mut vm, ERR_TYPE, key.a)
+    Value {}
+}
+
+/// `array[i]`, where `array` may be the name of a global array.
+fn index(mut vm: Vm, blob: [u8], array: Value, at: Value) -> Value {
+    let v = array
+    if v.kind == NAME { v = global(mut vm, v.a) }
+    if v.kind == PAIR && at.kind == INT && at.a < 2u32 {
+        return float(if at.a == 0u32 { pair_x(v) } else { pair_y(v) })
+    }
+    if v.kind == VECTOR && at.kind == INT && at.a < v.b {
+        return item(vm, blob, v.a + at.a).value
+    }
+    if v.kind != ARRAY || at.kind != INT || at.a >= v.b {
+        fail_with(mut vm, ERR_TYPE, at.a)
+        return Value {}
+    }
+    let out = item(vm, blob, v.a + at.a).value
+    deref(mut vm, out)
+}
+
+/// A field of a global struct, for hosts and tests.
+pub fn global_member(mut vm: Vm, blob: [u8], global_key: u32, key: u32) -> Value {
+    member(mut vm, blob, name(global_key), key)
+}
+
+/// A field of one item of a global array of structs, for hosts and tests
+/// (the bonus videos menu reads bv_text_array[i].id this way), or NONE.
+pub fn global_array_member(mut vm: Vm, blob: [u8], global_key: u32, index: u32, key: u32) -> Value {
+    let v = global(mut vm, global_key)
+    if v.kind != ARRAY || index >= v.b { return Value {} }
+    let e = deref(mut vm, item(vm, blob, v.a + index).value)
+    let (found, out) = field_of(vm, blob, e, key)
+    if found { deref(mut vm, out) } else { Value {} }
+}
+
+/// One item of an array field of one item of a global array of structs
+/// (guitar_hero_cheats[n].unlock_pattern[i]), for tests and hosts.
+pub fn global_array_member_item(vm: Vm, blob: [u8], global_key: u32, index: u32, field: u32,
+    item_index: u32) -> Value {
+    let g = global_value(vm, global_key)
+    if g.kind != ARRAY || index >= g.b { return Value {} }
+    let e = item(vm, blob, g.a + index).value
+    let (found, arr) = field_of(vm, blob, e, field)
+    if !found || arr.kind != ARRAY || item_index >= arr.b { return Value {} }
+    let out = item(vm, blob, arr.a + item_index).value
+    if out.kind == GLOBALREF { return global_value(vm, out.a) }
+    out
+}
+
+/// One item of an array value, dereferenced, or NONE when out of range.
+pub fn array_item(vm: Vm, blob: [u8], v: Value, i: u32) -> Value {
+    if v.kind != ARRAY || i >= v.b { return Value {} }
+    let out = item(vm, blob, v.a + i).value
+    if out.kind == GLOBALREF {
+        let gi = global_index(vm, out.a)
+        if gi == vm.global_count { return Value {} }
+        return vm.globals[gi.to_u64()].value
+    }
+    out
+}
+
+/// A field of a struct value (or of the global a name value names).
+pub fn value_member(mut vm: Vm, blob: [u8], obj: Value, key: u32) -> Value {
+    member(mut vm, blob, obj, key)
+}
+
+/// Replace a global array with `n` (of 48) integer items, copying to the heap
+/// so the blob's constant array is not modified. Used for the detailed stats
+/// arrays `p1_last_song_detailed_stats` and `_max`.
+pub fn set_global_int_array(mut vm: Vm, blob: [u8], global_key: u32, items: [u32; 48], n: u32) -> bool {
+    let gi = global_index(vm, global_key)
+    if gi == vm.global_count { return false }
+    if n == 0u32 {
+        // Detailed stats arrays are only read by create_detailed_stats_menu;
+        // leave an empty array (no heap) when there are no sections.
+        vm.globals[gi.to_u64()].value = Value { kind: ARRAY, a: 0u32, b: 0u32 }
+        return true
+    }
+    let old = vm.globals[gi.to_u64()].value
+    let len = if old.kind == ARRAY && old.b > 0u32 { old.b } else { 96u32 }
+    let count = if n > len { len } else { n }
+    if !reserve(mut vm, len) { return false }
+    let at = vm.heap_top
+    for i in 0u32..len {
+        let v = if i < count { int(items[i.to_u64()].cast_signed()) } else { int(0i32) }
+        vm.heap[(at + i).to_u64()] = Field { key: 0u32, value: v }
+    }
+    vm.heap_top = at + len
+    vm.globals[gi.to_u64()].value = Value { kind: ARRAY, a: HEAP + at, b: len }
+    true
+}
+
+// --- the pool -----------------------------------------------------------
+
+/// Copy the struct or array `v` points at to the free end of the other half.
+fn evacuate(mut vm: Vm, v: Value) -> Value {
+    if (v.kind != STRUCT && v.kind != ARRAY) || v.a < HEAP { return v }
+    if vm.heap_top + v.b > vm.heap_base + HEAP_HALF {
+        fail_with(mut vm, ERR_FULL, 0u32)
+        return Value {}
+    }
+    let from = v.a - HEAP
+    let to = vm.heap_top
+    for i in 0u32..v.b {
+        let f = vm.heap[(from + i).to_u64()]
+        vm.heap[(to + i).to_u64()] = f
+    }
+    vm.heap_top += v.b
+    Value { kind: v.kind, a: HEAP + to, b: v.b }
+}
+
+/// Keep what can still be reached; the rest of the pool is free again.
+fn collect(mut vm: Vm) {
+    vm.heap_base = HEAP_HALF - vm.heap_base
+    vm.heap_top = vm.heap_base
+    for i in 0u32..vm.global_count {
+        let v = vm.globals[i.to_u64()].value
+        let w = evacuate(mut vm, v)
+        vm.globals[i.to_u64()].value = w
+    }
+    for i in 0u32..vm.tag_count {
+        let v = vm.global_tags[i.to_u64()].value
+        let w = evacuate(mut vm, v)
+        vm.global_tags[i.to_u64()].value = w
+    }
+    for i in 0u32..vm.pushed_count {
+        let v = vm.pushed_tags[i.to_u64()].value
+        let w = evacuate(mut vm, v)
+        vm.pushed_tags[i.to_u64()].value = w
+    }
+    for i in 0u32..vm.arg_count {
+        let v = vm.args[i.to_u64()].value
+        let w = evacuate(mut vm, v)
+        vm.args[i.to_u64()].value = w
+    }
+    for t in 0u32..MAX_THREADS {
+        let ti = t.to_u64()
+        if !vm.threads[ti].active { continue }
+        for s in 0u32..vm.threads[ti].sp {
+            let v = vm.threads[ti].stack[s.to_u64()]
+            let w = evacuate(mut vm, v)
+            vm.threads[ti].stack[s.to_u64()] = w
+        }
+        for d in 0u32..vm.threads[ti].depth {
+            let di = d.to_u64()
+            for p in 0u32..vm.threads[ti].frames[di].count {
+                let v = vm.threads[ti].frames[di].params[p.to_u64()].value
+                let w = evacuate(mut vm, v)
+                vm.threads[ti].frames[di].params[p.to_u64()].value = w
+            }
+            for s in 0u64..4u64 {
+                let v = vm.threads[ti].frames[di].switches[s]
+                let w = evacuate(mut vm, v)
+                vm.threads[ti].frames[di].switches[s] = w
+            }
+        }
+    }
+    for i in 0u32..vm.screen.count {
+        let at = i.to_u64()
+        let v = vm.screen.elements[at].handlers
+        let w = evacuate(mut vm, v)
+        vm.screen.elements[at].handlers = w
+    }
+    for i in 0u32..vm.screen.tag_used {
+        let tv = vm.screen.tag_pool[i.to_u64()].field.value
+        vm.screen.tag_pool[i.to_u64()].field.value = evacuate(mut vm, tv)
+    }
+    // Then what the copied fields point at.
+    let scan = vm.heap_base
+    while scan < vm.heap_top && vm.error == OK {
+        let v = vm.heap[scan.to_u64()].value
+        let w = evacuate(mut vm, v)
+        vm.heap[scan.to_u64()].value = w
+        scan += 1u32
+    }
+}
+
+/// Make room for `n` fields. Pool values held only in locals are invalid after.
+fn reserve(mut vm: Vm, n: u32) -> bool {
+    if vm.heap_top + n > vm.heap_base + HEAP_HALF { collect(mut vm) }
+    if vm.heap_top + n > vm.heap_base + HEAP_HALF { fail_with(mut vm, ERR_FULL, 0u32) }
+    vm.error == OK
+}
+
+/// Make a struct or array of the arguments from `base` on, and drop them.
+fn pack(mut vm: Vm, base: u32, kind: u32) -> Value {
+    let n = vm.arg_count - base
+    if !reserve(mut vm, n) { return Value {} }
+    let at = vm.heap_top
+    for i in 0u32..n {
+        let f = vm.args[(base + i).to_u64()]
+        vm.heap[(at + i).to_u64()] = f
+    }
+    vm.heap_top += n
+    vm.arg_count = base
+    Value { kind: kind, a: HEAP + at, b: n }
+}
+
+/// `<...>` as a value.
+fn all_params(mut vm: Vm, t: u64, d: u64) -> Value {
+    let n = vm.threads[t].frames[d].count
+    if !reserve(mut vm, n) { return Value {} }
+    let at = vm.heap_top
+    for i in 0u32..n {
+        let f = vm.threads[t].frames[d].params[i.to_u64()]
+        vm.heap[(at + i).to_u64()] = f
+    }
+    vm.heap_top += n
+    Value { kind: STRUCT, a: HEAP + at, b: n }
+}
+
+// --- random numbers ------------------------------------------------------
+
+/// Mth::InitialRand 0x10c010 as a standalone state (boss rules share it).
+pub fn initial_rng(value: u32) -> Rng {
+    Rng { a: value, b: 0x12b9b0a1u32, c: 0x0aa2fb3fu32 }
+}
+
+/// Mth::InitialRand 0x10c010
+pub fn seed(mut vm: Vm, value: u32) {
+    vm.rng = initial_rng(value)
+    vm.rng2 = vm.rng
+}
+
+/// Mth::Rnd 0x10c050: 0 up to `n`, not including it.
+pub fn rnd_next(mut r: Rng, n: u32) -> u32 {
+    let x = r.a.wrapping_mul(r.b).wrapping_add(r.c)
+    let out = ((x & 0xffffu32).wrapping_mul(n).cast_signed() >> 16i32).cast_unsigned()
+    r.c = r.c.wrapping_add(0xefefeff0u32).wrapping_add((x.cast_signed() >> 3i32).cast_unsigned())
+    r.b = (r.b ^ x).wrapping_add((x.cast_signed() >> 4i32).cast_unsigned())
+    r.a = x
+    out
+}
+
+fn rnd(mut vm: Vm, second: bool, n: u32) -> u32 {
+    if second {
+        let r = vm.rng2
+        let out = rnd_next(mut r, n)
+        vm.rng2 = r
+        out
+    } else {
+        let r = vm.rng
+        let out = rnd_next(mut r, n)
+        vm.rng = r
+        out
+    }
+}
+
+fn whole(v: f32) -> (bool, i32) {
+    let i = if v < 0.0 { (v - 0.1).to_i32() } else { (v + 0.1).to_i32() }
+    let d = v - i.to_f32()
+    (d <= 0.00001 && d >= -0.00001, i)
+}
+
+/// Script::sCalculateRandomRange 0x283c28: an int if both ends are whole
+/// (both included), else a float.
+fn random_range(mut vm: Vm, second: bool, range: Value) -> Value {
+    if range.kind != PAIR {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return Value {}
+    }
+    let x = pair_x(range)
+    let y = pair_y(range)
+    let (wx, ix) = whole(x)
+    let (wy, iy) = whole(y)
+    if wx && wy {
+        let lo = if iy < ix { iy } else { ix }
+        let hi = if iy < ix { ix } else { iy }
+        let r = rnd(mut vm, second, (hi - lo + 1i32).cast_unsigned())
+        return int(lo + r.cast_signed())
+    }
+    let lo = if y < x { y } else { x }
+    let hi = if y < x { x } else { y }
+    let r = rnd(mut vm, second, 0x7ff9u32)
+    float(lo + r.to_f32() * (hi - lo) * 0.000030525)
+}
+
+/// Script::CStoredRandom::RandomizeIndices 0x285ba0
+fn shuffle(mut vm: Vm, mut site: Site, avoid_repeat: bool) {
+    let n = site.count
+    let last = site.order[(n - 1u32).to_u64()]
+    for k in 0u32..n {
+        let a = rnd(mut vm, false, n).to_u64()
+        let b = rnd(mut vm, false, n).to_u64()
+        let x = site.order[a]
+        let y = site.order[b]
+        site.order[b] = x
+        site.order[a] = y
+    }
+    if avoid_repeat && n > 1u32 && site.order[0u64] == last {
+        let j = (rnd(mut vm, false, n - 1u32) + 1u32).to_u64()
+        let x = site.order[0u64]
+        let y = site.order[j]
+        site.order[0u64] = y
+        site.order[j] = x
+    }
+}
+
+/// Which alternative the RandomNoRepeat (2) or RandomPermute (3) at `pc`
+/// takes. Script::ExecuteRandomsOrJumps 0x285d60; the weights are not read.
+fn stored_random(mut vm: Vm, kind: u32, pc: u32, n: u32) -> u32 {
+    if n == 0u32 || n > MAX_CHOICES {
+        fail_with(mut vm, ERR_FULL, n)
+        return 0u32
+    }
+    let i = 0u32
+    while i < vm.site_count && vm.sites[i.to_u64()].pc != pc { i += 1u32 }
+    let new = i == vm.site_count
+    if new {
+        if i == MAX_SITES {
+            fail_with(mut vm, ERR_FULL, pc)
+            return 0u32
+        }
+        vm.site_count += 1u32
+    }
+    let site = if new { Site { pc: pc, count: n } } else { vm.sites[i.to_u64()] }
+    let out = 0u32
+    if kind == 2u32 {
+        if new { site.at = rnd(mut vm, false, n) }
+        out = rnd(mut vm, false, n)
+        let tries = 1u32
+        while out == site.at && tries <= 100u32 {
+            out = rnd(mut vm, false, n)
+            tries += 1u32
+        }
+        site.at = out
+    } else {
+        if new {
+            for k in 0u32..n { site.order[k.to_u64()] = k.to_u8() }
+            shuffle(mut vm, mut site, false)
+        }
+        site.at += 1u32
+        if site.at >= n {
+            shuffle(mut vm, mut site, true)
+            site.at = 0u32
+        }
+        out = site.order[site.at.to_u64()].to_u32()
+    }
+    vm.sites[i.to_u64()] = site
+    out
+}
+
+// --- stack, parameters and arguments ------------------------------------
+
+fn push(mut vm: Vm, t: u64, v: Value) {
+    let at = vm.threads[t].sp
+    if at == MAX_STACK {
+        fail_with(mut vm, ERR_FULL, 0u32)
+        return
+    }
+    vm.threads[t].stack[at.to_u64()] = v
+    vm.threads[t].sp = at + 1u32
+}
+
+fn pop(mut vm: Vm, t: u64) -> Value {
+    let at = vm.threads[t].sp
+    if at == 0u32 {
+        fail_with(mut vm, ERR_BLOB, 0u32)
+        return Value {}
+    }
+    vm.threads[t].sp = at - 1u32
+    vm.threads[t].stack[(at - 1u32).to_u64()]
+}
+
+/// Set a parameter of frame `d` of thread `t`. Flags, with key 0, are added.
+fn set_param(mut vm: Vm, t: u64, d: u64, key: u32, v: Value) {
+    let count = vm.threads[t].frames[d].count
+    if key != 0u32 {
+        for i in 0u32..count {
+            if vm.threads[t].frames[d].params[i.to_u64()].key == key {
+                vm.threads[t].frames[d].params[i.to_u64()].value = v
+                return
+            }
+        }
+    }
+    if count == MAX_PARAMS {
+        fail_with(mut vm, ERR_FULL, key)
+        return
+    }
+    vm.threads[t].frames[d].params[count.to_u64()] = Field { key: key, value: v }
+    vm.threads[t].frames[d].count = count + 1u32
+}
+
+/// Where the arguments of the command being put together start.
+fn arg_base(vm: Vm) -> u32 {
+    if vm.mark_count == 0u32 { 0u32 } else { vm.marks[(vm.mark_count - 1u32).to_u64()] }
+}
+
+fn mark(mut vm: Vm) {
+    if vm.mark_count == MAX_MARKS {
+        fail_with(mut vm, ERR_FULL, 0u32)
+        return
+    }
+    vm.marks[vm.mark_count.to_u64()] = vm.arg_count
+    vm.mark_count += 1u32
+}
+
+fn unmark(mut vm: Vm) -> u32 {
+    let base = arg_base(vm)
+    if vm.mark_count > 0u32 { vm.mark_count -= 1u32 }
+    base
+}
+
+/// Add an argument of the next command or `spawn`. A name given twice keeps
+/// the later value, except that a relative `pos` struct followed by a plain
+/// pair is nudged by it: create_song_ended_menu gives its title
+/// `pos = { <song_ended_off> relative }` and then `pos = (0, -10)` in the
+/// same literal, and the later pair changes the offset, not the base.
+pub fn arg(mut vm: Vm, key: u32, v: Value) {
+    if key != 0u32 {
+        for i in arg_base(vm)..vm.arg_count {
+            if vm.args[i.to_u64()].key == key {
+                if key == K_POS && v.kind == PAIR {
+                    let old = vm.args[i.to_u64()].value
+                    if old.kind == STRUCT && old.a >= HEAP {
+                        let rel = false
+                        let at = 0xffffffffu32
+                        for k in 0u32..old.b {
+                            let hi = (old.a - HEAP) + k
+                            let hf = vm.heap[hi.to_u64()]
+                            if hf.key == 0u32 && hf.value.kind == NAME && hf.value.a == K_RELATIVE { rel = true }
+                            if hf.key == 0u32 && hf.value.kind == PAIR { at = hi }
+                        }
+                        if rel && at != 0xffffffffu32 {
+                            let op = vm.heap[at.to_u64()].value
+                            vm.heap[at.to_u64()].value = pair(pair_x(op) + pair_x(v), pair_y(op) + pair_y(v))
+                            return
+                        }
+                    }
+                }
+                vm.args[i.to_u64()].value = v
+                return
+            }
+        }
+    }
+    if vm.arg_count == MAX_ARGS {
+        fail_with(mut vm, ERR_FULL, key)
+        return
+    }
+    vm.args[vm.arg_count.to_u64()] = Field { key: key, value: v }
+    vm.arg_count += 1u32
+}
+
+/// The `n`th argument from `base` on without a name, or `arg_count`.
+fn anon_since(vm: Vm, base: u32, n: u32) -> u32 {
+    let seen = 0u32
+    for i in base..vm.arg_count {
+        if vm.args[i.to_u64()].key == 0u32 {
+            if seen == n { return i }
+            seen += 1u32
+        }
+    }
+    vm.arg_count
+}
+
+// --- operators ----------------------------------------------------------
+
+fn truth(v: Value) -> bool { is_number(v) && number(v) != 0.0 }
+
+fn boolean(b: bool) -> Value { int(if b { 1i32 } else { 0i32 }) }
+
+fn is_text(v: Value) -> bool { v.kind == STRING || v.kind == WSTRING || v.kind == RSTRING }
+
+/// Script::Resolve 0x282338 / Script::ResolveNameComponent 0x282d98: a NAME
+/// component that names a declared symbol resolves to that symbol's value
+/// (the scripts write `<cheat> > 0` where cheat holds the global's checksum).
+/// Only names of existing globals resolve here; other checksums stay names.
+fn resolve_name(vm: Vm, v: Value) -> Value {
+    if v.kind == NAME {
+        let i = global_index(vm, v.a)
+        if i != vm.global_count { return vm.globals[i.to_u64()].value }
+    }
+    v
+}
+
+/// Operators by the ids of tools/build_qb.py: + - * / = != < <= > >= and or.
+fn binary(mut vm: Vm, blob: [u8], op: u32, x: Value, y: Value) -> Value {
+    if op == 10u32 { return boolean(truth(x) && truth(y)) }
+    // Script::Resolve 0x282338 resolves a checksum component that names a
+    // global to its value (show_cheat_warning's bare `cheat_nofail = 1`,
+    // unlock_cheat's `<cheat> > 0`). Two checksums are compared by name.
+    // Resolve once: a global's value may itself be a checksum name.
+    let x = if x.kind == NAME && y.kind != NAME { resolve_name(vm, x) } else { x }
+    let y = if y.kind == NAME && x.kind != NAME { resolve_name(vm, y) } else { y }
+    if op == 11u32 { return boolean(truth(x) || truth(y)) }
+    if op == 4u32 || op == 5u32 {
+        let same = if is_number(x) && is_number(y) { number(x) == number(y) }
+            else if is_string(x) || is_string(y) { strings_equal(vm, blob, x, y) }
+            else { x.kind == y.kind && x.a == y.a && x.b == y.b }
+        return boolean(same == (op == 4u32))
+    }
+    if op == 0u32 && is_string(x) && is_string(y) {
+        if vm.rstr_count >= RSTRING_SLOTS {
+            fail_with(mut vm, ERR_FULL, 0u32)
+            return Value {}
+        }
+        let slot = vm.rstr_count
+        let p = 0u32
+        let i = 0u32
+        while i < x.b && vm.error == OK {
+            p = rstr_put(mut vm, slot, p, string_byte(vm, blob, x, i))
+            i += 1u32
+        }
+        i = 0u32
+        while i < y.b && vm.error == OK {
+            p = rstr_put(mut vm, slot, p, string_byte(vm, blob, y, i))
+            i += 1u32
+        }
+        if vm.error != OK { return Value {} }
+        let (s, l) = rstr_commit(mut vm, p)
+        return Value { kind: RSTRING, a: s, b: l }
+    }
+    if op >= 6u32 {
+        if !is_number(x) || !is_number(y) {
+            fail_with(mut vm, ERR_TYPE, 0u32)
+            return Value {}
+        }
+        let a = number(x)
+        let b = number(y)
+        return boolean(if op == 6u32 { a < b } else if op == 7u32 { a <= b } else if op == 8u32 { a > b }
+            else { a >= b })
+    }
+    if is_number(x) && is_number(y) {
+        if x.kind == INT && y.kind == INT {
+            let a = x.a.cast_signed()
+            let b = y.a.cast_signed()
+            if op == 3u32 && b == 0i32 {
+                // Integer division by zero is undefined on the PS2; the beat
+                // game's scroll_band_name divides 1280 by an unnamed band's
+                // zero text width (the port skips the band-name entry). One
+                // turn keeps the script's loop finite (guess).
+                return int(1i32)
+            }
+            return int(if op == 0u32 { a + b } else if op == 1u32 { a - b } else if op == 2u32 { a * b } else { a / b })
+        }
+        return float(scalar(op, number(x), number(y)))
+    }
+    if x.kind == PAIR && y.kind == PAIR && op < 2u32 {
+        return pair(scalar(op, pair_x(x), pair_x(y)), scalar(op, pair_y(x), pair_y(y)))
+    }
+    if op == 2u32 && is_number(x) && y.kind == PAIR {
+        return pair(number(x) * pair_x(y), number(x) * pair_y(y))
+    }
+    if op == 2u32 && x.kind == PAIR && is_number(y) {
+        return pair(pair_x(x) * number(y), pair_y(x) * number(y))
+    }
+    fail_with(mut vm, ERR_TYPE, 0u32)
+    Value {}
+}
+
+fn scalar(op: u32, a: f32, b: f32) -> f32 {
+    if op == 0u32 { a + b } else if op == 1u32 { a - b } else if op == 2u32 { a * b } else { a / b }
+}
+
+// --- engine commands ----------------------------------------------------
+
+/// CFuncs::ScriptGetSongTimeMs 0x260b28
+fn get_song_time_ms(mut vm: Vm, t: u64, d: u64, base: u32) {
+    let i = arg_since(vm, base, K_TIME_OFFSET)
+    let offset = if i < vm.arg_count { number(vm.args[i.to_u64()].value) } else { 0.0f32 }
+    let time = vm.song_ms + offset
+    set_param(mut vm, t, d, K_TIME, float(time))
+}
+
+/// CFuncs::ScriptExtendCrc 0x259320: `ExtendCrc name 'text' out = param`
+fn extend_crc_command(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let a = anon_since(vm, base, 0u32)
+    let b = anon_since(vm, base, 1u32)
+    let o = arg_since(vm, base, K_OUT)
+    if a == vm.arg_count || b == vm.arg_count || o == vm.arg_count {
+        fail_with(mut vm, ERR_TYPE, K_OUT)
+        return
+    }
+    let key = vm.args[a.to_u64()].value
+    let text = vm.args[b.to_u64()].value
+    let out = vm.args[o.to_u64()].value
+    if key.kind != NAME || text.kind != STRING || out.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, K_OUT)
+        return
+    }
+    let at = vm.layout.strings + text.a.to_u64()
+    let sum = extend_crc(key.a, blob[at..at + text.b.to_u64()])
+    set_param(mut vm, t, d, out.a, name(sum))
+}
+
+/// CFuncs::ScriptGotParam 0x258a00: only parameters with that name count.
+fn got_param(mut vm: Vm, t: u64, d: u64, base: u32) {
+    let i = anon_since(vm, base, 0u32)
+    if i == vm.arg_count || vm.args[i.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return
+    }
+    let key = vm.args[i.to_u64()].value.a
+    let found = false
+    for p in 0u32..vm.threads[t].frames[d].count {
+        if vm.threads[t].frames[d].params[p.to_u64()].key == key { found = true }
+    }
+    vm.threads[t].flag = found
+}
+
+/// CFuncs::ScriptWait 0x256a20. A time is in ms unless a flag says otherwise;
+/// `gameframes` counts updates instead.
+fn wait(mut vm: Vm, t: u64, base: u32) {
+    let i = anon_since(vm, base, 0u32)
+    if i == vm.arg_count || !is_number(vm.args[i.to_u64()].value) {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return
+    }
+    let v = number(vm.args[i.to_u64()].value)
+    // Slow motion is not ported, so `ignoreslomo` changes nothing; any other
+    // flag is refused.
+    for k in base..vm.arg_count {
+        let f = vm.args[k.to_u64()]
+        if k == i { continue }
+        let known = f.key == 0u32 && f.value.kind == NAME && (f.value.a == K_SECONDS || f.value.a == K_SECOND ||
+            f.value.a == K_GAMEFRAME || f.value.a == K_GAMEFRAMES || f.value.a == K_GAME || f.value.a == K_FRAME ||
+            f.value.a == K_FRAMES || f.value.a == K_IGNORESLOMO)
+        if !known {
+            fail_with(mut vm, ERR_UNSUPPORTED, f.value.a)
+            return
+        }
+    }
+    let w = vm.threads[t].wait
+    if flag_since(vm, base, K_SECONDS) || flag_since(vm, base, K_SECOND) {
+        wait_ms(mut w, v * 1000.0)
+    } else if flag_since(vm, base, K_GAMEFRAME) || flag_since(vm, base, K_GAMEFRAMES) || flag_since(vm, base, K_GAME) {
+        wait_updates(mut w, if v > 0.0 { v.to_u32() } else { 0u32 })
+    } else if flag_since(vm, base, K_FRAME) || flag_since(vm, base, K_FRAMES) {
+        wait_ms(mut w, v * 16.666666)
+    } else {
+        wait_ms(mut w, v)
+    }
+    vm.threads[t].wait = w
+}
+
+/// Script::CScript::WaitTime 0x28c580: whole milliseconds, kept in seconds.
+fn wait_ms(mut w: Wait, ms: f32) {
+    w.kind = WAIT_TIME
+    w.remaining = ms.to_i32().to_f32() * 0.001
+    w.seen = false
+}
+
+/// Script::CWait::SetCounter 0x288d18
+fn wait_updates(mut w: Wait, n: u32) {
+    w.kind = WAIT_COUNT
+    w.ticks = n
+}
+
+/// Script::CWait::process_counter 0x2897b0 and process_timer 0x289820. Both
+/// let the script go on only at an update that finds nothing left, so one game
+/// frame is two updates.
+fn process_wait(mut w: Wait, dt: f32) {
+    if w.kind == WAIT_COUNT {
+        if w.ticks != 0u32 { w.ticks -= 1u32 } else { w.kind = WAIT_NONE }
+    } else if w.kind == WAIT_TIME {
+        if w.remaining < dt {
+            if w.seen { w.kind = WAIT_NONE } else { w.remaining = 0.0 }
+        } else {
+            w.remaining -= dt
+        }
+        w.seen = true
+    }
+}
+
+/// Stop waiting handler threads bound to `id` or a descendant, as destroying
+/// a screen element cancels the scripts attached to it (the calibration
+/// focus handler waits a frame after the menu is destroyed).
+fn kill_bound_threads(mut vm: Vm, id: u32, keep_t: u64) {
+    for k in 0u32..MAX_THREADS {
+        if k.to_u64() == keep_t { continue }
+        let ti = k.to_u64()
+        if !vm.threads[ti].active || vm.threads[ti].wait.kind == WAIT_NONE { continue }
+        let oid = vm.threads[ti].object_id
+        if oid == 0u32 { continue }
+        let cur = oid
+        let depth = 0u32
+        while cur != 0u32 && depth < 8u32 {
+            if cur == id {
+                vm.threads[ti].active = false
+                vm.threads[ti].depth = 0u32
+                vm.threads[ti].wait = Wait {}
+                break
+            }
+            let ei = element_index(vm, cur)
+            if ei == vm.screen.count { break }
+            cur = vm.screen.elements[ei.to_u64()].parent
+            depth += 1u32
+        }
+    }
+}
+
+/// Run one engine command with the arguments since the last mark. The ids are
+/// tools/build_qb.py's.
+fn command(mut vm: Vm, blob: [u8], t: u64, id: u32) {
+    let d = (vm.threads[t].depth - 1u32).to_u64()
+    let base = unmark(mut vm)
+    vm.threads[t].flag = true
+    if id == 0u32 {
+        get_song_time_ms(mut vm, t, d, base)
+    } else if id == 1u32 {
+        extend_crc_command(mut vm, blob, t, d, base)
+    } else if id == 2u32 {
+        // Front::ScriptScreenElementExists 0x1478a8
+        let found = id_element(mut vm, blob, base) != vm.screen.count
+        vm.threads[t].flag = found
+    } else if id == 3u32 {
+        // Front::ScriptDoScreenElementMorph 0x147450
+        // The original does not check that there is one (0x147450), and
+        // reset_hud_text morphs elements that one player does not have.
+        let e = id_element(mut vm, blob, base)
+        if e == vm.screen.count {
+            vm.missed_morphs += 1u32
+        } else {
+            set_morph(mut vm, blob, e, base, true)
+        }
+    } else if id == 4u32 {
+        let w = vm.threads[t].wait
+        wait_updates(mut w, 1u32)
+        vm.threads[t].wait = w
+    } else if id == 5u32 {
+        wait(mut vm, t, base)
+    } else if id == 6u32 {
+        got_param(mut vm, t, d, base)
+    } else if id == 7u32 {
+        let made = create_element(mut vm, blob, base)
+        if made != 0u32 { set_param(mut vm, t, d, K_ID, name(made)) }
+    } else if id == 8u32 {
+        // Front::ScriptDestroyScreenElement 0x1470a8
+        let e = id_element(mut vm, blob, base)
+        if e == vm.screen.count {
+            vm.threads[t].flag = false
+        } else {
+            let target = vm.screen.elements[e.to_u64()].id
+            if !flag_since(vm, base, K_PRESERVE_PARENT) && !flag_since(vm, base, K_DONT_RECURSE) {
+                kill_bound_threads(mut vm, target, t)
+            }
+            destroy_element(mut vm, target, !flag_since(vm, base, K_DONT_RECURSE),
+                flag_since(vm, base, K_PRESERVE_PARENT))
+        }
+    } else if id == 9u32 {
+        // Front::ScriptSetScreenElementProps 0x1473a8
+        let e = id_element(mut vm, blob, base)
+        if e == vm.screen.count {
+            fail_with(mut vm, ERR_NO_ELEMENT, 0u32)
+        } else {
+            set_properties(mut vm, blob, e, base, false)
+        }
+    } else if id == 10u32 {
+        change(mut vm, blob, base)
+    } else if id == 11u32 {
+        get_array_size(mut vm, t, d, base)
+    } else if id == 12u32 {
+        // CFuncs::ScriptAddParams 0x257790
+        for i in base..vm.arg_count {
+            let f = vm.args[i.to_u64()]
+            set_param(mut vm, t, d, f.key, f.value)
+        }
+    } else if id == 13u32 {
+        structure_contains(mut vm, blob, t, base)
+    } else if id == 14u32 {
+        format_text(mut vm, blob, t, d, base)
+    } else if id == 15u32 {
+        // Front::ScriptGetScreenElementDims 0x1475e0
+        let e = id_element(mut vm, blob, base)
+        if e == vm.screen.count {
+            fail_with(mut vm, ERR_NO_ELEMENT, 0u32)
+        } else {
+            let (w, h) = scaled_dims(vm, e)
+            set_param(mut vm, t, d, K_WIDTH, int(w))
+            set_param(mut vm, t, d, K_HEIGHT, int(h))
+        }
+    } else if id == 20u32 {
+        // Front::ScriptGetScreenElementProps 0x1478f8: pos and the properties
+        // the store's rotate_element_360 and menu scripts read.
+        get_screen_element_props(mut vm, blob, t, d, base)
+    } else if id >= 16u32 && id < 25u32 {
+        if !hud_command(mut vm, blob, t, id - 16u32, base) {
+            fail_with(mut vm, ERR_BLOB, id)
+        }
+    } else if id == 25u32 {
+        get_global_tags(mut vm, blob, t, d, base)
+    } else if id == 26u32 {
+        set_global_tags(mut vm, blob, base)
+    } else if id == 27u32 {
+        // Game::ScriptSetMenuAutoRepeatTimes 0x1c7838
+        set_menu_auto_repeat(mut vm, base)
+    } else if id == 28u32 {
+        // CFuncs::ScriptIsPS2 0x262d20: true on the PS2 build.
+        vm.threads[t].flag = true
+    } else if id == 29u32 || id == 30u32 {
+        // CFuncs::ScriptIsPS3 0x262d58, ScriptIsXENON 0x262d90
+        vm.threads[t].flag = false
+    } else if id == 31u32 {
+        set_sound_buss_params(mut vm, blob, base)
+    } else if id == 32u32 || id == 33u32 {
+        // CFuncs::ScriptSoundBussLock / UnLock 0x2534e0: return 0, no effect.
+        vm.threads[t].flag = false
+    } else if id == 34u32 {
+        set_menu_music_volume(mut vm, base)
+    } else if id == 35u32 {
+        // c_UnPauseGame / CFuncs::ScriptUnPauseGame 0x2a3340
+        vm.paused = false
+    } else if id == 36u32 {
+        set_spawn_instance_limits(mut vm, t, base)
+    } else if id == 37u32 {
+        run_script_on_screen_element(mut vm, blob, base)
+    } else if id == 38u32 {
+        launch_event_command(mut vm, blob, t, base)
+    } else if id == 39u32 {
+        vm.atom_count = 0u32
+    } else if id == 40u32 {
+        register_atoms(mut vm, base)
+    } else if id == 41u32 {
+        set_sound_params(mut vm, blob, base)
+    } else if id == 42u32 {
+        // `gettags` on the script's bound object (CScript::run_member_function
+        // 0x28ae10 with the object set by pass_event / SetObject 0x289ee0).
+        let oid = vm.threads[t].object_id
+        if oid != 0u32 && element_exists(vm, oid) {
+            copy_tags(mut vm, t, oid)
+        }
+    } else if id == 43u32 {
+        // Front::ScriptGetScreenElementPosition 0x1476b8
+        get_screen_element_position(mut vm, blob, t, d, base)
+    } else if id == 44u32 {
+        // Front::ScriptSetScreenElementLock 0x1474c8 -> SetChildLockState
+        let e = id_element(mut vm, blob, base)
+        if e == vm.screen.count {
+            fail_with(mut vm, ERR_NO_ELEMENT, 0u32)
+        } else {
+            vm.screen.elements[e.to_u64()].child_lock = !flag_since(vm, base, qbkey("off"))
+        }
+    } else if id == 45u32 {
+        // CFuncs::ScriptGetLanguage 0x24a648: the build is English.
+        set_param(mut vm, t, d, qbkey("language"), name(qbkey("language_english")))
+    } else if id == 46u32 {
+        // CFuncs::ScriptSetStereoSound 0x254be0 -> BCSND::SetStereoSound:
+        // state only, no sound output.
+        let a = anon_since(vm, base, 0u32)
+        if a < vm.arg_count && is_number(vm.args[a.to_u64()].value) {
+            vm.stereo_sound = number(vm.args[a.to_u64()].value) != 0.0
+        } else {
+            vm.threads[t].flag = false
+        }
+    } else if id == 47u32 {
+        // CFuncs::ScriptSetScreen 0x250830: aspect/angle/letterbox/widescreen
+        // are recorded; the port has no video mode to apply them to.
+        for i in base..vm.arg_count {
+            let f = vm.args[i.to_u64()]
+            if f.key == qbkey("aspect") && is_number(f.value) {
+                vm.screen_aspect = number(f.value)
+            } else if f.key == qbkey("angle") && is_number(f.value) {
+                vm.screen_angle = number(f.value)
+            } else if f.key == qbkey("letterbox") && is_number(f.value) {
+                vm.screen_letterbox = number(f.value) != 0.0
+            } else if f.key == qbkey("hardware_letterbox") && is_number(f.value) {
+                vm.screen_hardware_letterbox = number(f.value) != 0.0
+            } else if f.key == qbkey("widescreen") && is_number(f.value) {
+                vm.screen_widescreen = number(f.value) != 0.0
+            }
+        }
+    } else if id == 48u32 {
+        // CFuncs::ScriptSetProgressive 0x24ec30 -> Config::SetProgressive
+        let o = arg_since(vm, base, qbkey("on"))
+        let on = if o < vm.arg_count && is_number(vm.args[o.to_u64()].value) { number(vm.args[o.to_u64()].value) != 0.0 } else { false }
+        vm.progressive = on
+    } else if id == 49u32 {
+        // GuitarFuncs::ScriptIsGuitarController 0x2af530 -> guitar_controller
+        // 0x2af508: controller indexes 2 and up are the original's guitar
+        // handlers. A host that recognises a guitar-mapped pad (controller
+        // name/id says Guitar) also sets INPUT_GUITAR on controller 0/1.
+        let c = arg_since(vm, base, qbkey("controller"))
+        let n = if c < vm.arg_count && is_number(vm.args[c.to_u64()].value) { number(vm.args[c.to_u64()].value).to_i32() } else { -1i32 }
+        vm.threads[t].flag = is_guitar_controller(vm, n)
+    } else if id == 50u32 {
+        // CFuncs::ScriptIsPal 0x2617c8: SLES_549.62 is the PAL PS2 disc.
+        vm.threads[t].flag = true
+    } else if id >= 51u32 && id < 134u32 {
+        store_command(mut vm, blob, t, d, base, id - 51u32)
+    } else if id == 134u32 {
+        // CFuncs::ScriptStringToCharArray 0x25a5a8
+        string_to_char_array(mut vm, blob, t, d, base)
+    } else if id == 135u32 {
+        // CFuncs::ScriptLoadSound 0x254388: no SFX bank here, a no-op success.
+    } else if id == 136u32 {
+        // CFuncs::ScriptGetTrueStartTime 0x2609e0: Tmr::GetTime 0x11ef10 in
+        // `starttime`. The port's game clock (ms since init) stands for it.
+        set_param(mut vm, t, d, qbkey("starttime"), int(vm.game_ms.cast_signed()))
+    } else if id == 137u32 {
+        // CFuncs::ScriptStringRemoveTrailingWhitespace 0x25bb78: strips
+        // trailing 0x20 spaces (only that byte; 0x25bb44) of `string` into
+        // `new_string`; false if `string` is not a string.
+        string_remove_trailing_whitespace(mut vm, blob, t, d, base)
+    } else if id == 138u32 {
+        // CFuncs::ScriptCastToInteger 0x256c78: truncate the named local
+        // (given as a bare name argument) towards zero in place.
+        cast_to_integer(mut vm, t, d, base)
+    } else if id == 139u32 {
+        // CFuncs::ScriptGetLocalSystemTime 0x260bd0.
+        get_local_system_time(mut vm, t, d)
+    } else if id == 140u32 {
+        // NetSessionFunc: network session dispatch; the port has no network.
+        let fi = arg_since(vm, base, qbkey("func"))
+        if fi < vm.arg_count && vm.args[fi.to_u64()].value.kind == NAME {
+            vm.last_net_func = vm.args[fi.to_u64()].value.a
+        }
+    } else if id == 141u32 {
+        // CFuncs::ScriptPrintScriptInfo 0x259800: returns true (debug print
+        // in the original; the port has no script log).
+        vm.threads[t].flag = true
+    } else if id >= 142u32 && id <= 150u32 {
+        // GetHeldPattern, GuitarGetAnalogueInfo, ControllerMake, KeyOffAllSfx,
+        // obj_getid, SetActiveCamera, HACK_get/set, MenuMusicUniqueId.
+        let cid = if id <= 144u32 { id - 142u32 } else { id - 141u32 }
+        calib_command(mut vm, blob, t, d, base, cid)
+    } else if id >= 151u32 && id <= 187u32 {
+        movie_command(mut vm, blob, t, d, base, id - 151u32)
+    } else if id >= 188u32 && id <= 221u32 {
+        career_command(mut vm, blob, t, d, base, id - 188u32)
+    } else {
+        fail_with(mut vm, ERR_BLOB, id)
+    }
+    vm.arg_count = base
+}
+
+/// `obj:method`, the ones of Front::CScreenElement::CallMemberFunction
+/// 0x13b608 that are ported: SetProps, DoMorph and Die, and SetTags of
+/// Obj::CObject (0x1cf888).
+fn member_call(mut vm: Vm, blob: [u8], t: u64, named: u32) {
+    let base = unmark(mut vm)
+    let method = named
+    if method == 0u32 { method = pop(mut vm, t).a }
+    let obj = pop(mut vm, t)
+    let e = if obj.kind == NAME { element_index(vm, obj.a) } else { vm.screen.count }
+    vm.threads[t].flag = true
+    if e != vm.screen.count && method == qbkey("obj_spawnscriptnow") {
+        // Obj::CObject::CallMemberFunction: run a script bound to this element.
+        let a = anon_since(vm, base, 0u32)
+        if a < vm.arg_count && vm.args[a.to_u64()].value.kind == NAME {
+            let params = Value {}
+            let pi = arg_since(vm, base, K_PARAMS)
+            if pi < vm.arg_count && vm.args[pi.to_u64()].value.kind == STRUCT { params = vm.args[pi.to_u64()].value }
+            let _ = start_script_object(mut vm, blob, vm.args[a.to_u64()].value.a, params, 0u32, obj.a)
+        }
+        vm.arg_count = base
+        return
+    }
+    if scene_member_call(mut vm, t, (vm.threads[t].depth - 1u32).to_u64(), obj, base, method) {
+        vm.arg_count = base
+        return
+    }
+    let known = method == K_SETPROPS || method == K_DOMORPH || method == K_DIE || method == K_SETTAGS ||
+        method == K_GETTAGS || method == K_GETSINGLETAG || method == qbkey("getparentid") ||
+        method == qbkey("removetags") || method == qbkey("getprops")
+    if !known {
+        fail_with(mut vm, ERR_UNSUPPORTED, method)
+    } else if e == vm.screen.count {
+        fail_with(mut vm, ERR_NO_ELEMENT, obj.a)
+    } else if method == K_SETTAGS {
+        set_tags(mut vm, e, base)
+    } else if method == K_SETPROPS {
+        set_properties(mut vm, blob, e, base, false)
+    } else if method == K_DOMORPH {
+        set_morph(mut vm, blob, e, base, true)
+        if !morph_complete(vm, obj.a) {
+            vm.threads[t].wait.kind = WAIT_MORPH
+            vm.threads[t].wait.id = obj.a
+        }
+    } else if method == K_GETTAGS {
+        // Obj::CObject::MembFunc_GetTags 0x1cf778: tags become parameters.
+        copy_tags(mut vm, t, obj.a)
+    } else if method == qbkey("getprops") {
+        // Obj::CObject::MembFunc_GetProps: the element's current properties as
+        // parameters (pos, rot_angle, alpha, scale; dims as GetScreenElementDims).
+        let d = (vm.threads[t].depth - 1u32).to_u64()
+        let el = vm.screen.elements[e.to_u64()]
+        set_param(mut vm, t, d, K_POS, pair(el.current.x, el.current.y))
+        set_param(mut vm, t, d, K_ROT_ANGLE, float(el.current.rot / 0.0174533f32))
+        set_param(mut vm, t, d, K_ALPHA, float(el.current.alpha))
+        set_param(mut vm, t, d, K_SCALE, pair(el.current.sx, el.current.sy))
+        let (w, h) = scaled_dims(vm, e)
+        set_param(mut vm, t, d, K_WIDTH, int(w))
+        set_param(mut vm, t, d, K_HEIGHT, int(h))
+    } else if method == qbkey("getparentid") {
+        // Obj::CObject::MembFunc_GetParentID: the parent element id as `parent_id`.
+        let d = (vm.threads[t].depth - 1u32).to_u64()
+        set_param(mut vm, t, d, qbkey("parent_id"), name(vm.screen.elements[e.to_u64()].parent))
+    } else if method == qbkey("removetags") {
+        // Obj::CObject::MembFunc_RemoveTags: remove the named tags (the
+        // argument can be a single name or an array of names).
+        for a in base..vm.arg_count {
+            let v = vm.args[a.to_u64()].value
+            let n = if v.kind == ARRAY { v.b } else { 1u32 }
+            for j in 0u32..n {
+                let key = if v.kind == ARRAY {
+                    let iv = item(vm, blob, v.a + j).value
+                    if iv.kind == NAME { iv.a } else { 0u32 }
+                } else if v.kind == NAME { v.a } else { 0u32 }
+                if key == 0u32 { continue }
+                remove_tag(mut vm, e, key)
+            }
+        }
+    } else if method == K_GETSINGLETAG {
+        // Obj::CObject::MembFunc_GetSingleTag 0x1cf818.
+        let a = anon_since(vm, base, 0u32)
+        if a == vm.arg_count || vm.args[a.to_u64()].value.kind != NAME {
+            fail_with(mut vm, ERR_TYPE, 0u32)
+        } else {
+            let k = vm.args[a.to_u64()].value.a
+            let d = (vm.threads[t].depth - 1u32).to_u64()
+            let v = tag(vm, obj.a, k)
+            if v.kind == NONE && k == K_ID { set_param(mut vm, t, d, k, name(obj.a)) }
+            else { set_param(mut vm, t, d, k, v) }
+        }
+    } else {
+        kill_bound_threads(mut vm, obj.a, t)
+        destroy_element(mut vm, obj.a, true, false)
+    }
+    vm.arg_count = base
+}
+
+/// CFuncs::ScriptChangeSymbolValue 0x24beb8: `change name = value` writes
+/// globals, and `change structurename = s field = value` writes a field of the
+/// global struct `s`.
+fn change(mut vm: Vm, blob: [u8], base: u32) {
+    let has_struct = false
+    let structure = 0u32
+    let gn = arg_since(vm, base, K_GLOBALNAME)
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == K_STRUCTURENAME {
+            if f.value.kind != NAME { fail_with(mut vm, ERR_TYPE, K_STRUCTURENAME) }
+            has_struct = true
+            structure = f.value.a
+        }
+    }
+    if gn < vm.arg_count {
+        // ScriptChangeSymbolValue 0x24beb8: change globalname = <name> newvalue = <value>.
+        // The original can create a new symbol; here the blob must already
+        // hold the global (build_qb EXTRA_GLOBALS names the cheat flags).
+        // The combined structurename + globalname form stays refused as before.
+        let namev = vm.args[gn.to_u64()].value
+        let nv = arg_since(vm, base, K_NEWVALUE)
+        if namev.kind != NAME {
+            fail_with(mut vm, ERR_TYPE, K_GLOBALNAME)
+            return
+        }
+        if nv == vm.arg_count {
+            fail_with(mut vm, ERR_TYPE, K_NEWVALUE)
+            return
+        }
+        let val = deref(mut vm, vm.args[nv.to_u64()].value)
+        if !set_global(mut vm, namev.a, val) { fail_with(mut vm, ERR_NO_GLOBAL, namev.a) }
+        return
+    }
+    if has_struct {
+        let field_key = 0u32
+        let field_value = Value {}
+        for i in base..vm.arg_count {
+            let f = vm.args[i.to_u64()]
+            if f.key != K_STRUCTURENAME && f.key != 0u32 {
+                field_key = f.key
+                field_value = f.value
+                break
+            }
+        }
+        if field_key == 0u32 {
+            fail_with(mut vm, ERR_TYPE, K_STRUCTURENAME)
+        } else if global_index(vm, structure) == vm.global_count {
+            fail_with(mut vm, ERR_NO_GLOBAL, structure)
+        } else if !set_global_member(mut vm, blob, structure, field_key, field_value) {
+            fail_with(mut vm, ERR_NO_FIELD, field_key)
+        }
+        return
+    }
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == 0u32 {
+            fail_with(mut vm, ERR_UNSUPPORTED, 0u32)
+        } else if !set_global(mut vm, f.key, f.value) {
+            fail_with(mut vm, ERR_NO_GLOBAL, f.key)
+        }
+    }
+}
+
+/// CFuncs::ScriptGetArraySize 0x2572a0: `array_size` of an array or of the
+/// global array named.
+fn get_array_size(mut vm: Vm, t: u64, d: u64, base: u32) {
+    let i = anon_since(vm, base, 0u32)
+    let v = if i < vm.arg_count { vm.args[i.to_u64()].value } else { Value {} }
+    if v.kind == NAME {
+        // CFuncs::sGetLocalArrayParam 0x256918: a bare name in `{name}` names
+        // a local array parameter (create_cheat_guitar_strum's pattern_array);
+        // otherwise it is a global array name.
+        let found = false
+        for p in 0u32..vm.threads[t].frames[d].count {
+            if vm.threads[t].frames[d].params[p.to_u64()].key == v.a {
+                v = deref(mut vm, vm.threads[t].frames[d].params[p.to_u64()].value)
+                if v.kind == NAME { v = global(mut vm, v.a) }
+                found = true
+                break
+            }
+        }
+        if !found { v = global(mut vm, v.a) }
+    }
+    if v.kind != ARRAY {
+        fail_with(mut vm, ERR_TYPE, K_ARRAY_SIZE)
+        return
+    }
+    set_param(mut vm, t, d, K_ARRAY_SIZE, int(v.b.cast_signed()))
+}
+
+/// CFuncs::ScriptStructureContains 0x259848: does `structure` have a member or
+/// a flag of this name?
+fn structure_contains(mut vm: Vm, blob: [u8], t: u64, base: u32) {
+    let i = arg_since(vm, base, K_STRUCTURE)
+    let n = arg_since(vm, base, K_NAME)
+    if n == vm.arg_count { n = anon_since(vm, base, 0u32) }
+    let found = false
+    if i < vm.arg_count && n < vm.arg_count && vm.args[n.to_u64()].value.kind == NAME {
+        let s = vm.args[i.to_u64()].value
+        if s.kind == NAME {
+            // A bare name in `structure = <name>` can name a local parameter
+            // (menu_guitar_battle_help's `structure = boss_structure`), else
+            // it is a global checksum (the options/store scripts).
+            let d = (vm.threads[t].depth - 1u32).to_u64()
+            let local = false
+            for p in 0u32..vm.threads[t].frames[d].count {
+                if vm.threads[t].frames[d].params[p.to_u64()].key == s.a {
+                    s = deref(mut vm, vm.threads[t].frames[d].params[p.to_u64()].value)
+                    local = true
+                    break
+                }
+            }
+            if !local { s = global(mut vm, s.a) }
+        }
+        let key = vm.args[n.to_u64()].value.a
+        let (has, _v) = field_of(vm, blob, s, key)
+        found = has || has_item(vm, blob, s, key)
+    }
+    vm.threads[t].flag = found
+}
+
+/// How many bytes a string-like value has, and one of its bytes.
+fn text_value_len(vm: Vm, v: Value) -> u32 {
+    if v.kind == STRING || v.kind == WSTRING || v.kind == RSTRING { v.b } else { 0u32 }
+}
+
+/// Store a run-time string in the next RSTRING slot (slot = index into
+/// rstr_buf, length = bytes). Returns its Value.
+pub fn alloc_rstring(mut vm: Vm, bytes: [u8], n: u32) -> Value {
+    let m = if n > RSTRING_SLOT { RSTRING_SLOT } else { n }
+    if vm.rstr_count >= RSTRING_SLOTS { fail_with(mut vm, ERR_FULL, 0u32); return Value {} }
+    let slot = vm.rstr_count
+    let p = 0u32
+    for i in 0u32..m {
+        let c = if i < bytes.len().to_u32() { bytes[i.to_u64()] } else { 0u8 }
+        p = rstr_put(mut vm, slot, p, c)
+    }
+    if vm.error != OK { return Value {} }
+    let (s, l) = rstr_commit(mut vm, p)
+    Value { kind: RSTRING, a: s, b: l }
+}
+
+fn text_value_byte(vm: Vm, blob: [u8], v: Value, i: u32) -> u8 {
+    if v.kind == WSTRING {
+        return blob[vm.layout.strings + v.a.to_u64() + i.to_u64() * 2u64]
+    }
+    string_byte(vm, blob, v, i)
+}
+
+fn format_arg(vm: Vm, base: u32, c: u8) -> u32 {
+    arg_since(vm, base, qbkey_one(c))
+}
+
+/// QbKey of a one-character string (the `%d`, `%p`, ... parameter names).
+pub fn qbkey_one(c: u8) -> u32 {
+    extend_crc(0xffffffffu32, [c])
+}
+
+fn format_arg_ok(v: Value) -> bool {
+    v.kind == INT || v.kind == STRING || v.kind == WSTRING || v.kind == RSTRING
+}
+
+fn int_text(mut out: [u8; 32], v: i32, commas: bool) -> u32 {
+    let digits: [u8; 16] = [0u8; 16]
+    let dl = 0u32
+    let neg = v < 0i32
+    let x = if neg { -v } else { v }
+    if x == 0i32 { digits[15u64] = '0'; dl = 1u32 }
+    else {
+        while x > 0i32 && dl < 15u32 {
+            digits[(15u32 - dl).to_u64()] = (48i32 + (x % 10i32)).to_u8()
+            x = x / 10i32
+            dl += 1u32
+        }
+    }
+    if neg && dl < 15u32 { digits[(15u32 - dl).to_u64()] = '-'; dl += 1u32 }
+    let n = 0u32
+    for k in 0u32..dl {
+        let ch = digits[(16u32 - dl + k).to_u64()]
+        if commas && ch >= '0' && ch <= '9' && k > 0u32 && ((dl - k) % 3u32) == 0u32 {
+            out[n.to_u64()] = ','
+            n += 1u32
+        }
+        out[n.to_u64()] = ch
+        n += 1u32
+    }
+    n
+}
+
+/// CFuncs::ScriptGetRandomValue 0x257ca8: writes a random int in a..b
+/// inclusive when the `integer` flag is given (`Mth::Rnd` 0x10c050), otherwise
+/// a float a..b with `resolution` steps (default 1000). The result is stored
+/// in the parameter named by `name`.
+fn get_random_value(mut vm: Vm, t: u64, d: u64, base: u32) {
+    let ni = arg_since(vm, base, qbkey("name"))
+    if ni == vm.arg_count || vm.args[ni.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, qbkey("name"))
+        return
+    }
+    let out = vm.args[ni.to_u64()].value.a
+    let ai = arg_since(vm, base, qbkey("a"))
+    let bi = arg_since(vm, base, qbkey("b"))
+    if flag_since(vm, base, qbkey("integer")) {
+        let a = if ai < vm.arg_count && is_number(vm.args[ai.to_u64()].value) {
+            number(vm.args[ai.to_u64()].value).to_i32()
+        } else { 0i32 }
+        let b = if bi < vm.arg_count && is_number(vm.args[bi.to_u64()].value) {
+            number(vm.args[bi.to_u64()].value).to_i32()
+        } else { 0i32 }
+        let lo = if b < a { b } else { a }
+        let hi = if b < a { a } else { b }
+        let r = rnd(mut vm, false, (hi - lo + 1i32).to_u32())
+        set_param(mut vm, t, d, out, int(lo + r.to_i32()))
+        return
+    }
+    let ri = arg_since(vm, base, qbkey("resolution"))
+    let res = if ri < vm.arg_count && is_number(vm.args[ri.to_u64()].value) {
+        number(vm.args[ri.to_u64()].value).to_i32()
+    } else { 1000i32 }
+    let a = if ai < vm.arg_count && is_number(vm.args[ai.to_u64()].value) {
+        number(vm.args[ai.to_u64()].value)
+    } else { 0.0f32 }
+    let b = if bi < vm.arg_count && is_number(vm.args[bi.to_u64()].value) {
+        number(vm.args[bi.to_u64()].value)
+    } else { 0.0f32 }
+    let r = rnd(mut vm, false, res.to_u32())
+    let value = a + r.to_f32() * (b - a) / (res.to_f32() - 1.0)
+    set_param(mut vm, t, d, out, float(value))
+}
+
+/// CFuncs::sFormatText 0x258ef8 and ScriptFormatText 0x2592f8: format a
+/// template. `%x` names the argument whose QbKey is the QbKey of the one
+/// character x (so %s gets `s`, %T gets `t`), `\\%` is a literal %, `%%` is a
+/// literal %, depending on the value's type: int (with `usecommas`,
+/// `integer_width`), float (`decimalplaces`, default 3), string, run-time
+/// string, pair or vector. `textname` stores a run-time string; `checksumname`
+/// stores the CRC of the formatted text (and `addtostringlookup` is ignored,
+/// as the port has no checksum-to-string table).
+fn format_template(mut vm: Vm, blob: [u8], base: u32, text: Value, slot: u32, commas: bool, width: i32,
+    decimals: i32) -> u32 {
+    let at = vm.layout.strings + text.a.to_u64()
+    let n = text.b.to_u64()
+    let p = 0u32
+    let i = 0u64
+    while i < n && vm.error == OK {
+        let c = blob[at + i]
+        if c == '\\' && i + 1u64 < n && blob[at + i + 1u64] == '%' {
+            p = rstr_put(mut vm, slot, p, '%')
+            i += 2u64
+        } else if c == '%' && i + 1u64 < n {
+            let pc = blob[at + i + 1u64]
+            if pc == '%' {
+                p = rstr_put(mut vm, slot, p, '%')
+            } else {
+                let key = byte_key(pc)
+                let ai = arg_since(vm, base, key)
+                if ai == vm.arg_count {
+                    fail_with(mut vm, ERR_NO_PARAM, key)
+                } else {
+                    let v = deref(mut vm, vm.args[ai.to_u64()].value)
+                    // FormatText resolves a name component that names a global
+                    // to its value: detailed_stats formats `%d` with the local
+                    // checksum name of `left_column_num_elements`.
+                    let v = resolve_name(vm, v)
+                    p = put_component(mut vm, blob, slot, p, v, commas, width, decimals)
+                }
+            }
+            i += 2u64
+        } else {
+            p = rstr_put(mut vm, slot, p, c)
+            i += 1u64
+        }
+    }
+    p
+}
+
+fn format_text(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let textname = arg_since(vm, base, K_TEXTNAME)
+    let checksum = arg_since(vm, base, K_CHECKSUMNAME)
+    let f = anon_since(vm, base, 0u32)
+    if textname >= vm.arg_count && checksum >= vm.arg_count {
+        fail_with(mut vm, ERR_UNSUPPORTED, K_TEXTNAME)
+        return
+    }
+    if f == vm.arg_count || vm.args[f.to_u64()].value.kind != STRING {
+        fail_with(mut vm, ERR_UNSUPPORTED, K_TEXTNAME)
+        return
+    }
+    if vm.rstr_count >= RSTRING_SLOTS {
+        fail_with(mut vm, ERR_FULL, K_TEXTNAME)
+        return
+    }
+    let slot = vm.rstr_count
+    let commas = flag_since(vm, base, K_USECOMMAS)
+    let wi = arg_since(vm, base, K_INTEGER_WIDTH)
+    let width = if wi < vm.arg_count && is_number(vm.args[wi.to_u64()].value) {
+        number(vm.args[wi.to_u64()].value).to_i32()
+    } else { 0i32 }
+    let di = arg_since(vm, base, K_DECIMALPLACES)
+    let decimals = if di < vm.arg_count && is_number(vm.args[di.to_u64()].value) {
+        number(vm.args[di.to_u64()].value).to_i32()
+    } else { 3i32 }
+    let text = vm.args[f.to_u64()].value
+    let n = format_template(mut vm, blob, base, text, slot, commas, width, decimals)
+    if vm.error != OK { return }
+    if textname < vm.arg_count {
+        if vm.args[textname.to_u64()].value.kind != NAME {
+            fail_with(mut vm, ERR_UNSUPPORTED, K_TEXTNAME)
+            return
+        }
+        let out = vm.args[textname.to_u64()].value.a
+        let (s, l) = rstr_commit(mut vm, n)
+        set_param(mut vm, t, d, out, Value { kind: RSTRING, a: s, b: l })
+    } else {
+        if vm.args[checksum.to_u64()].value.kind != NAME {
+            fail_with(mut vm, ERR_UNSUPPORTED, K_CHECKSUMNAME)
+            return
+        }
+        let out = vm.args[checksum.to_u64()].value.a
+        let crc = 0xffffffffu32
+        let p = 0u32
+        while p < n && vm.error == OK {
+            crc = crc_byte(crc, vm.rstr_buf[(slot * RSTRING_SLOT + p).to_u64()])
+            p += 1u32
+        }
+        if vm.error == OK { set_param(mut vm, t, d, out, name(crc)) }
+    }
+}
+
+/// One byte of Crc::ExtendCRCWithString 0x1150d8 (lower case, slash as
+/// backslash).
+fn extend_crc_byte(c: u32, ch: u8) -> u32 {
+    let b = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else if ch == '/' { '\\' } else { ch }
+    let v = c ^ b.to_u32()
+    for _ in 0u32..8u32 { v = if v & 1u32 != 0u32 { (v >> 1u32) ^ 0xedb88320u32 } else { v >> 1u32 } }
+    v
+}
+
+/// CFuncs::ScriptGetUpperCaseString 0x259ac8: uppercase the first string
+/// argument (the script passes it unnamed) into `uppercasestring`.
+fn get_upper_case_string(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let (ok, src) = find_string_arg(vm, base)
+    if !ok {
+        fail_with(mut vm, ERR_TYPE, K_STRING)
+        return
+    }
+    if vm.rstr_count >= RSTRING_SLOTS {
+        fail_with(mut vm, ERR_FULL, K_UPPERCASESTRING)
+        return
+    }
+    let slot = vm.rstr_count
+    let p = 0u32
+    let i = 0u32
+    while i < src.b && vm.error == OK {
+        let c = string_byte(vm, blob, src, i)
+        if c >= 'a' && c <= 'z' { c -= 32u8 }
+        p = rstr_put(mut vm, slot, p, c)
+        i += 1u32
+    }
+    if vm.error != OK { return }
+    let (s, l) = rstr_commit(mut vm, p)
+    set_param(mut vm, t, d, K_UPPERCASESTRING, Value { kind: RSTRING, a: s, b: l })
+}
+
+/// CFuncs::ScriptStringToCharArray 0x25a5a8: one single-character string per
+/// byte of `string`, in the array `char_array`.
+fn string_to_char_array(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let (ok, src) = find_string_arg(vm, base)
+    if !ok {
+        fail_with(mut vm, ERR_TYPE, K_STRING)
+        return
+    }
+    let n = src.b
+    if n == 0u32 {
+        set_param(mut vm, t, d, K_CHAR_ARRAY, Value { kind: ARRAY, a: 0u32, b: 0u32 })
+        return
+    }
+    if !reserve(mut vm, n) { return }
+    let at = vm.heap_top
+    for i in 0u32..n {
+        if vm.rstr_count >= RSTRING_SLOTS {
+            fail_with(mut vm, ERR_FULL, K_CHAR_ARRAY)
+            return
+        }
+        let slot = vm.rstr_count
+        let p = rstr_put(mut vm, slot, 0u32, string_byte(vm, blob, src, i))
+        let (s, l) = rstr_commit(mut vm, p)
+        vm.heap[(at + i).to_u64()] = Field { key: 0u32, value: Value { kind: RSTRING, a: s, b: l } }
+    }
+    vm.heap_top = at + n
+    set_param(mut vm, t, d, K_CHAR_ARRAY, Value { kind: ARRAY, a: HEAP + at, b: n })
+}
+
+/// CFuncs::ScriptStringRemoveTrailingWhitespace 0x25bb78: strips trailing
+/// 0x20 spaces from `string` and stores the result in `new_string`.
+fn string_remove_trailing_whitespace(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let si = arg_since(vm, base, qbkey("string"))
+    if si == vm.arg_count || !is_text(vm.args[si.to_u64()].value) {
+        vm.threads[t].flag = false
+        return
+    }
+    let src = vm.args[si.to_u64()].value
+    let n = src.b
+    while n > 0u32 && string_byte(vm, blob, src, n - 1u32) == ' ' { n -= 1u32 }
+    let out: [u8; 128] = [0u8; 128]
+    let m = if n > RSTRING_SLOT { RSTRING_SLOT } else { n }
+    for i in 0u32..m { out[i.to_u64()] = string_byte(vm, blob, src, i) }
+    let v = alloc_rstring(mut vm, out[0u64..m.to_u64()], m)
+    if vm.error != OK { return }
+    set_param(mut vm, t, d, qbkey("new_string"), v)
+    vm.threads[t].flag = true
+}
+
+/// CFuncs::ScriptCastToInteger 0x256c78: truncate the float parameter named
+/// by a bare argument to an int (in place in the current frame).
+fn cast_to_integer(mut vm: Vm, t: u64, d: u64, base: u32) {
+    let a = anon_since(vm, base, 0u32)
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != NAME {
+        vm.threads[t].flag = false
+        return
+    }
+    let key = vm.args[a.to_u64()].value.a
+    let count = vm.threads[t].frames[d].count
+    for i in 0u32..count {
+        let f = vm.threads[t].frames[d].params[i.to_u64()]
+        if f.key != key { continue }
+        if f.value.kind == FLOAT {
+            let v = number(f.value)
+            vm.threads[t].frames[d].params[i.to_u64()].value =
+                Value { kind: INT, a: v.to_i32().cast_unsigned(), b: 0u32 }
+        } else if f.value.kind != INT {
+            vm.threads[t].flag = false
+            return
+        }
+        vm.threads[t].flag = true
+        return
+    }
+    vm.threads[t].flag = false
+}
+
+/// CFuncs::ScriptGetLocalSystemTime 0x260bd0: the local time as the struct
+/// `localsystemtime` { minute year second month dayofweek dayofmonth hour
+/// millisecond }. `month` is 0..11: the CFunc itself subtracts one from
+/// sGetLocalSystemTime's 1-based RTC month (0x260c38).
+///
+/// The game core has no host clock service (the hosts pass no wall time and
+/// the browser build has no clock), so this follows the disc's own no-clock
+/// fallback path (Nx::CEngine::sGetLocalSystemTime 0x1825c8: year 2050,
+/// Mth::Rnd 0x10c050 for the other fields). The fallback's raw day can be 0
+/// and its month would underflow after the CFunc's -1, so month stays 0..11
+/// and day is 1..28 here; dayofweek is left 0 (unused by the band-name
+/// script). This is a documented deviation.
+fn get_local_system_time(mut vm: Vm, t: u64, d: u64) {
+    let day = 1i32 + rnd(mut vm, false, 28u32).to_i32()
+    let month = rnd(mut vm, false, 12u32).to_i32()
+    let hour = rnd(mut vm, false, 24u32).to_i32()
+    let minute = rnd(mut vm, false, 60u32).to_i32()
+    let second = rnd(mut vm, false, 60u32).to_i32()
+    let milli = rnd(mut vm, false, 1000u32).to_i32()
+    if !reserve(mut vm, 8u32) { return }
+    let at = vm.heap_top
+    vm.heap[at.to_u64()] = Field { key: qbkey("minute"), value: int(minute) }
+    vm.heap[(at + 1u32).to_u64()] = Field { key: qbkey("year"), value: int(2050i32) }
+    vm.heap[(at + 2u32).to_u64()] = Field { key: qbkey("second"), value: int(second) }
+    vm.heap[(at + 3u32).to_u64()] = Field { key: qbkey("month"), value: int(month) }
+    vm.heap[(at + 4u32).to_u64()] = Field { key: qbkey("dayofweek"), value: int(0i32) }
+    vm.heap[(at + 5u32).to_u64()] = Field { key: qbkey("dayofmonth"), value: int(day) }
+    vm.heap[(at + 6u32).to_u64()] = Field { key: qbkey("hour"), value: int(hour) }
+    vm.heap[(at + 7u32).to_u64()] = Field { key: qbkey("millisecond"), value: int(milli) }
+    vm.heap_top = at + 8u32
+    set_param(mut vm, t, d, qbkey("localsystemtime"), Value { kind: STRUCT, a: HEAP + at, b: 8u32 })
+}
+
+/// A one-field `{ device_num = n }` struct for pad events (the original's
+/// pad event data names the controller; enter_band_name_change_character
+/// branches on it).
+pub fn device_data(mut vm: Vm, device_num: i32) -> Value {
+    if !reserve(mut vm, 1u32) { return Value {} }
+    let at = vm.heap_top
+    vm.heap[at.to_u64()] = Field { key: qbkey("device_num"), value: int(device_num) }
+    vm.heap_top = at + 1u32
+    Value { kind: STRUCT, a: HEAP + at, b: 1u32 }
+}
+
+/// Front::ScriptGetScreenElementPosition 0x1476b8: the element's position as
+/// `screenelementpos`. `absolute` uses the calculated screen position
+/// (GetAbsX/GetAbsY 0x139580/0x139588); `local` the local anchor; otherwise
+/// the local upper-left corner.
+fn get_screen_element_position(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let ei = id_element(mut vm, blob, base)
+    if ei == vm.screen.count {
+        fail_with(mut vm, ERR_NO_ELEMENT, 0u32)
+        return
+    }
+    let e = vm.screen.elements[ei.to_u64()]
+    let x = 0.0f32
+    let y = 0.0f32
+    if flag_since(vm, base, qbkey("absolute")) {
+        // GetAbsX/GetAbsY 0x139580/0x139588 read the summed upper-left.
+        let p = placed(vm, e.id)
+        x = p.ul_x
+        y = p.ul_y
+    } else if flag_since(vm, base, qbkey("local")) {
+        x = e.current.x
+        y = e.current.y
+    } else {
+        let c = std.f32.cos(e.current.rot)
+        let s = std.f32.sin(e.current.rot)
+        let hx = (e.just_x + 1.0) * 0.5 * e.dims_x * e.current.sx
+        let hy = (e.just_y + 1.0) * 0.5 * e.dims_y * e.current.sy
+        x = e.current.x - (hx * c - hy * s)
+        y = e.current.y - (hx * s + hy * c)
+    }
+    set_param(mut vm, t, d, qbkey("screenelementpos"), pair(x, y))
+}
+
+
+fn clear_tag_section(mut vm: Vm, section: u32) {
+    let w = 0u32
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section != section {
+            if w != i { vm.global_tags[w.to_u64()] = vm.global_tags[i.to_u64()] }
+            w += 1u32
+        }
+    }
+    vm.tag_count = w
+}
+
+fn put_global_tag(mut vm: Vm, section: u32, key: u32, v: Value) {
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == section && vm.global_tags[i.to_u64()].key == key {
+            vm.global_tags[i.to_u64()].value = v
+            return
+        }
+    }
+    if vm.tag_count == MAX_TAG_FIELDS { fail_with(mut vm, ERR_FULL, key); return }
+    vm.global_tags[vm.tag_count.to_u64()] = GlobalTag { section: section, key: key, value: v }
+    vm.tag_count += 1u32
+}
+
+/// GuitarFuncs::ScriptPushGlobalTags 0x2bd7b0: save the fields of tag section
+/// `name` on the stack named by `section` (a band checksum). The original
+/// keeps a pointer to the tag list and clones on restore; keeping copies of
+/// every field behaves the same for the band tag switches the scripts do.
+fn push_global_tags(mut vm: Vm, t: u64, base: u32) {
+    let a = anon_since(vm, base, 0u32)
+    let si = arg_since(vm, base, qbkey("section"))
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != NAME ||
+        si == vm.arg_count || vm.args[si.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, qbkey("section"))
+        return
+    }
+    let name = vm.args[a.to_u64()].value.a
+    let stack = vm.args[si.to_u64()].value.a
+    let saved = vm.pushed_count
+    for i in 0u32..vm.tag_count {
+        let tg = vm.global_tags[i.to_u64()]
+        if tg.section != name { continue }
+        if vm.pushed_count == MAX_PUSHED_TAGS { fail_with(mut vm, ERR_FULL, name); return }
+        vm.pushed_tags[vm.pushed_count.to_u64()] = PushedTag { stack: stack, section: name, key: tg.key, value: tg.value }
+        vm.pushed_count += 1u32
+    }
+    // A section with no fields needs no saved entry: its pop clears nothing.
+    if vm.pushed_count != saved {
+        if vm.pushed_count == MAX_PUSHED_TAGS { fail_with(mut vm, ERR_FULL, name); return }
+        vm.pushed_tags[vm.pushed_count.to_u64()] = PushedTag { stack: stack, section: name, key: 0u32, value: Value {} }
+        vm.pushed_count += 1u32
+    }
+    vm.threads[t].flag = true
+}
+
+/// GuitarFuncs::ScriptPopGlobalTags 0x2bd9e8: restore every section pushed
+/// under `section`, newest push first (an absent stack does nothing).
+fn pop_global_tags(mut vm: Vm, t: u64, base: u32) {
+    let si = arg_since(vm, base, qbkey("section"))
+    if si == vm.arg_count || vm.args[si.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, qbkey("section"))
+        return
+    }
+    let stack = vm.args[si.to_u64()].value.a
+    let i = vm.pushed_count
+    while i > 0u32 {
+        i -= 1u32
+        let pt = vm.pushed_tags[i.to_u64()]
+        if pt.stack != stack { continue }
+        if pt.key == 0u32 {
+            clear_tag_section(mut vm, pt.section)
+        } else {
+            put_global_tag(mut vm, pt.section, pt.key, pt.value)
+        }
+    }
+    let w = 0u32
+    for k in 0u32..vm.pushed_count {
+        if vm.pushed_tags[k.to_u64()].stack != stack {
+            if w != k { vm.pushed_tags[w.to_u64()] = vm.pushed_tags[k.to_u64()] }
+            w += 1u32
+        }
+    }
+    vm.pushed_count = w
+    vm.threads[t].flag = true
+}
+
+// --- global tags, menus and events ---------------------------------------
+
+/// Whether `params` of GetGlobalTags asks for the tag `key`: a single name,
+/// an array of names, or a struct `{ a b }` / `{ a = 1 }` of names.
+fn tag_param_wanted(mut vm: Vm, blob: [u8], base: u32, key: u32) -> bool {
+    let pi = arg_since(vm, base, K_PARAM)
+    if pi >= vm.arg_count { return true }
+    let v = vm.args[pi.to_u64()].value
+    if v.kind == NAME { return v.a == key }
+    if v.kind == ARRAY {
+        for i in 0u32..v.b {
+            let iv = deref(mut vm, item(vm, blob, v.a + i).value)
+            if iv.kind == NAME && iv.a == key { return true }
+        }
+        return false
+    }
+    if v.kind == STRUCT {
+        for i in 0u32..v.b {
+            let f = item(vm, blob, v.a + i)
+            if f.key == key { return true }
+            if f.key == 0u32 && f.value.kind == NAME && f.value.a == key { return true }
+        }
+        return false
+    }
+    return false
+}
+
+/// Which difficulty a `<song prefix>_<difficulty>` song-tag section names, or
+/// -1 when the section is not one of those. The original new save writes all
+/// four difficulties of every song's default top-score section (20 fields);
+/// keeping those sparse and synthesising the defaults on GetGlobalTags saves
+/// the fixed 2048-tag store for the fields that actually change.
+fn song_diff_section_index(section: u32) -> i32 {
+    for i in 0u32..gh3.songs.COUNT {
+        let b = qbkey(gh3.songs.name(i))
+        let e = crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(b, '_'), 'e'), 'a'), 's'), 'y')
+        if e == section { return 0i32 }
+        let m = crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(b, '_'), 'm'), 'e'), 'd'), 'i'), 'u'), 'm')
+        if m == section { return 1i32 }
+        let h = crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(b, '_'), 'h'), 'a'), 'r'), 'd')
+        if h == section { return 2i32 }
+        let x = crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(crc_byte(b, '_'), 'e'), 'x'), 'p'), 'e'), 'r'), 't')
+        if x == section { return 3i32 }
+    }
+    -1i32
+}
+
+fn put_tag_default(mut vm: Vm, blob: [u8], t: u64, d: u64, s: Value, key: u32) {
+    let (has, v) = field_of(vm, blob, s, key)
+    if has { set_param(mut vm, t, d, key, v) }
+}
+
+/// Put the new-save values of a song-difficulty tag section (the disc's
+/// `default_songtagswithdifficulty` plus `default_topscores_<difficulty>`)
+/// into the caller's parameters, unless a stored tag overrides them later.
+fn seed_song_tag_defaults(mut vm: Vm, blob: [u8], t: u64, d: u64, diff: u32) {
+    let s = global_value(vm, qbkey("default_songtagswithdifficulty"))
+    if s.kind == STRUCT {
+        put_tag_default(mut vm, blob, t, d, s, qbkey("name1"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("name2"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("name3"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("name4"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("name5"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("stars1"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("stars2"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("stars3"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("stars4"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("stars5"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("bestscore"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("beststars"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("achievement_gold_star"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("failedtimes"))
+        put_tag_default(mut vm, blob, t, d, s, qbkey("percent100"))
+    }
+    let base = diff * 5u32
+    set_param(mut vm, t, d, qbkey("score1"), int(gh3.campaign.DEFAULT_TOP_SCORES[base.to_u64()].to_i32()))
+    set_param(mut vm, t, d, qbkey("score2"), int(gh3.campaign.DEFAULT_TOP_SCORES[(base + 1u32).to_u64()].to_i32()))
+    set_param(mut vm, t, d, qbkey("score3"), int(gh3.campaign.DEFAULT_TOP_SCORES[(base + 2u32).to_u64()].to_i32()))
+    set_param(mut vm, t, d, qbkey("score4"), int(gh3.campaign.DEFAULT_TOP_SCORES[(base + 3u32).to_u64()].to_i32()))
+    set_param(mut vm, t, d, qbkey("score5"), int(gh3.campaign.DEFAULT_TOP_SCORES[(base + 4u32).to_u64()].to_i32()))
+}
+
+/// GuitarFuncs::ScriptGetGlobalTags 0x2bd620: `{section}` copies every field of
+/// the section into the caller's parameters; `params` names one field, an
+/// array of them, or a struct of them.
+fn get_global_tags(mut vm: Vm, blob: [u8], t: u64, d: u64, base: u32) {
+    let a = anon_since(vm, base, 0u32)
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return
+    }
+    let section = vm.args[a.to_u64()].value.a
+    let pi = arg_since(vm, base, K_PARAM)
+    if pi < vm.arg_count {
+        let pv = vm.args[pi.to_u64()].value
+        if pv.kind != NAME && pv.kind != ARRAY && pv.kind != STRUCT {
+            fail_with(mut vm, ERR_TYPE, K_PARAM)
+            return
+        }
+    }
+    let found = false
+    let song_diff = song_diff_section_index(section)
+    if song_diff >= 0i32 {
+        seed_song_tag_defaults(mut vm, blob, t, d, song_diff.cast_unsigned())
+        found = true
+    }
+    for i in 0u32..vm.tag_count {
+        let tag = vm.global_tags[i.to_u64()]
+        if tag.section != section { continue }
+        if tag_param_wanted(mut vm, blob, base, tag.key) {
+            found = true
+            set_param(mut vm, t, d, tag.key, deref(mut vm, tag.value))
+        }
+    }
+    vm.threads[t].flag = found
+}
+
+/// GuitarFuncs::ScriptSetGlobalTags 0x2bd430.
+fn set_global_tags(mut vm: Vm, blob: [u8], base: u32) {
+    let a = anon_since(vm, base, 0u32)
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return
+    }
+    let section = vm.args[a.to_u64()].value.a
+    let pi = arg_since(vm, base, K_PARAMS)
+    if pi == vm.arg_count || vm.args[pi.to_u64()].value.kind != STRUCT {
+        fail_with(mut vm, ERR_TYPE, K_PARAMS)
+        return
+    }
+    let params = vm.args[pi.to_u64()].value
+    for k in 0u32..params.b {
+        let f = item(vm, blob, params.a + k)
+        let v = f.value
+        if f.key == 0u32 { continue }
+        // RSTRING values (a band name typed on the on-screen keyboard) are
+        // kept as a slot in this VM's run-time string table; copy_tag_store
+        // remaps the slot when tags cross VMs.
+        if v.kind == STRUCT || v.kind == ARRAY || v.kind == GLOBALREF {
+            fail_with(mut vm, ERR_UNSUPPORTED, f.key)
+            return
+        }
+        let found = false
+        for i in 0u32..vm.tag_count {
+            if vm.global_tags[i.to_u64()].section == section && vm.global_tags[i.to_u64()].key == f.key {
+                vm.global_tags[i.to_u64()].value = v
+                found = true
+                break
+            }
+        }
+        if !found {
+            if vm.tag_count == MAX_TAG_FIELDS {
+                fail_with(mut vm, ERR_FULL, f.key)
+                return
+            }
+            vm.global_tags[vm.tag_count.to_u64()] = GlobalTag { section: section, key: f.key, value: v }
+            vm.tag_count += 1u32
+        }
+    }
+}
+
+/// Game::ScriptSetMenuAutoRepeatTimes 0x1c7838: a pair of seconds, stored in
+/// whole ms (0xbc first, 0xc0 second).
+fn set_menu_auto_repeat(mut vm: Vm, base: u32) {
+    let a = anon_since(vm, base, 0u32)
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != PAIR {
+        fail_with(mut vm, ERR_TYPE, K_TIME)
+        return
+    }
+    let p = vm.args[a.to_u64()].value
+    vm.menu_repeat_first_ms = (pair_x(p) * 1000.0).to_u32()
+    vm.menu_repeat_second_ms = (pair_y(p) * 1000.0).to_u32()
+}
+
+fn put_buss(mut vm: Vm, key: u32, vol: f32) {
+    for i in 0u32..vm.buss_count {
+        if vm.buss_keys[i.to_u64()] == key {
+            vm.buss_vol[i.to_u64()] = vol
+            return
+        }
+    }
+    if vm.buss_count == 8u32 {
+        fail_with(mut vm, ERR_FULL, key)
+        return
+    }
+    vm.buss_keys[vm.buss_count.to_u64()] = key
+    vm.buss_vol[vm.buss_count.to_u64()] = vol
+    vm.buss_count += 1u32
+}
+
+/// CFuncs::ScriptSetSoundBussParams 0x2534f0 and Sfx::CSoundManager::
+/// sSetSoundBussParams 0x269c40: the requested bus volumes, kept as state
+/// because there is no audio here.
+fn set_sound_buss_params(mut vm: Vm, blob: [u8], base: u32) {
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == 0u32 || f.value.kind != STRUCT { continue }
+        let s = f.value
+        let (has_vol, v) = field_of(vm, blob, s, K_VOL)
+        let (has_pct, p) = field_of(vm, blob, s, K_VOL_PERCENT)
+        if has_vol && is_number(v) {
+            put_buss(mut vm, f.key, number(v))
+        } else if has_pct && is_number(p) {
+            put_buss(mut vm, f.key, number(p))
+        }
+    }
+}
+
+/// CFuncs::ScriptSetMenuMusicVolume 0x2567b8: vol/11.
+fn set_menu_music_volume(mut vm: Vm, base: u32) {
+    let i = arg_since(vm, base, K_VOL)
+    if i == vm.arg_count { return }
+    let v = vm.args[i.to_u64()].value
+    if !is_number(v) {
+        fail_with(mut vm, ERR_TYPE, K_VOL)
+        return
+    }
+    vm.menu_music_volume = number(v) / 11.0
+}
+
+/// CFuncs::ScriptSetSoundParams 0x254ee8: the volume of a sound or stream.
+fn set_sound_params(mut vm: Vm, blob: [u8], base: u32) {
+    let key = 0u32
+    let a = anon_since(vm, base, 0u32)
+    if a < vm.arg_count && vm.args[a.to_u64()].value.kind == NAME { key = vm.args[a.to_u64()].value.a }
+    let u = arg_since(vm, base, qbkey("unique_id"))
+    if u < vm.arg_count && vm.args[u.to_u64()].value.kind == NAME { key = vm.args[u.to_u64()].value.a }
+    if key == 0u32 { return }
+    let vol = 100.0f32
+    let any = false
+    let i = arg_since(vm, base, qbkey("voll"))
+    if i < vm.arg_count && is_number(vm.args[i.to_u64()].value) { vol = number(vm.args[i.to_u64()].value); any = true }
+    i = arg_since(vm, base, qbkey("volr"))
+    if i < vm.arg_count && is_number(vm.args[i.to_u64()].value) { any = true }
+    i = arg_since(vm, base, K_VOL)
+    if i < vm.arg_count && is_number(vm.args[i.to_u64()].value) { vol = number(vm.args[i.to_u64()].value); any = true }
+    if !any { return }
+    vm.last_sound_param = key
+    vm.last_sound_param_vol = vol
+    vm.sound_param_count += 1u32
+}
+
+/// CFuncs::ScriptSetSpawnInstanceLimits 0x25aea8, for the one management the
+/// menus use: `ignore_spawn_request` stops the caller when the limit is passed.
+fn set_spawn_instance_limits(mut vm: Vm, t: u64, base: u32) {
+    let m = arg_since(vm, base, K_MAX)
+    let max = if m < vm.arg_count && is_number(vm.args[m.to_u64()].value) {
+        number(vm.args[m.to_u64()].value).to_i32()
+    } else { 0i32 }
+    let mgmt = 0u32
+    let g = arg_since(vm, base, K_MANAGEMENT)
+    if g < vm.arg_count && vm.args[g.to_u64()].value.kind == NAME { mgmt = vm.args[g.to_u64()].value.a }
+    let script = vm.threads[t].script
+    let count = 0i32
+    for i in 0u32..MAX_THREADS {
+        let th = vm.threads[i.to_u64()]
+        if th.active && th.script == script { count += 1i32 }
+    }
+    if max >= count { return }
+    if mgmt == qbkey("ignore_spawn_request") {
+        vm.threads[t].depth = 0u32
+        vm.threads[t].wait = Wait {}
+    } else {
+        fail_with(mut vm, ERR_UNSUPPORTED, mgmt)
+    }
+}
+
+/// Front::ScriptRunScriptOnScreenElement 0x147160: spawn the first unnamed
+/// argument as a script bound to the `id` element, with `params`.
+fn run_script_on_screen_element(mut vm: Vm, blob: [u8], base: u32) {
+    let a = anon_since(vm, base, 0u32)
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return
+    }
+    let script = vm.args[a.to_u64()].value.a
+    let eid = 0u32
+    let ii = arg_since(vm, base, K_ID)
+    if ii < vm.arg_count && vm.args[ii.to_u64()].value.kind == NAME {
+        eid = vm.args[ii.to_u64()].value.a
+    }
+    let cb = arg_since(vm, base, qbkey("callback"))
+    let cbp = arg_since(vm, base, qbkey("callback_params"))
+    if cb < vm.arg_count || cbp < vm.arg_count {
+        fail_with(mut vm, ERR_UNSUPPORTED, qbkey("callback"))
+        return
+    }
+    let params = Value {}
+    let pi = arg_since(vm, base, K_PARAMS)
+    if pi < vm.arg_count && vm.args[pi.to_u64()].value.kind == STRUCT { params = vm.args[pi.to_u64()].value }
+    let _ = start_script_object(mut vm, blob, script, params, 0u32, eid)
+}
+
+/// Launch a script with a params struct and, like SetObject, an element it is bound to.
+fn start_script_object(mut vm: Vm, blob: [u8], script: u32, params: Value, sid: u32, object_id: u32) -> bool {
+    if vm.error != OK { return false }
+    let index = script_index(vm, blob, script)
+    if index == vm.layout.script_count { fail_with(mut vm, ERR_NO_SCRIPT, script); return false }
+    let ti = MAX_THREADS
+    for k in 0u32..MAX_THREADS {
+        if !vm.threads[k.to_u64()].active { ti = k; break }
+    }
+    if ti == MAX_THREADS { fail_with(mut vm, ERR_FULL, script); return false }
+    let t = ti.to_u64()
+    let saved = vm.arg_count
+    mark(mut vm)
+    spread(mut vm, blob, params)
+    vm.threads[t].active = true
+    vm.threads[t].script = script
+    vm.threads[t].spawn_id = sid
+    vm.threads[t].object_id = object_id
+    vm.threads[t].depth = 0u32
+    vm.threads[t].sp = 0u32
+    vm.threads[t].wait = Wait {}
+    vm.threads[t].on_exit_params = Value {}
+    enter(mut vm, blob, t, index, saved)
+    let _ = unmark(mut vm)
+    run(mut vm, blob, t)
+    true
+}
+
+/// The CFunc id of a handler name, or `0xffffffff`.
+fn handler_command_id(key: u32) -> u32 {
+    if key == qbkey("SetScreenElementProps") { return 9u32 }
+    0xffffffffu32
+}
+
+/// Obj::CObject::CopyTagsToScriptStruct 0x1cf1f0: the element's tags become
+/// parameters, with `id` first (CObject::SetID 0x1cedf0 stores it as a tag).
+fn copy_tags(mut vm: Vm, t: u64, id: u32) {
+    let d = (vm.threads[t].depth - 1u32).to_u64()
+    set_param(mut vm, t, d, K_ID, name(id))
+    let n = tag_count(vm, id)
+    for k in 0u32..n {
+        let f = tag_at(vm, id, k)
+        set_param(mut vm, t, d, f.key, f.value)
+    }
+}
+
+/// Run one handler from an element's `event_handlers` entry. Scripts run in
+/// their own thread bound to the target element, as
+/// Obj::CEventHandlerTable::pass_event 0x1d9cb0 does.
+fn run_handler(mut vm: Vm, blob: [u8], t: u64, object_id: u32, name: u32, data: Value, params: Value) {
+    let cid = handler_command_id(name)
+    if cid != 0xffffffffu32 {
+        mark(mut vm)
+        if data.kind == STRUCT { spread(mut vm, blob, data) }
+        if params.kind == STRUCT { spread(mut vm, blob, params) }
+        command(mut vm, blob, t, cid)
+        return
+    }
+    let index = script_index(vm, blob, name)
+    if index == vm.layout.script_count {
+        fail_with(mut vm, ERR_UNSUPPORTED, name)
+        return
+    }
+    let ti = MAX_THREADS
+    for k in 0u32..MAX_THREADS {
+        if !vm.threads[k.to_u64()].active { ti = k; break }
+    }
+    if ti == MAX_THREADS {
+        fail_with(mut vm, ERR_FULL, name)
+        return
+    }
+    let ti64 = ti.to_u64()
+    let saved = vm.arg_count
+    mark(mut vm)
+    if data.kind == STRUCT { spread(mut vm, blob, data) }
+    if params.kind == STRUCT { spread(mut vm, blob, params) }
+    vm.threads[ti64].active = true
+    vm.threads[ti64].script = name
+    vm.threads[ti64].spawn_id = 0u32
+    vm.threads[ti64].object_id = object_id
+    vm.threads[ti64].depth = 0u32
+    vm.threads[ti64].sp = 0u32
+    vm.threads[ti64].wait = Wait {}
+    vm.threads[ti64].on_exit_params = Value {}
+    enter(mut vm, blob, ti64, index, saved)
+    let _ = unmark(mut vm)
+    // Obj events carry the device number; pad events use device 0.
+    let has_dev = false
+    for i in 0u32..vm.threads[ti64].frames[0u64].count {
+        if vm.threads[ti64].frames[0u64].params[i.to_u64()].key == qbkey("device_num") { has_dev = true }
+    }
+    if !has_dev { set_param(mut vm, ti64, 0u64, qbkey("device_num"), int(0i32)) }
+    run(mut vm, blob, ti64)
+}
+
+/// The event name of one handler entry (`{ <event> <handler> ... }`).
+fn handler_event(mut vm: Vm, blob: [u8], ent: Value) -> u32 {
+    if ent.kind != STRUCT || ent.b < 1u32 { return 0u32 }
+    let ev = deref(mut vm, item(vm, blob, ent.a).value)
+    if ev.kind == NAME { ev.a } else { 0u32 }
+}
+
+/// Obj::CObject::SetEventHandlers 0x1ceeb8 -> CScript::SetEventHandlers
+/// 0x28dd00 -> CEventHandlerTable::add_from_script 0x1d9250: entries are
+/// appended, or with `replace_handlers` (Script::CScript::SetEventHandlers'
+/// last flag) existing handlers of the event names named in the new array are
+/// removed first while other events stay. The audio settings rows rely on
+/// this: locking replaces only pad_up/pad_down and keeps focus/unfocus/choose.
+pub fn set_event_handlers(mut vm: Vm, blob: [u8], ei: u32, v: Value, replace: bool) {
+    let old = vm.screen.elements[ei.to_u64()].handlers
+    if old.kind != ARRAY || old.b == 0u32 {
+        vm.screen.elements[ei.to_u64()].handlers = v
+        return
+    }
+    let keep: [Value; 48] = [Value {}; 48]
+    let k = 0u32
+    for i in 0u32..old.b {
+        let ent = item(vm, blob, old.a + i).value
+        let dropped = false
+        if replace {
+            let ev = handler_event(mut vm, blob, ent)
+            for j in 0u32..v.b {
+                if handler_event(mut vm, blob, item(vm, blob, v.a + j).value) == ev { dropped = true }
+            }
+        }
+        if !dropped {
+            if k == 48u32 { fail_with(mut vm, ERR_FULL, K_EVENT_HANDLERS); return }
+            keep[k.to_u64()] = ent
+            k += 1u32
+        }
+    }
+    let total = k + v.b
+    if total > 48u32 { fail_with(mut vm, ERR_FULL, K_EVENT_HANDLERS); return }
+    let added: [Value; 48] = [Value {}; 48]
+    for j in 0u32..v.b { added[j.to_u64()] = item(vm, blob, v.a + j).value }
+    if !reserve(mut vm, total) { return }
+    let at = vm.heap_top
+    for i in 0u32..k { vm.heap[(at + i).to_u64()] = Field { key: 0u32, value: keep[i.to_u64()] } }
+    for j in 0u32..v.b { vm.heap[(at + k + j).to_u64()] = Field { key: 0u32, value: added[j.to_u64()] } }
+    vm.heap_top = at + total
+    vm.screen.elements[ei.to_u64()].handlers = Value { kind: ARRAY, a: HEAP + at, b: total }
+}
+
+/// Obj::CObject::PassTargetedEvent 0x1d0180: every handler of this event name.
+fn fire_handlers(mut vm: Vm, blob: [u8], t: u64, ei: u32, ev_type: u32, data: Value) -> bool {
+    let e = vm.screen.elements[ei.to_u64()]
+    if e.handlers.kind != ARRAY { return false }
+    let ran = false
+    let arr = e.handlers
+    for k in 0u32..arr.b {
+        let ent = item(vm, blob, arr.a + k).value
+        if ent.kind != STRUCT || ent.b < 2u32 { continue }
+        // An event handler entry is `{ <event> <handler> params = { .. } }`:
+        // the first two components are the event and handler names
+        // (Obj::CEventHandlerTable::add_from_script 0x1d9250).
+        let ev = deref(mut vm, item(vm, blob, ent.a).value)
+        let hd = deref(mut vm, item(vm, blob, ent.a + 1u32).value)
+        if ev.kind != NAME || ev.a != ev_type || hd.kind != NAME { continue }
+        let (has_p, pv) = field_of(vm, blob, ent, K_PARAMS)
+        let params = if has_p && pv.kind == STRUCT { pv } else { Value {} }
+        let target = vm.screen.elements[ei.to_u64()].id
+        run_handler(mut vm, blob, t, target, hd.a, data, params)
+        ran = true
+    }
+    ran
+}
+
+fn is_menu_kind(kind: u32) -> bool {
+    kind == KIND_VMENU || kind == KIND_HMENU || kind == KIND_VSCROLLINGMENU || kind == KIND_HSCROLLINGMENU
+}
+
+/// Front::CBaseMenu::find_focusable_item / setup_tags: the first child of a
+/// menu element that is focusable.
+fn first_focusable_child(vm: Vm, parent: u32) -> u32 {
+    for i in 0u32..vm.screen.count {
+        let e = vm.screen.elements[i.to_u64()]
+        if e.parent == parent && e.focusable && !e.hidden { return e.id }
+    }
+    0u32
+}
+
+fn menu_child_ok(vm: Vm, parent: u32, child: u32) -> bool {
+    let i = element_index(vm, child)
+    if i == vm.screen.count { return false }
+    let e = vm.screen.elements[i.to_u64()]
+    e.parent == parent && e.focusable && !e.hidden
+}
+
+/// Obj::ScriptLaunchEvent 0x1dc168: handlers on the target, then for menus
+/// Front::CBaseMenu::PassTargetedEvent 0x1486f8 keeps a selected child and a
+/// focused flag: focus on a menu focuses its selected (or first focusable)
+/// child and unfocus forwards unfocus to that child. A script handler that
+/// handles the event stops the built-in handling, as the original does.
+fn launch_event(mut vm: Vm, blob: [u8], t: u64, ev_type: u32, target: u32, data: Value, depth: u32) {
+    let ei = element_index(vm, target)
+    if ei == vm.screen.count || depth > 4u32 { return }
+    let e = vm.screen.elements[ei.to_u64()]
+    let handled = fire_handlers(mut vm, blob, t, ei, ev_type, data)
+    if is_menu_kind(e.kind) {
+        if !handled {
+            if ev_type == K_FOCUS {
+                if !vm.screen.elements[ei.to_u64()].menu_focused {
+                    let child = vm.screen.elements[ei.to_u64()].menu_child
+                    if child == 0u32 || !menu_child_ok(vm, target, child) {
+                        child = first_focusable_child(vm, target)
+                    }
+                    // CBaseMenu::PassTargetedEvent focuses nothing (and stays
+                    // unfocused) while the menu has no focusable child.
+                    if child != 0u32 {
+                        vm.screen.elements[ei.to_u64()].menu_child = child
+                        vm.screen.elements[ei.to_u64()].menu_focused = true
+                        launch_event(mut vm, blob, t, K_FOCUS, child, data, depth + 1u32)
+                    }
+                }
+            } else if ev_type == K_UNFOCUS {
+                if vm.screen.elements[ei.to_u64()].menu_focused {
+                    vm.screen.elements[ei.to_u64()].menu_focused = false
+                    let child = vm.screen.elements[ei.to_u64()].menu_child
+                    if child != 0u32 && element_exists(vm, child) {
+                        launch_event(mut vm, blob, t, K_UNFOCUS, child, data, depth + 1u32)
+                    }
+                }
+            }
+        }
+        // CBaseMenu::PassTargetedEvent calls CBaseMenu::reposition on every
+        // event delivered to the menu (0x1490b8 at 0x14893c).
+        layout_menu(mut vm, target)
+        if vm.store_shift { shift_first_child_half_y(mut vm, target) }
+        return
+    }
+    if ev_type == K_FOCUS && e.parent != 0u32 {
+        let pi = element_index(vm, e.parent)
+        if pi != vm.screen.count && is_menu_kind(vm.screen.elements[pi.to_u64()].kind) {
+            vm.screen.elements[pi.to_u64()].menu_child = target
+        }
+    }
+}
+
+/// Run a script by name in its own thread bound to `object_id`, the way an
+/// event handler runs. For a handler the port calls directly (audio unlock).
+pub fn call_script(mut vm: Vm, blob: [u8], script: str, object_id: u32) {
+    if vm.error != OK { return }
+    let t = (MAX_THREADS - 1u32).to_u64()
+    let old_flag = vm.threads[t].flag
+    run_handler(mut vm, blob, t, object_id, qbkey(script), Value {}, Value {})
+    vm.threads[t].flag = old_flag
+}
+
+/// CFuncs::ScriptLaunchEvent call: `type`, `target`, `data`.
+/// Obj::LaunchEvent 0x1dbd48 resolves `target` with ResolveComplexID; when it
+/// does not resolve (including the `target = <id>` of options_change_index,
+/// where `<id>` is not set yet) it falls back to the calling script's bound
+/// object (GetObject 0x289ed8 -> id at +0x2c), then to the system target.
+/// The bound object fallback is what makes unfocus in options_change_index
+/// reach the old menu item.
+fn launch_event_command(mut vm: Vm, blob: [u8], t: u64, base: u32) {
+    let ti = arg_since(vm, base, K_TYPE)
+    let gi = arg_since(vm, base, K_TARGET)
+    let ev_type = if ti < vm.arg_count && vm.args[ti.to_u64()].value.kind == NAME { vm.args[ti.to_u64()].value.a } else { 0u32 }
+    let target = if gi < vm.arg_count && vm.args[gi.to_u64()].value.kind == NAME { vm.args[gi.to_u64()].value.a } else { 0u32 }
+    let resolved = if target != 0u32 && element_exists(vm, target) { target } else {
+        let obj = vm.threads[t].object_id
+        if obj != 0u32 && element_exists(vm, obj) { obj } else { 0u32 }
+    }
+    let data = Value {}
+    let di = arg_since(vm, base, K_DATA)
+    if di < vm.arg_count && vm.args[di.to_u64()].value.kind == STRUCT { data = vm.args[di.to_u64()].value }
+    vm.last_event = ev_type
+    vm.last_event_target = resolved
+    vm.events += 1u32
+    if ev_type != 0u32 && resolved != 0u32 {
+        launch_event(mut vm, blob, t, ev_type, resolved, data, 0u32)
+    }
+}
+
+/// GuitarFuncs::ScriptRegisterAtoms 0x2bd098: keep the atom group name.
+fn register_atoms(mut vm: Vm, base: u32) {
+    let ni = arg_since(vm, base, K_NAME)
+    if ni == vm.arg_count || vm.args[ni.to_u64()].value.kind != NAME {
+        fail_with(mut vm, ERR_TYPE, K_NAME)
+        return
+    }
+    let name = vm.args[ni.to_u64()].value.a
+    let a = anon_since(vm, base, 0u32)
+    if a == vm.arg_count || vm.args[a.to_u64()].value.kind != ARRAY {
+        fail_with(mut vm, ERR_TYPE, 0u32)
+        return
+    }
+    if vm.atom_count == 8u32 { fail_with(mut vm, ERR_FULL, name); return }
+    vm.atoms[vm.atom_count.to_u64()] = name
+    vm.atom_count += 1u32
+}
+
+/// Hosts name the textures and their sizes after `init`; the original takes
+/// them from the loaded assets.
+pub fn add_texture(mut vm: Vm, key: u32, width: u32, height: u32) {
+    if vm.texture_count == MAX_TEXTURES {
+        fail_with(mut vm, ERR_FULL, key)
+        return
+    }
+    vm.textures[vm.texture_count.to_u64()] = TexSize { key: key, width: width, height: height }
+    vm.texture_count += 1u32
+}
+
+/// Width and height, or zeros for a texture that was not named.
+fn texture_size(vm: Vm, key: u32) -> (f32, f32) {
+    for i in 0u32..vm.texture_count {
+        let t = vm.textures[i.to_u64()]
+        if t.key == key { return (t.width.to_f32(), t.height.to_f32()) }
+    }
+    (0.0f32, 0.0f32)
+}
+
+// --- running ------------------------------------------------------------
+
+/// Enter script `index` with the arguments from `base` on over its defaults.
+fn enter(mut vm: Vm, blob: [u8], t: u64, index: u32, base: u32) {
+    let depth = vm.threads[t].depth
+    if depth == MAX_DEPTH || index >= vm.layout.script_count {
+        fail_with(mut vm, ERR_FULL, index)
+        return
+    }
+    let row = vm.layout.scripts + index.to_u64() * 12u64
+    let d = depth.to_u64()
+    vm.threads[t].depth = depth + 1u32
+    vm.threads[t].frames[d].pc = rd(blob, row + 4u64)
+    vm.threads[t].frames[d].count = 0u32
+    for s in 0u64..4u64 { vm.threads[t].frames[d].switches[s] = Value {} }
+    vm.threads[t].frames[d].on_exit = 0u32
+    let defaults = constant(vm, blob, rd(blob, row + 8u64))
+    for i in 0u32..defaults.b {
+        let f = item(vm, blob, defaults.a + i)
+        set_param(mut vm, t, d, f.key, f.value)
+    }
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        // A bare name in a script call is a flag parameter (`new_menu ...
+        // text_left`): GotParam {text_left} finds it in the caller's frame.
+        if f.key == 0u32 && f.value.kind == NAME {
+            set_param(mut vm, t, d, f.value.a, int(1i32))
+        } else {
+            set_param(mut vm, t, d, f.key, f.value)
+        }
+    }
+    vm.arg_count = base
+}
+
+fn param(mut vm: Vm, t: u64, d: u64, key: u32) -> Value {
+    for i in 0u32..vm.threads[t].frames[d].count {
+        if vm.threads[t].frames[d].params[i.to_u64()].key == key {
+            let v = vm.threads[t].frames[d].params[i.to_u64()].value
+            return deref(mut vm, v)
+        }
+    }
+    // A parameter that was never set reads as NONE. menu_options.qb.q passes
+    // `<red>` before it is defined; the disc's evaluator has no defined value
+    // for a missing parameter (the original reads a null component), and the
+    // value is overwritten by set_unfocus_color before it is used.
+    Value {}
+}
+
+/// The parameter, or NONE: an argument given as a parameter that does not
+/// exist is left out.
+fn optional_param(mut vm: Vm, t: u64, d: u64, key: u32) -> Value {
+    for i in 0u32..vm.threads[t].frames[d].count {
+        if vm.threads[t].frames[d].params[i.to_u64()].key == key {
+            let v = vm.threads[t].frames[d].params[i.to_u64()].value
+            return deref(mut vm, v)
+        }
+    }
+    Value {}
+}
+
+/// `<name>` as an argument: a struct is merged, anything else goes without a
+/// name (`<flags>` holds a flag's name).
+fn spread(mut vm: Vm, blob: [u8], v: Value) {
+    if v.kind != STRUCT {
+        arg(mut vm, 0u32, v)
+        return
+    }
+    for i in 0u32..v.b {
+        let f = item(vm, blob, v.a + i)
+        let value = deref(mut vm, f.value)
+        arg(mut vm, f.key, value)
+    }
+}
+
+/// Script::CScript::execute_return 0x28c018: the arguments of `return` go into
+/// the caller's parameters, and `true` or `false` is what an `if` on the script
+/// finds. A script that ends without `return true` is false.
+fn leave(mut vm: Vm, blob: [u8], t: u64, base: u32) {
+    let said = flag_since(vm, base, K_TRUE)
+    let old_depth = vm.threads[t].depth
+    let depth = old_depth - 1u32
+    let fd = (old_depth - 1u32).to_u64()
+    // CFuncs::ScriptOnExitRun: the callback belongs to this script call and
+    // runs after it returns, before the caller continues.
+    let exit_script = vm.threads[t].frames[fd].on_exit
+    let exit_params = vm.threads[t].on_exit_params
+    vm.threads[t].frames[fd].on_exit = 0u32
+    vm.threads[t].on_exit_params = Value {}
+    vm.threads[t].depth = depth
+    vm.threads[t].flag = said
+    if depth > 0u32 {
+        let d = (depth - 1u32).to_u64()
+        for i in base..vm.arg_count {
+            let f = vm.args[i.to_u64()]
+            let skip = f.key == 0u32 && f.value.kind == NAME && (f.value.a == K_TRUE || f.value.a == K_FALSE)
+            if !skip { set_param(mut vm, t, d, f.key, f.value) }
+        }
+    }
+    vm.arg_count = base
+    if exit_script != 0u32 && vm.error == OK {
+        let _ = start_script_object(mut vm, blob, exit_script, exit_params, 0u32, 0u32)
+    }
+}
+
+fn switch_equal(vm: Vm, blob: [u8], x: Value, y: Value) -> bool {
+    if x.kind != y.kind { return false }
+    if x.kind != STRING { return x.a == y.a && x.b == y.b }
+    if x.b != y.b { return false }
+    for i in 0u32..x.b {
+        if blob[vm.layout.strings + (x.a + i).to_u64()] != blob[vm.layout.strings + (y.a + i).to_u64()] { return false }
+    }
+    true
+}
+
+/// A Random block: pick one of the `n` targets that follow the instruction.
+fn random_jump(mut vm: Vm, blob: [u8], t: u64, d: u64, x: u32) {
+    let kind = x >> 16u32
+    let n = x & 0xffffu32
+    let at = vm.threads[t].frames[d].pc
+    let choice = 0u32
+    if kind >= 2u32 {
+        choice = stored_random(mut vm, kind, at - 1u32, n)
+    } else {
+        let total = 0u32
+        for i in 0u32..n { total += rd(blob, vm.layout.code + (at + i).to_u64() * 8u64) }
+        let left = rnd(mut vm, kind == 1u32, total).cast_signed()
+        while choice + 1u32 < n {
+            left -= rd(blob, vm.layout.code + (at + choice).to_u64() * 8u64).cast_signed()
+            if left < 0i32 { break }
+            choice += 1u32
+        }
+    }
+    vm.threads[t].frames[d].pc = rd(blob, vm.layout.code + (at + choice).to_u64() * 8u64 + 4u64)
+}
+
+/// The row of the script of this name, or `script_count`.
+fn script_index(vm: Vm, blob: [u8], script: u32) -> u32 {
+    let index = 0u32
+    while index < vm.layout.script_count && rd(blob, vm.layout.scripts + index.to_u64() * 12u64) != script {
+        index += 1u32
+    }
+    index
+}
+
+/// `<name> args`: only a script that was compiled can be called this way.
+fn call_named(mut vm: Vm, blob: [u8], t: u64) {
+    let base = unmark(mut vm)
+    let v = pop(mut vm, t)
+    let index = script_index(vm, blob, v.a)
+    if v.kind != NAME || index == vm.layout.script_count {
+        fail_with(mut vm, ERR_UNSUPPORTED, v.a)
+        return
+    }
+    enter(mut vm, blob, t, index, base)
+}
+
+/// Run the thread until it waits, ends or fails.
+fn run(mut vm: Vm, blob: [u8], t: u64) {
+    let ran = 0u32
+    while vm.error == OK && vm.threads[t].depth > 0u32 && vm.threads[t].wait.kind == WAIT_NONE {
+        let d = (vm.threads[t].depth - 1u32).to_u64()
+        let pc = vm.threads[t].frames[d].pc
+        let at = vm.layout.code + pc.to_u64() * 8u64
+        let op = rd(blob, at)
+        let x = rd(blob, at + 4u64)
+        vm.threads[t].frames[d].pc = pc + 1u32
+        vm.steps += 1u64
+        ran += 1u32
+        if ran > MAX_RUN {
+            fail_with(mut vm, ERR_RUNAWAY, 0u32)
+        } else if op == 0u32 {
+            let base = vm.arg_count
+            leave(mut vm, blob, t, base)
+        } else if op == 1u32 {
+            let v = constant(vm, blob, x)
+            push(mut vm, t, v)
+        } else if op == 2u32 {
+            let v = param(mut vm, t, d, x)
+            push(mut vm, t, v)
+        } else if op == 3u32 {
+            let v = global(mut vm, x)
+            push(mut vm, t, v)
+        } else if op == 4u32 {
+            let obj = pop(mut vm, t)
+            let v = member(mut vm, blob, obj, x)
+            push(mut vm, t, v)
+        } else if op == 5u32 {
+            let key = pop(mut vm, t)
+            let obj = pop(mut vm, t)
+            let v = dynamic_member(mut vm, blob, obj, key)
+            push(mut vm, t, v)
+        } else if op == 6u32 {
+            let b = pop(mut vm, t)
+            let a = pop(mut vm, t)
+            let v = binary(mut vm, blob, x, a, b)
+            push(mut vm, t, v)
+        } else if op == 7u32 {
+            let v = pop(mut vm, t)
+            push(mut vm, t, boolean(!truth(v)))
+        } else if op == 8u32 {
+            let v = pop(mut vm, t)
+            if v.kind != NONE { arg(mut vm, x, v) }
+        } else if op == 9u32 {
+            // A struct with no name is merged into the arguments.
+            let v = pop(mut vm, t)
+            if v.kind == STRUCT { spread(mut vm, blob, v) } else { arg(mut vm, 0u32, v) }
+        } else if op == 10u32 {
+            let v = pop(mut vm, t)
+            spread(mut vm, blob, v)
+        } else if op == 11u32 {
+            for i in 0u32..vm.threads[t].frames[d].count {
+                let f = vm.threads[t].frames[d].params[i.to_u64()]
+                arg(mut vm, f.key, f.value)
+            }
+        } else if op == 12u32 {
+            command(mut vm, blob, t, x)
+        } else if op == 13u32 {
+            let base = unmark(mut vm)
+            enter(mut vm, blob, t, x, base)
+        } else if op == 14u32 {
+            let v = pop(mut vm, t)
+            set_param(mut vm, t, d, x, v)
+        } else if op == 15u32 {
+            vm.threads[t].frames[d].pc = x
+        } else if op == 16u32 {
+            let v = pop(mut vm, t)
+            if !truth(v) { vm.threads[t].frames[d].pc = x }
+        } else if op == 17u32 {
+            let v = boolean(vm.threads[t].flag)
+            push(mut vm, t, v)
+        } else if op == 18u32 {
+            fail_with(mut vm, ERR_UNSUPPORTED, x)
+        } else if op == 19u32 {
+            mark(mut vm)
+        } else if op == 20u32 {
+            let base = unmark(mut vm)
+            leave(mut vm, blob, t, base)
+        } else if op == 21u32 || op == 22u32 {
+            let base = unmark(mut vm)
+            let v = pack(mut vm, base, if op == 21u32 { STRUCT } else { ARRAY })
+            push(mut vm, t, v)
+        } else if op == 23u32 {
+            let i = pop(mut vm, t)
+            let array = pop(mut vm, t)
+            let v = index(mut vm, blob, array, i)
+            push(mut vm, t, v)
+        } else if op == 25u32 {
+            member_call(mut vm, blob, t, x)
+        } else if op == 26u32 {
+            let v = all_params(mut vm, t, d)
+            push(mut vm, t, v)
+        } else if op == 27u32 {
+            // `$<local>`: a name resolves the global it names; any non-name
+            // value is itself (cs_check_if_new_page's `$<icon_index>` gets
+            // the numeric icon index passed in, not a symbol lookup).
+            let key = pop(mut vm, t)
+            let v = if key.kind == NAME { global(mut vm, key.a) } else { key }
+            push(mut vm, t, v)
+        } else if op == 28u32 {
+            vm.threads[t].frames[d].loops[x.to_u64()] = NOT_COUNTED
+        } else if op == 29u32 {
+            // Script::CScript::execute_repeat 0x28be78: the count is read at
+            // the end of the first turn.
+            let level = (x & 7u32).to_u64()
+            let count = pop(mut vm, t)
+            let left = vm.threads[t].frames[d].loops[level]
+            if left == NOT_COUNTED {
+                if count.kind != INT || count.a == 0u32 || count.a >= MAX_RUN {
+                    fail_with(mut vm, ERR_TYPE, count.a)
+                }
+                left = count.a
+            }
+            left = left.wrapping_add(0xffffffffu32)
+            vm.threads[t].frames[d].loops[level] = left
+            if left != 0u32 { vm.threads[t].frames[d].pc = x >> 3u32 }
+        } else if op == 30u32 {
+            let v = pop(mut vm, t)
+            vm.threads[t].frames[d].switches[x.to_u64()] = v
+        } else if op == 31u32 {
+            let v = pop(mut vm, t)
+            let tested = vm.threads[t].frames[d].switches[x.to_u64()]
+            push(mut vm, t, boolean(switch_equal(vm, blob, tested, v)))
+        } else if op == 32u32 {
+            random_jump(mut vm, blob, t, d, x)
+        } else if op == 33u32 {
+            let v = pop(mut vm, t)
+            let w = random_range(mut vm, x == 1u32, v)
+            push(mut vm, t, w)
+        } else if op == 34u32 {
+            call_named(mut vm, blob, t)
+        } else if op == 35u32 {
+            let v = optional_param(mut vm, t, d, x)
+            push(mut vm, t, v)
+        } else if op == 36u32 {
+            // One item of an array: a struct stays a struct, unlike ARG_ANON.
+            let v = pop(mut vm, t)
+            if v.kind != NONE { arg(mut vm, 0u32, v) }
+        } else {
+            fail_with(mut vm, ERR_BLOB, op)
+        }
+        // The arguments being put together are shared, so a thread must not
+        // stop in the middle of them.
+        if vm.threads[t].wait.kind != WAIT_NONE && vm.mark_count != 0u32 { fail_with(mut vm, ERR_UNSUPPORTED, 0u32) }
+    }
+    if vm.error != OK || vm.threads[t].depth == 0u32 { vm.threads[t].active = false }
+}
+
+/// Start the script of this name with the arguments given by `arg`, and run it
+/// up to its first wait, like `spawnscriptnow`.
+pub fn spawn(mut vm: Vm, blob: [u8], script: u32) {
+    if vm.error != OK { return }
+    let index = script_index(vm, blob, script)
+    if index == vm.layout.script_count {
+        fail_with(mut vm, ERR_NO_SCRIPT, script)
+        return
+    }
+    for t in 0u32..MAX_THREADS {
+        let ti = t.to_u64()
+        if !vm.threads[ti].active {
+            vm.threads[ti].active = true
+            vm.threads[ti].script = script
+            vm.threads[ti].spawn_id = 0u32
+            vm.threads[ti].object_id = 0u32
+            vm.threads[ti].depth = 0u32
+            vm.threads[ti].sp = 0u32
+            vm.threads[ti].wait = Wait {}
+            vm.threads[ti].on_exit_params = Value {}
+            enter(mut vm, blob, ti, index, 0u32)
+            run(mut vm, blob, ti)
+            return
+        }
+    }
+    fail_with(mut vm, ERR_FULL, script)
+}
+
+/// One game update: `dt` seconds have passed and the song is at `song_ms`. The
+/// threads run, then the screen elements move. After an error nothing runs
+/// until `init`.
+pub fn update(mut vm: Vm, blob: [u8], song_ms: f32, dt: f32) {
+    vm.song_ms = song_ms
+    vm.game_us += (dt * 1000000.0 + 0.5).to_u64()
+    vm.game_ms = (vm.game_us / 1000u64).to_u32()
+    gh3.movie.advance(mut vm.movie, dt * 1000.0f32)
+    for t in 0u32..MAX_THREADS {
+        if vm.error != OK { return }
+        let ti = t.to_u64()
+        if !vm.threads[ti].active { continue }
+        if vm.threads[ti].wait.kind == WAIT_MORPH {
+            if morph_complete(vm, vm.threads[ti].wait.id) { vm.threads[ti].wait.kind = WAIT_NONE }
+        } else {
+            let w = vm.threads[ti].wait
+            process_wait(mut w, dt)
+            vm.threads[ti].wait = w
+        }
+        if vm.threads[ti].wait.kind == WAIT_NONE { run(mut vm, blob, ti) }
+    }
+    update_screen(mut vm)
+    destroy_finished_credits_items(mut vm)
+    // Store rows are laid out from their text, which the scripts change after
+    // creation (store_show_character, set_store_song_title); re-run the menu
+    // reposition each update, as the original does on events.
+    if vm.store_shift && vm.store_menu != 0u32 {
+        layout_menu(mut vm, vm.store_menu)
+        shift_first_child_half_y(mut vm, vm.store_menu)
+    }
+}
+
+
+/// For diagnostics: script key and frame pc of thread `t`, if any.
+pub fn running(vm: Vm) -> u32 {
+    let n = 0u32
+    for t in 0u32..MAX_THREADS {
+        if vm.threads[t.to_u64()].active { n += 1u32 }
+    }
+    n
+}
+
+/// A parameter of the script thread `t` was started with, as it is now or as
+/// the script left it, for hosts and tests. NONE if it has none of that name.
+pub fn local(vm: Vm, t: u32, key: u32) -> Value {
+    let ti = t.to_u64()
+    for i in 0u32..vm.threads[ti].frames[0u64].count {
+        let f = vm.threads[ti].frames[0u64].params[i.to_u64()]
+        if f.key == key { return f.value }
+    }
+    Value {}
+}

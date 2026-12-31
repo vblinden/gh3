@@ -1,0 +1,837 @@
+namespace gh3.bosstests
+
+// Boss battle rules, property tables, chart block and attack/Death Drain
+// transitions (docs/GAMEPLAY.md, docs/CAREER.md).
+
+fn bw32(mut d: Vec<u8>, v: u32) {
+    d.push((v & 255u32).to_u8())
+    d.push(((v >> 8u32) & 255u32).to_u8())
+    d.push(((v >> 16u32) & 255u32).to_u8())
+    d.push(((v >> 24u32) & 255u32).to_u8())
+}
+fn bi32(mut d: Vec<u8>, v: i32) { bw32(mut d, v.cast_unsigned()) }
+fn bf32(mut d: Vec<u8>, v: f32) { bw32(mut d, std.f32.to_bits(v)) }
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.0001f32 && b - a < 0.0001f32 }
+
+/// One boss song: p1 notes differ between easy and medium (DifficultyUp test),
+/// 10 rhythm notes at 1000..1900 ms and one 1-note rhythm battle phrase.
+fn b_chart(kind: u32, death: i32) -> Vec<u8> {
+    let base = 136u32
+    let notes_off = base
+    let phrases_off = notes_off + 4u32 * 6u32 * 12u32
+    let frets_off = phrases_off
+    let sigs_off = frets_off + 10u32 * 4u32
+    let boss_off = sigs_off + 12u32
+    let rhythm_notes_at = boss_off + 96u32
+    let f = Vec.new<u8>()
+    bw32(mut f, 0x33334847u32) // "GH33" test marker
+    bw32(mut f, 1u32)
+    // 128-byte record
+    bw32(mut f, 0x41424344u32) // QbKey
+    bi32(mut f, 5000i32)        // end ms
+    bi32(mut f, 0i32)           // gem_offset
+    bi32(mut f, 0i32)           // input_offset
+    bf32(mut f, 0.0f32)
+    bf32(mut f, 0.0f32)
+    bf32(mut f, 2.95f32)
+    bw32(mut f, 1u32)           // flags: boss
+    for d in 0u32..4u32 {
+        bw32(mut f, notes_off + d * 6u32 * 12u32)
+        bw32(mut f, 6u32)
+    }
+    for _d in 0u32..4u32 {
+        bw32(mut f, phrases_off)
+        bw32(mut f, 0u32)
+    }
+    bw32(mut f, frets_off)
+    bw32(mut f, 10u32)
+    bw32(mut f, sigs_off)
+    bw32(mut f, 1u32)
+    bw32(mut f, 0u32)
+    bw32(mut f, 0u32)
+    bw32(mut f, boss_off)
+    bw32(mut f, gh3.boss.BOSS_MAGIC)
+    // p1 notes: easy vs medium differ at the second note.
+    for diff in 0u32..4u32 {
+        bi32(mut f, 500i32); bi32(mut f, 0i32); bw32(mut f, 1u32)
+        let t2 = if diff == 1u32 { 1200i32 } else { 1000i32 }
+        bi32(mut f, t2); bi32(mut f, 0i32); bw32(mut f, 1u32)
+        bi32(mut f, if diff == 1u32 { 2200i32 } else { 2000i32 }); bi32(mut f, 0i32); bw32(mut f, 1u32)
+        bi32(mut f, if diff == 1u32 { 3200i32 } else { 3000i32 }); bi32(mut f, 0i32); bw32(mut f, 1u32)
+        // Extra notes past a DifficultyUp splice boundary (1000 + 2800 ms).
+        bi32(mut f, if diff == 1u32 { 4200i32 } else { 4500i32 }); bi32(mut f, 0i32)
+        bw32(mut f, if diff == 1u32 { 2u32 } else { 1u32 })
+        bi32(mut f, 6000i32); bi32(mut f, 0i32); bw32(mut f, 1u32)
+    }
+    // no p1 battle phrases; 10 fret bars at 500 ms; one 4/4 signature
+    for i in 0u32..10u32 { bi32(mut f, (i * 500u32).to_i32()) }
+    bi32(mut f, 0i32); bw32(mut f, 4u32); bw32(mut f, 4u32)
+    // boss block (96 bytes): 32-byte header + 4 x 16-byte rhythm entries
+    bw32(mut f, gh3.boss.BOSS_MAGIC)
+    bw32(mut f, kind)
+    bi32(mut f, death)
+    bi32(mut f, death)
+    bi32(mut f, if kind == gh3.boss.KIND_DEVIL { 336682i32 } else { -1i32 })
+    bw32(mut f, 0u32)
+    bw32(mut f, 0u32)
+    bw32(mut f, 0u32)
+    for diff in 0u32..4u32 {
+        bw32(mut f, rhythm_notes_at + diff * 120u32)
+        bw32(mut f, 10u32)
+        bw32(mut f, rhythm_notes_at + 4u32 * 120u32 + diff * 12u32)
+        bw32(mut f, 1u32)
+    }
+    // rhythm notes
+    for _diff in 0u32..4u32 {
+        for i in 0u32..10u32 {
+            bi32(mut f, (1000u32 + i * 100u32).to_i32())
+            bi32(mut f, 0i32)
+            bw32(mut f, 1u32)
+        }
+    }
+    // rhythm phrases
+    for _diff in 0u32..4u32 {
+        bi32(mut f, 1000i32)
+        bi32(mut f, 100i32)
+        bw32(mut f, 1u32)
+    }
+    f
+}
+
+fn b_start_chart(chart: [u8], diff: u32) -> (gh3.boss.Boss, gh3.play.Play) {
+    let b = gh3.boss.Boss {}
+    let p = gh3.play.Play {}
+    let ok = gh3.boss.start(mut b, chart, 0u32, diff, 0u32, 0.0f32, false)
+    assert ok
+    gh3.play.start(mut p, chart, 0u32, diff)
+    (b, p)
+}
+
+test "boss: property tables and travel time" {
+    assert gh3.boss.gain_per_note(gh3.boss.KIND_TOM, 3u32) == 0.4f32
+    assert gh3.boss.loss_per_note(gh3.boss.KIND_DEVIL, 2u32) == 2.25f32
+    assert gh3.boss.powerup_missed_note(gh3.boss.KIND_SLASH, 3u32) == 30.0f32
+    assert gh3.boss.broken_string_missed_note(gh3.boss.KIND_SLASH, 3u32) == 11.5f32
+    assert gh3.boss.broken_string_speed(gh3.boss.KIND_SLASH, 0u32) == 11500.0f32
+    assert gh3.boss.whammy_speed(gh3.boss.KIND_DEVIL, 3u32) == 350.0f32
+    assert gh3.boss.repair_amount(gh3.boss.P_BROKEN_STRING, 3u32) == 12u32
+    assert gh3.boss.repair_amount(gh3.boss.P_WHAMMY_ATTACK, 0u32) == 3u32
+    assert gh3.boss.drain_time(gh3.boss.P_LIGHTNING) == 7500.0f32
+    // 2-player scroll_time factor 0.8, minus destroy_time 1 s.
+    assert near(gh3.boss.travel_ms(3u32, 0u32), 1000.0f32)
+    assert near(gh3.boss.travel_ms(0u32, 0u32), 1800.0f32)
+    assert near(gh3.boss.travel_ms(3u32, 1u32), 760.0f32)
+    assert near(gh3.play.boss_health_good(3u32), 0.015f32)
+    assert near(gh3.play.boss_health_bad(3u32), -0.0374f32)
+}
+
+test "boss: powerup selection weights and expert exclusion" {
+    let k = gh3.boss.KIND_SLASH
+    // All five Slash powerups have weight 10; expert removes DifficultyUp.
+    assert gh3.boss.select_weight_total(k, 0u32, 0xffffffffu32, 0xffffffffu32) == 50u32
+    assert gh3.boss.select_weight_total(k, 3u32, 0xffffffffu32, 0xffffffffu32) == 40u32
+    assert gh3.boss.selection_weight(k, gh3.boss.P_DIFFICULTY_UP, 3u32, 0xffffffffu32, 0xffffffffu32) == 0u32
+    // Last selected and newest queued card both drop to weight_low = 0.
+    assert gh3.boss.select_weight_total(k, 3u32, gh3.boss.P_LIGHTNING, gh3.boss.P_WHAMMY_ATTACK) == 20u32
+    assert gh3.boss.select_from_roll(k, 3u32, 0xffffffffu32, 0xffffffffu32, 0u32) == gh3.boss.P_LIGHTNING
+    assert gh3.boss.select_from_roll(k, 3u32, 0xffffffffu32, 0xffffffffu32, 10u32) == gh3.boss.P_DOUBLE_NOTES
+    assert gh3.boss.select_from_roll(k, 3u32, 0xffffffffu32, 0xffffffffu32, 30u32) == gh3.boss.P_WHAMMY_ATTACK
+    assert !gh3.boss.allowed_powerup(gh3.boss.KIND_TOM, gh3.boss.P_BROKEN_STRING)
+    assert gh3.boss.allowed_powerup(gh3.boss.KIND_DEVIL, gh3.boss.P_LEFTY_NOTES)
+    assert !gh3.boss.allowed_powerup(gh3.boss.KIND_SLASH, gh3.boss.P_POWERUP_STEAL)
+}
+
+test "boss: Double Notes lane additions" {
+    assert gh3.play.double_pattern(1u32, 0u32) == 3u32
+    assert gh3.play.double_pattern(2u32, 0u32) == 6u32
+    assert gh3.play.double_pattern(4u32, 0u32) == 12u32
+    assert gh3.play.double_pattern(4u32, 1u32) == 6u32
+    assert gh3.play.double_pattern(8u32, 0u32) == 24u32
+    assert gh3.play.double_pattern(8u32, 2u32) == 12u32
+    assert gh3.play.double_pattern(16u32, 3u32) == 20u32
+    assert gh3.play.double_pattern(2u32 | 8u32, 0u32) == 26u32
+    assert gh3.play.double_pattern(2u32 | 8u32, 2u32) == 14u32
+    assert gh3.play.double_pattern(4u32 | 8u32, 1u32) == 28u32
+    assert gh3.play.double_pattern(4u32 | 8u32, 2u32) == 14u32
+    assert gh3.play.double_pattern(2u32 | 4u32, 0u32) == 7u32
+    assert gh3.play.double_pattern(2u32 | 4u32, 1u32) == 14u32
+    assert gh3.play.double_pattern(1u32 | 2u32 | 4u32, 3u32) == 7u32
+}
+
+test "boss: chart block start, phrases and health" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let b = gh3.boss.Boss {}
+    let p = gh3.play.Play {}
+    assert gh3.boss.start(mut b, chart, 0u32, 3u32, 0u32, 0.0f32, false)
+    assert b.active && b.kind == gh3.boss.KIND_SLASH && b.difficulty == 3u32
+    assert b.rhythm_count == 10u32 && b.rhythm_phrase_count == 1u32
+    assert b.has_death && b.death_time == 100000.0f32
+    gh3.play.start(mut p, chart, 0u32, 3u32)
+    assert p.boss_mode && p.base_difficulty == 3u32
+    // First rhythm note hits: health gain = 0.4 * 0.02, and its 1-note phrase
+    // awards a boss card.
+    gh3.boss.update_after(mut b, chart, 1000.0f32, mut p)
+    assert near(b.p2_health, 1.008f32)
+    assert b.card_count[1u64] == 1u32
+    let saw_card = false
+    for i in 0u64..b.event_count.to_u64() {
+        if b.events[i].kind == gh3.boss.EV_CARD { saw_card = true }
+    }
+    assert saw_card
+    // A marked-lane miss costs 0.4? No: Slash expert losspernote 2 * 0.02 = 0.04.
+    let pair2 = b_start_chart(chart, 3u32)
+    let b2 = pair2.0
+    let p2 = pair2.1
+    b2.missed_lane[0u64] = 1u8
+    // CheckButtonsBoss fires on the early-window edge (884 ms); the note is
+    // then missed when the late window closes (after 1100 ms).
+    gh3.boss.update_after(mut b2, chart, 900.0f32, mut p2)
+    assert near(b2.p2_health, 1.0f32)
+    gh3.boss.update_after(mut b2, chart, 1200.0f32, mut p2)
+    assert near(b2.p2_health, 0.96f32)
+    assert b2.phrase_dead[0u64] == 1u8
+}
+
+test "boss: card award caps at three and drops the newest card" {
+    let chart = b_chart(gh3.boss.KIND_TOM, 100000i32)
+    let bp8204 = b_start_chart(chart, 3u32)
+    let b = bp8204.0
+    let p = bp8204.1
+    b.last_attack[0u64] = -1i32
+    for n in 0u32..4u32 {
+        b.cards[0u64] = gh3.boss.P_LIGHTNING.to_u8()
+        b.cards[1u64] = gh3.boss.P_DIFFICULTY_UP.to_u8()
+        b.cards[2u64] = gh3.boss.P_WHAMMY_ATTACK.to_u8()
+        b.card_count[0u64] = 3u32
+        // Simulate one Play battle phrase event.
+        p.event_count = 1u32
+        p.events[0u64] = gh3.play.Event { kind: gh3.play.EV_PHRASE, lanes: 1u8, note: n }
+        gh3.boss.update_after(mut b, chart, 0.0f32, mut p)
+        assert b.card_count[0u64] == 3u32
+        // bossbattle_ready removed the old top (index 2) before appending.
+        assert b.cards[4u64] != gh3.boss.P_WHAMMY_ATTACK.to_u8()
+    }
+}
+
+test "boss: player1 attack triggers Lightning miss window (30% of 10 gems)" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp9061 = b_start_chart(chart, 3u32)
+    let b = bp9061.0
+    let p = bp9061.1
+    b.cards[0u64] = gh3.boss.P_LIGHTNING.to_u8()
+    b.card_count[0u64] = 1u32
+    gh3.boss.update_before(mut b, chart, 0.0f32, 16.0f32, 0u32, 0.0f32, true, false, mut p)
+    assert b.card_count[0u64] == 0u32
+    assert b.events[0u64].kind == gh3.boss.EV_ATTACK && b.events[0u64].b == gh3.boss.P_LIGHTNING
+    assert b.windows[0u64].active
+    // update_after applies the percentage to gems whose entries are filled by now.
+    gh3.boss.update_after(mut b, chart, 0.0f32, mut p)
+    let marked = 0u32
+    for i in 0u32..10u32 {
+        let m = b.missed_lane[i.to_u64()]
+        for l in 0u32..5u32 {
+            if (m & (1u8 << l.to_u8())) != 0u8 { marked += 1u32 }
+        }
+    }
+    assert marked == 3u32
+}
+
+test "boss: Broken String on player1 repairs with press edges" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp9945 = b_start_chart(chart, 3u32)
+    let b = bp9945.0
+    let p = bp9945.1
+    // Boss triggers Broken String (one card, AI delay already 0).
+    b.cards[3u64] = gh3.boss.P_BROKEN_STRING.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.card_count[1u64] == 0u32
+    assert b.broken_mask[0u64] != 0u32
+    let lane = b.events[b.event_count.to_u64() - 1u64].b
+    let count0 = b.broken_count[lane.to_u64()]
+    assert count0 == 12u32
+    // Filtering removes the broken lane.
+    let mask = 1u32 << lane
+    assert gh3.boss.filter_held(b, 31u32) == (31u32 ^ mask)
+    // Rising edge repairs one hammer; holding does not repeat.
+    gh3.boss.update_before(mut b, chart, 1016.0f32, 16.0f32, mask, 0.0f32, false, false, mut p)
+    assert b.broken_count[lane.to_u64()] == 11u32
+    gh3.boss.update_before(mut b, chart, 1032.0f32, 16.0f32, mask, 0.0f32, false, false, mut p)
+    assert b.broken_count[lane.to_u64()] == 11u32
+    // Release and press again for the remaining 11 hammers.
+    let t = 1048.0f32
+    for _i in 0u32..11u32 {
+        gh3.boss.update_before(mut b, chart, t, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+        t += 16.0f32
+        gh3.boss.update_before(mut b, chart, t, 16.0f32, mask, 0.0f32, false, false, mut p)
+        t += 16.0f32
+    }
+    assert b.broken_count[lane.to_u64()] == 0u32
+    assert b.broken_mask[0u64] == 0u32
+}
+
+test "boss: WhammyAttack clears after crossing 0.5 repair times" {
+    let chart = b_chart(gh3.boss.KIND_TOM, 100000i32)
+    let bp11514 = b_start_chart(chart, 3u32)
+    let b = bp11514.0
+    let p = bp11514.1
+    b.cards[3u64] = gh3.boss.P_WHAMMY_ATTACK.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.whammy_attack[0u64] == 6i32
+    assert b.broken_mask[0u64] == 31u32
+    assert gh3.boss.filter_held(b, 31u32) == 0u32
+    let t = 1016.0f32
+    for i in 0u32..6u32 {
+        // Cross 0.5, hold does not count again, release, then next press.
+        gh3.boss.update_before(mut b, chart, t, 16.0f32, 0u32, 0.6f32, false, false, mut p)
+        t += 16.0f32
+        gh3.boss.update_before(mut b, chart, t, 16.0f32, 0u32, 0.9f32, false, false, mut p)
+        t += 16.0f32
+        gh3.boss.update_before(mut b, chart, t, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+        t += 16.0f32
+        let _ = i
+    }
+    assert b.whammy_attack[0u64] == -1i32
+    assert b.broken_mask[0u64] == 0u32
+}
+
+test "boss: Double Notes and Difficulty Up target timers" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp12584 = b_start_chart(chart, 0u32)
+    let b = bp12584.0
+    let p = bp12584.1
+    // Boss attacks player 1 with Double Notes at t=1000, expert travel? easy
+    // travel is 1800 ms, fill lead is travel + 1000.
+    b.cards[3u64] = gh3.boss.P_DOUBLE_NOTES.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.card_count[1u64] == 0u32
+    assert near(p.double_from_ms, 1000.0f32 + 1800.0f32 + 1000.0f32)
+    assert near(p.double_to_ms, 1000.0f32 + 5000.0f32 + 1800.0f32 + 1000.0f32)
+    // Medium attack switches easy -> medium after the (zero) hold wait and
+    // restores after 5 s.
+    let bp13257 = b_start_chart(chart, 0u32)
+    let b2 = bp13257.0
+    let p2 = bp13257.1
+    b2.cards[3u64] = gh3.boss.P_DIFFICULTY_UP.to_u8()
+    b2.card_count[1u64] = 1u32
+    b2.ai_delay = 0i32
+    gh3.boss.update_before(mut b2, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    // hold_difficulty_up starts at 0, so the first wait loop breaks at once.
+    assert p2.difficulty == 1u32
+    assert b2.diffup_active[0u64]
+    gh3.boss.update_before(mut b2, chart, 6033.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    assert p2.difficulty == 0u32
+    assert !b2.diffup_active[0u64]
+}
+
+test "boss: Death Drain ticks every 0.1 s and fails the player" {
+    let chart = b_chart(gh3.boss.KIND_DEVIL, 1000i32)
+    let bp14004 = b_start_chart(chart, 3u32)
+    let b = bp14004.0
+    let p = bp14004.1
+    assert b.has_death
+    // The first CrowdDecrease happens at the event time, then every 100 ms;
+    // expert health_change_bad_boss = -0.0374 times the red/green meter scale
+    // (1.35 below 0.6666), so it takes 23 ticks from full health.
+    gh3.boss.update_after(mut b, chart, 1000.0f32, mut p)
+    assert b.death_started && b.death_ticks == 1u32
+    assert near(p.health, 1.0f32 - 0.0374f32)
+    for k in 1u32..28u32 {
+        gh3.boss.update_after(mut b, chart, 1000.0f32 + k.to_f32() * 100.0f32, mut p)
+    }
+    assert b.death_ticks == 23u32
+    assert p.failed && p.health == 0.0f32
+    // Once failed, further time does not tick.
+    gh3.boss.update_after(mut b, chart, 9000.0f32, mut p)
+    assert b.death_ticks == 23u32
+}
+
+test "boss: boss KO ends the battle" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp14874 = b_start_chart(chart, 3u32)
+    let b = bp14874.0
+    let p = bp14874.1
+    b.p2_health = 0.01f32
+    b.missed_lane[0u64] = 1u8
+    gh3.boss.update_after(mut b, chart, 900.0f32, mut p)
+    gh3.boss.update_after(mut b, chart, 1200.0f32, mut p)
+    assert b.boss_dead && b.p2_health == 0.0f32
+    let saw_ko = false
+    for i in 0u64..b.event_count.to_u64() {
+        if b.events[i].kind == gh3.boss.EV_BOSS_KO { saw_ko = true }
+    }
+    assert saw_ko
+}
+
+test "boss: devil restart starts after marker 37 with no rhythm notes or drain" {
+    let chart = b_chart(gh3.boss.KIND_DEVIL, 321466i32)
+    let b = gh3.boss.Boss {}
+    assert gh3.boss.start(mut b, chart, 0u32, 3u32, 0u32, 336682.0f32, true)
+    assert b.devil_finish && b.devil_start_ms == 336682.0f32
+    assert !b.has_death && b.rhythm_count == 10u32 && b.p2_cur == 10u32
+    let p = gh3.play.Play {}
+    gh3.play.start_at(mut p, chart, 0u32, 3u32, 336682.0f32, false)
+    assert p.cur == 6u32 // all six p1 test notes are before marker 37
+}
+
+test "boss: boss AI delay and two-card immediate use" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp = b_start_chart(chart, 3u32)
+    let b = bp.0
+    let p = bp.1
+    // 0 cards sets boss_powerup_delay = 100.
+    gh3.boss.update_before(mut b, chart, 0.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.ai_delay == 100i32
+    b.cards[3u64] = gh3.boss.P_LIGHTNING.to_u8()
+    b.card_count[1u64] = 1u32
+    for i in 0u32..100u32 {
+        gh3.boss.update_before(mut b, chart, i.to_f32() * 16.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    }
+    assert b.card_count[1u64] == 1u32
+    gh3.boss.update_before(mut b, chart, 1616.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.card_count[1u64] == 0u32
+    // Two cards: the first is fired at once; the second waits for the delay.
+    let bp2 = b_start_chart(chart, 3u32)
+    let b2 = bp2.0
+    let p2 = bp2.1
+    gh3.boss.update_before(mut b2, chart, 0.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    b2.cards[3u64] = gh3.boss.P_LIGHTNING.to_u8()
+    b2.cards[4u64] = gh3.boss.P_DIFFICULTY_UP.to_u8()
+    b2.card_count[1u64] = 2u32
+    gh3.boss.update_before(mut b2, chart, 16.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    assert b2.card_count[1u64] == 1u32
+    gh3.boss.update_before(mut b2, chart, 32.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    assert b2.card_count[1u64] == 1u32
+}
+
+test "boss: boss auto-repairs Broken String and Whammy at its speeds" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp = b_start_chart(chart, 3u32)
+    let b = bp.0
+    let p = bp.1
+    b.cards[0u64] = gh3.boss.P_BROKEN_STRING.to_u8()
+    b.card_count[0u64] = 1u32
+    gh3.boss.update_before(mut b, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, true, false, mut p)
+    let lane = b.events[1u64].b
+    let idx = 5u64 + lane.to_u64()
+    assert b.broken_count[idx] == 12u32
+    gh3.boss.update_before(mut b, chart, 1016.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.broken_count[idx] == 11u32
+    gh3.boss.update_before(mut b, chart, 1100.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.broken_count[idx] == 11u32
+    gh3.boss.update_before(mut b, chart, 1500.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.broken_count[idx] == 10u32
+
+    let bp2 = b_start_chart(chart, 3u32)
+    let b2 = bp2.0
+    let p2 = bp2.1
+    b2.cards[0u64] = gh3.boss.P_WHAMMY_ATTACK.to_u8()
+    b2.card_count[0u64] = 1u32
+    gh3.boss.update_before(mut b2, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, true, false, mut p2)
+    assert b2.whammy_attack[1u64] == 6i32 && b2.broken_mask[1u64] == 31u32
+    gh3.boss.update_before(mut b2, chart, 1016.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    assert b2.whammy_attack[1u64] == 5i32
+    gh3.boss.update_before(mut b2, chart, 1200.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    assert b2.whammy_attack[1u64] == 5i32
+    gh3.boss.update_before(mut b2, chart, 1400.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p2)
+    assert b2.whammy_attack[1u64] == 4i32
+}
+
+test "boss: Double Notes and Lefty extend while active" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp = b_start_chart(chart, 0u32)
+    let b = bp.0
+    let p = bp.1
+    b.cards[3u64] = gh3.boss.P_DOUBLE_NOTES.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    let from0 = p.double_from_ms
+    let to0 = p.double_to_ms
+    assert near(b.double_until[0u64], 6000.0f32)
+    b.cards[3u64] = gh3.boss.P_DOUBLE_NOTES.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 2000.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert near(b.double_until[0u64], 11000.0f32)
+    assert near(p.double_from_ms, from0)
+    assert near(p.double_to_ms, to0 + 5000.0f32)
+    b.cards[3u64] = gh3.boss.P_LEFTY_NOTES.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 1200.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert near(b.lefty_until[0u64], 6200.0f32)
+    assert near(b.lefty_btn_from[0u64], 1200.0f32 + 1800.0f32 - 500.0f32)
+    assert near(b.lefty_btn_until[0u64], 1200.0f32 + 5000.0f32 + 1800.0f32 - 500.0f32)
+    b.cards[3u64] = gh3.boss.P_LEFTY_NOTES.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 2200.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert near(b.lefty_until[0u64], 11200.0f32)
+    assert near(b.lefty_btn_until[0u64], 12500.0f32)
+    assert gh3.boss.lefty_gems_active(b, 0u32, 5000.0f32)
+    assert gh3.boss.lefty_buttons_active(b, 0u32, 3000.0f32)
+    assert !gh3.boss.lefty_buttons_active(b, 0u32, 2000.0f32)
+}
+
+test "boss: devil restart Play start_at keeps the run" {
+    let chart = b_chart(gh3.boss.KIND_DEVIL, 321466i32)
+    let p = gh3.play.Play {}
+    gh3.play.start(mut p, chart, 0u32, 3u32)
+    p.score = 12345i32
+    p.health = 1.5f32
+    p.streak = 7u32
+    p.notes_hit = 9u32
+    p.base_score = 4321i32
+    gh3.play.start_at(mut p, chart, 0u32, 3u32, 336682.0f32, true)
+    assert p.score == 12345i32 && near(p.health, 1.5f32) && p.streak == 7u32
+    assert p.notes_hit == 9u32 && p.base_score == 4321i32
+    assert p.cur == 6u32 && p.boss_mode
+    assert p.star_power == 0.0f32 && !p.star_active
+}
+
+
+/// A chart whose boss rhythm notes are a hammer-on chain at 3000..3500 ms with
+/// a long first note (cutoff 1.3 s), for the CheckButtonsBoss/rhythm tests.
+fn p2_rules_chart() -> Vec<u8> {
+    let notes_off = 136u32
+    let frets_off = 136u32
+    let sigs_off = 176u32
+    let boss_off = 188u32
+    let rhythm_notes_at = boss_off + 96u32
+    let rhythm_phrases_at = rhythm_notes_at + 6u32 * 12u32
+    let f = Vec.new<u8>()
+    bw32(mut f, 0x33334847u32)
+    bw32(mut f, 1u32)
+    bw32(mut f, 0x41424344u32)
+    bi32(mut f, 10000i32)
+    bi32(mut f, 0i32)
+    bi32(mut f, 0i32)
+    bf32(mut f, 0.0f32)
+    bf32(mut f, 0.0f32)
+    bf32(mut f, 2.95f32)
+    bw32(mut f, 1u32)
+    for _d in 0u32..4u32 { bw32(mut f, notes_off); bw32(mut f, 0u32) }
+    for _d in 0u32..4u32 { bw32(mut f, notes_off); bw32(mut f, 0u32) }
+    bw32(mut f, frets_off); bw32(mut f, 10u32)
+    bw32(mut f, sigs_off); bw32(mut f, 1u32)
+    bw32(mut f, 0u32); bw32(mut f, 0u32)
+    bw32(mut f, boss_off); bw32(mut f, gh3.boss.BOSS_MAGIC)
+    for i in 0u32..10u32 { bi32(mut f, (i * 500u32).to_i32()) }
+    bi32(mut f, 0i32); bw32(mut f, 4u32); bw32(mut f, 4u32)
+    bw32(mut f, gh3.boss.BOSS_MAGIC)
+    bw32(mut f, gh3.boss.KIND_SLASH)
+    bi32(mut f, 100000i32)
+    bi32(mut f, 100000i32)
+    bi32(mut f, -1i32)
+    bw32(mut f, 0u32); bw32(mut f, 0u32); bw32(mut f, 0u32)
+    for _d in 0u32..4u32 {
+        bw32(mut f, rhythm_notes_at)
+        bw32(mut f, 6u32)
+        bw32(mut f, rhythm_phrases_at)
+        bw32(mut f, 0u32)
+    }
+    for i in 0u32..6u32 {
+        bi32(mut f, (3000u32 + i * 100u32).to_i32())
+        bi32(mut f, if i == 0u32 { 300i32 } else { 50i32 })
+        bw32(mut f, if i % 2u32 == 0u32 { 1u32 } else { 2u32 })
+    }
+    f
+}
+
+/// Rhythm chart whose easy stream has notes 1000, 2000, 3000, 9000 and whose
+/// medium stream has 1500, 4500, 6000, for the P2 DifficultyUp splice test.
+fn p2_splice_chart() -> Vec<u8> {
+    let frets_off = 136u32
+    let sigs_off = 176u32
+    let boss_off = 188u32
+    let rhythm_notes_at = boss_off + 96u32
+    let rhythm_phrases_at = rhythm_notes_at + 4u32 * 4u32 * 12u32
+    let f = Vec.new<u8>()
+    bw32(mut f, 0x33334847u32)
+    bw32(mut f, 1u32)
+    bw32(mut f, 0x41424344u32)
+    bi32(mut f, 10000i32)
+    bi32(mut f, 0i32)
+    bi32(mut f, 0i32)
+    bf32(mut f, 0.0f32)
+    bf32(mut f, 0.0f32)
+    bf32(mut f, 2.95f32)
+    bw32(mut f, 1u32)
+    for _d in 0u32..4u32 { bw32(mut f, frets_off); bw32(mut f, 0u32) }
+    for _d in 0u32..4u32 { bw32(mut f, frets_off); bw32(mut f, 0u32) }
+    bw32(mut f, frets_off); bw32(mut f, 10u32)
+    bw32(mut f, sigs_off); bw32(mut f, 1u32)
+    bw32(mut f, 0u32); bw32(mut f, 0u32)
+    bw32(mut f, boss_off); bw32(mut f, gh3.boss.BOSS_MAGIC)
+    for i in 0u32..10u32 { bi32(mut f, (i * 500u32).to_i32()) }
+    bi32(mut f, 0i32); bw32(mut f, 4u32); bw32(mut f, 4u32)
+    bw32(mut f, gh3.boss.BOSS_MAGIC)
+    bw32(mut f, gh3.boss.KIND_SLASH)
+    bi32(mut f, 100000i32)
+    bi32(mut f, 100000i32)
+    bi32(mut f, -1i32)
+    bw32(mut f, 0u32); bw32(mut f, 0u32); bw32(mut f, 0u32)
+    for d in 0u32..4u32 {
+        bw32(mut f, rhythm_notes_at + d * 4u32 * 12u32)
+        bw32(mut f, 4u32)
+        bw32(mut f, rhythm_phrases_at + d * 12u32)
+        bw32(mut f, 0u32)
+    }
+    // Easy has 3 stream notes (1000/2000/3000) plus 9000; medium has 3
+    // different notes (1500/4500/6000). Hard/expert mirror easy.
+    for t in [1000i32, 2000i32, 3000i32, 9000i32] {
+        bi32(mut f, t); bi32(mut f, 0i32); bw32(mut f, 1u32)
+    }
+    for t in [1500i32, 4500i32, 6000i32, 7000i32] {
+        bi32(mut f, t); bi32(mut f, 0i32); bw32(mut f, 2u32)
+    }
+    for _d in 0u32..2u32 {
+        for t in [1000i32, 2000i32, 3000i32, 9000i32] {
+            bi32(mut f, t); bi32(mut f, 0i32); bw32(mut f, 1u32)
+        }
+    }
+    for _d in 0u32..4u32 {
+        for _i in 0u32..4u32 {
+            bi32(mut f, 0i32); bi32(mut f, 0i32); bw32(mut f, 0u32)
+        }
+    }
+    f
+}
+
+fn step_both(mut b: gh3.boss.Boss, chart: [u8], mut p: gh3.play.Play, t: f32, dt: f32) {
+    gh3.boss.update_before(mut b, chart, t, dt, 0u32, 0.0f32, false, false, mut p)
+    gh3.boss.update_after(mut b, chart, t, mut p)
+}
+
+test "boss: Mth::Rnd generator vectors" {
+    let r = gh3.qb.initial_rng(gh3.qb.FIRST_SEED)
+    assert gh3.qb.rnd_next(mut r, 4u32) == 0u32
+    assert gh3.qb.rnd_next(mut r, 4u32) == 0u32
+    assert gh3.qb.rnd_next(mut r, 0x7ff9u32) == 10261u32
+    assert gh3.qb.rnd_next(mut r, 2u32) == 0u32
+}
+
+test "boss: card selection rolls once at the first star gem of a phrase" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp = b_start_chart(chart, 3u32)
+    let b = bp.0
+    let p = bp.1
+    // The rhythm phrase starts at 1000 ms; its first star gem is created at
+    // trigger 0 plus the lane delay (2 frames for this chart), which consumes
+    // one Mth::Rnd(total) for bossbattle_select. No other draw happens first.
+    gh3.boss.update_before(mut b, chart, 0.0f32, 16.6667f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.creation_sel[1u64] == -1i32
+    gh3.boss.update_before(mut b, chart, 50.0f32, 16.6667f32, 0u32, 0.0f32, false, false, mut p)
+    let r = gh3.qb.initial_rng(gh3.qb.FIRST_SEED)
+    let roll = gh3.qb.rnd_next(mut r, 40u32) // Slash expert: four allowed cards * 10
+    let expected = gh3.boss.select_from_roll(gh3.boss.KIND_SLASH, 3u32, 0xffffffffu32, 0xffffffffu32, roll)
+    assert b.creation_sel[1u64] == expected.to_i32()
+    assert b.p2_card[0u64] == (expected + 1u32).to_u8()
+    let rn = gh3.qb.rnd_next(mut r, 777u32)
+    let br = b.rng
+    assert gh3.qb.rnd_next(mut br, 777u32) == rn
+}
+
+test "boss: flicker_on tag state machine and flicker_off draws match LaunchGemEvent" {
+    // Find a seed whose first Rnd(10000) is over 0.5 so the gem starts hidden.
+    let seed = 1u32
+    let found = false
+    for s in 1u32..200u32 {
+        if found { break }
+        let r = gh3.qb.initial_rng(s)
+        let v = gh3.qb.rnd_next(mut r, 10000u32)
+        if v.to_f32() * 0.0001f32 > 0.5f32 {
+            seed = s
+            found = true
+        }
+    }
+    assert found
+    let b = gh3.boss.Boss {}
+    b.difficulty = 3u32
+    gh3.boss.set_seed(mut b, seed)
+    gh3.boss.test_add_gem(mut b, 0u32, 0u8, 0u32, 0u32, true, 0.0f32, 1.0e9f32)
+    let r = gh3.qb.initial_rng(seed)
+    let exp_tag = 0i32
+    let exp_hidden = false
+    let saw_hidden = false
+    let saw_show = false
+    for step in 0u32..24u32 {
+        gh3.boss.test_launch_flicker(mut b, 0u32, true, 0.0f32)
+        let f20 = gh3.qb.rnd_next(mut r, 10000u32).to_f32() * 0.0001f32
+        let fp = (3u32 + gh3.qb.rnd_next(mut r, 3u32)).to_i32()
+        let r21 = (3u32 + gh3.qb.rnd_next(mut r, 3u32)).to_i32()
+        if exp_tag == 0i32 {
+            exp_tag = if f20 > 0.5f32 { fp } else { -r21 }
+        } else if exp_tag > 0i32 {
+            exp_tag -= 1i32
+            exp_hidden = true
+            if exp_tag == 0i32 { exp_tag = -r21 }
+        } else {
+            exp_tag += 1i32
+            exp_hidden = false
+            if exp_tag == 0i32 { exp_tag = fp }
+        }
+        assert b.gems[0u64].flicker == exp_tag
+        assert b.gems[0u64].hidden == exp_hidden
+        if exp_hidden { saw_hidden = true }
+        if saw_hidden && !exp_hidden { saw_show = true }
+    }
+    assert saw_hidden && saw_show
+
+    // flicker_off shows every mover but still burns 3 draws per mover.
+    let b2 = gh3.boss.Boss {}
+    b2.difficulty = 2u32
+    gh3.boss.set_seed(mut b2, gh3.qb.FIRST_SEED)
+    gh3.boss.test_add_gem(mut b2, 0u32, 0u8, 0u32, 1u32, false, 0.0f32, 1.0e9f32)
+    gh3.boss.test_add_gem(mut b2, 0u32, 1u8, 0u32, 2u32, false, 0.0f32, 1.0e9f32)
+    b2.gems[0u64].hidden = true
+    gh3.boss.test_launch_flicker(mut b2, 0u32, false, 0.0f32)
+    assert !b2.gems[0u64].hidden && !b2.gems[1u64].hidden
+    let r2 = gh3.qb.initial_rng(gh3.qb.FIRST_SEED)
+    for _g in 0u32..2u32 {
+        let _ = gh3.qb.rnd_next(mut r2, 10000u32)
+        let _ = gh3.qb.rnd_next(mut r2, 2u32)
+        let _ = gh3.qb.rnd_next(mut r2, 2u32)
+    }
+    assert gh3.qb.rnd_next(mut r2, 1234u32) == gh3.qb.rnd_next(mut b2.rng, 1234u32)
+}
+
+test "boss: DifficultyUp splices the chart stream and keeps runs and sustains" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp = b_start_chart(chart, 0u32) // easy target: difficulty up to medium
+    let b = bp.0
+    let p = bp.1
+    p.note_state[0u64] = gh3.play.NOTE_HIT
+    let h = gh3.play.Hold {}
+    h.active = true
+    h.pattern = 1u32
+    h.remaining_ms = 500.0f32
+    h.total_ms = 500.0f32
+    p.holds[0u64] = h
+    b.cards[3u64] = gh3.boss.P_DIFFICULTY_UP.to_u8()
+    b.card_count[1u64] = 1u32
+    b.ai_delay = 0i32
+    gh3.boss.update_before(mut b, chart, 1000.0f32, 16.6667f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.diffup_active[0u64] && p.difficulty == 1u32
+    // old easy notes < 1000 + scroll 2800 = 3800 retained (4); medium notes
+    // >= 3800 appended (4200, 6000): six virtual notes, medium suffix first.
+    assert p.note_count == 6u32
+    assert near(gh3.play.note_time_ms(p, chart, 4u32), 4200.0f32)
+    assert (gh3.play.note_raw_mask(p, chart, 4u32) & 31u32) == 2u32
+    assert p.note_state[0u64] == gh3.play.NOTE_HIT
+    assert p.holds[0u64].active
+    assert near(p.holds[0u64].remaining_ms, 500.0f32)
+    // Restore after 5 s: notes already in the stream (< 6033 + 2800) stay.
+    gh3.boss.update_before(mut b, chart, 6033.0f32, 16.6667f32, 0u32, 0.0f32, false, false, mut p)
+    assert !b.diffup_active[0u64] && p.difficulty == 0u32 && b.diffup_until[0u64] == -1.0f32
+    assert p.note_count == 6u32
+    assert near(gh3.play.note_time_ms(p, chart, 4u32), 4200.0f32)
+    assert p.holds[0u64].active
+}
+
+test "boss: DifficultyUp splices player 2 rhythm stream and restores" {
+    let chart = p2_splice_chart()
+    let bp = b_start_chart(chart, 0u32)
+    let b = bp.0
+    let p = bp.1
+    b.cards[0u64] = gh3.boss.P_DIFFICULTY_UP.to_u8()
+    b.card_count[0u64] = 1u32
+    gh3.boss.update_before(mut b, chart, 1000.0f32, 16.0f32, 0u32, 0.0f32, true, false, mut p)
+    assert b.rhythm_diff == 1u32
+    // easy < 1000 + 2800 (1000,2000,3000) + medium >= 3800 (4500,6000,7000)
+    assert b.rhythm_count == 6u32
+    assert near(gh3.boss.rhythm_time_ms(b, chart, 3u32), 4500.0f32)
+    assert (gh3.boss.rhythm_raw_mask(b, chart, 3u32) & 31u32) == 2u32
+    assert near(gh3.boss.rhythm_time_ms(b, chart, 5u32), 7000.0f32)
+    // Restore at 6033: boundary 8833 keeps all six stream notes and appends
+    // easy's 9000 note at the end.
+    gh3.boss.update_before(mut b, chart, 6033.0f32, 16.0f32, 0u32, 0.0f32, false, false, mut p)
+    assert b.rhythm_diff == 0u32
+    assert b.rhythm_count == 7u32
+    assert near(gh3.boss.rhythm_time_ms(b, chart, 6u32), 9000.0f32)
+    assert (gh3.boss.rhythm_raw_mask(b, chart, 6u32) & 31u32) == 1u32
+}
+
+test "boss: rhythm player 2 strums every fourth hammer and cutoff releases pattern" {
+    let chart = p2_rules_chart()
+    let bp = b_start_chart(chart, 3u32)
+    let b = bp.0
+    let p = bp.1
+    let dt = 1000.0f32 / 60.0f32
+    // 0..3833 ms covers all six notes (plus their late windows).
+    for f in 0u32..231u32 {
+        let t = f.to_f32() * dt
+        step_both(mut b, chart, mut p, t, dt)
+        if f == 174u32 {
+            // First CheckButtonsBoss fires at 3000 - 116 ms (frame 174) with
+            // length 300: cutoff = 1.0 + 0.3, minus this frame's delta.
+            assert near(b.p2_cutoff, 1.3f32 - dt / 1000.0f32)
+        }
+    }
+    assert b.p2_cur == 6u32
+    assert near(b.p2_health, 1.0f32 + 6.0f32 * 0.008f32)
+    assert b.p2_hammer_count == 0u32
+    // Keep stepping past the last cutoff (trigger at 3500-116 + 1000 ms).
+    for f in 231u32..330u32 {
+        let t = f.to_f32() * dt
+        step_both(mut b, chart, mut p, t, dt)
+    }
+    assert b.p2_boss_pattern == 0u32
+}
+
+test "boss: attack presentation timers, card fly-in and steal phases" {
+    let chart = b_chart(gh3.boss.KIND_SLASH, 100000i32)
+    let bp = b_start_chart(chart, 3u32)
+    let b = bp.0
+    let p = bp.1
+    // Card award via a completed P1 star phrase: tag captured at star gem birth
+    // is used as battle_gem; the card flies in over 0.3 s.
+    b.p1_card[0u64] = (gh3.boss.P_LIGHTNING + 1u32).to_u8()
+    p.event_count = 1u32
+    p.events[0u64] = gh3.play.Event { kind: gh3.play.EV_PHRASE, lanes: 1u8, note: 0u32 }
+    gh3.boss.update_after(mut b, chart, 1000.0f32, mut p)
+    assert b.card_count[0u64] == 1u32 && b.cards[0u64] == gh3.boss.P_LIGHTNING.to_u8()
+    assert b.ready_at[0u64] == 1000.0f32 && b.ready_sel[0u64] == gh3.boss.P_LIGHTNING.to_u8()
+    let (sx, sy, _ss) = gh3.boss.card_draw_state(b, 0u32, 0u32, 1000.0f32)
+    let (tx, ty, ts) = gh3.boss.card_slot(0u32, 1u32, 0u32)
+    assert sx != tx || sy != ty
+    let (mx, my, ms) = gh3.boss.card_draw_state(b, 0u32, 0u32, 1150.0f32)
+    assert near(mx, (sx + tx) * 0.5f32) || near(my, (sy + ty) * 0.5f32)
+    let (ex, ey, es) = gh3.boss.card_draw_state(b, 0u32, 0u32, 1400.0f32)
+    assert near(ex, tx) && near(ey, ty) && near(es, ts)
+    let _ = ms
+    // Triggering Lightning starts shake/flicker and the attack bolt timer.
+    gh3.boss.update_before(mut b, chart, 1500.0f32, 16.6667f32, 0u32, 0.0f32, true, false, mut p)
+    assert b.card_count[0u64] == 0u32
+    assert b.bolt_at[0u64] == 1500.0f32
+    assert b.shake_until[1u64] == 1500.0f32 + 7500.0f32
+    assert b.shake_start_ms[1u64] == 1500.0f32
+    assert b.flicker_running[1u64]
+    assert b.hammer_start[1u64] == 1500.0f32
+
+    // Steal: victim's top card is taken after the open hand (500 ms) and added
+    // to the attacker at the end (1500 ms).
+    let bp2 = b_start_chart(chart, 3u32)
+    let b2 = bp2.0
+    let p2 = bp2.1
+    b2.cards[0u64] = gh3.boss.P_POWERUP_STEAL.to_u8()
+    b2.card_count[0u64] = 1u32
+    b2.cards[3u64] = gh3.boss.P_WHAMMY_ATTACK.to_u8()
+    b2.card_count[1u64] = 1u32
+    b2.ai_delay = 100i32
+    gh3.boss.update_before(mut b2, chart, 0.0f32, 16.6667f32, 0u32, 0.0f32, true, false, mut p2)
+    assert b2.steal_active && b2.steal_victim == 1u32
+    gh3.boss.update_before(mut b2, chart, 600.0f32, 16.6667f32, 0u32, 0.0f32, false, false, mut p2)
+    assert b2.card_count[1u64] == 0u32 && b2.steal_got
+    assert b2.card_count[0u64] == 0u32
+    gh3.boss.update_before(mut b2, chart, 1700.0f32, 16.6667f32, 0u32, 0.0f32, false, false, mut p2)
+    assert !b2.steal_active && b2.card_count[0u64] == 1u32
+    assert b2.cards[0u64] == gh3.boss.P_WHAMMY_ATTACK.to_u8()
+}

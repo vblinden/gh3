@@ -1,0 +1,724 @@
+namespace gh3.menugame
+
+// The CHEATS options category: create_cheats_menu in MenuState.sub_vm, its
+// focus/highlight, locked/unlocked row text and the pad_choose toggles.
+
+const CHDT: f32 = 1.0f32 / 60.0f32
+const CHUP: u32 = 1u32 << 9u32
+const CHDOWN: u32 = 1u32 << 10u32
+const CHACCEPT: u32 = 1u32 << 13u32
+const CHBACK: u32 = 1u32 << 14u32
+const CHSTRUM: u32 = 1u32 << 5u32
+const CHSTART: u32 = 1u32 << 8u32
+const CHRIGHT: u32 = 1u32 << 12u32
+
+fn chkey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn chfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn chnear(a: f32, b: f32) -> bool { a - b < 0.02f32 && b - a < 0.02f32 }
+fn chabout(a: f32, b: f32) -> bool { a - b < 0.6f32 && b - a < 0.6f32 }
+
+fn ch_art_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn ch_by(vm: gh3.qb.Vm, name: str) -> gh3.qb.Element {
+    gh3.qb.element(vm, chkey(name))
+}
+
+fn ch_abs_x(vm: gh3.qb.Vm, id: u32) -> f32 { gh3.qb.placed(vm, id).x }
+fn ch_abs_y(vm: gh3.qb.Vm, id: u32) -> f32 { gh3.qb.placed(vm, id).y }
+
+fn ch_updates(mut vm: gh3.qb.Vm, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut vm, blob, 0.0, CHDT) }
+}
+
+fn ch_text_is(vm: gh3.qb.Vm, blob: [u8], id: u32, text: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    let have = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = text
+    if have.len() != want.len() { return false }
+    for i in 0u64..have.len() { if have[i] != want[i] { return false } }
+    true
+}
+
+fn ch_tag(vm: gh3.qb.Vm, section: str, key: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_tag(vm, chkey(section), chkey(key)))
+}
+
+/// Set a scalar global tag in the main menu VM (stands in for a save file's
+/// unlocked cheats; setup_user_option_tags starts them all at 0).
+fn ch_set_tag(mut vm: gh3.qb.Vm, section: str, key: str, v: i32) {
+    let sec = chkey(section)
+    let k = chkey(key)
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == sec && vm.global_tags[i.to_u64()].key == k {
+            vm.global_tags[i.to_u64()].value = gh3.qb.int(v)
+            return
+        }
+    }
+}
+
+fn ch_open(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+}
+
+fn ch_enter(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    while st.option != 8u32 {
+        assert gh3.qb.menu_step_options(mut st, blob, CHDOWN) == gh3.qb.OPT_NONE
+    }
+    assert gh3.qb.menu_step_options(mut st, blob, CHACCEPT) == gh3.qb.OPT_ACCEPT
+    assert st.hint_item == 0u32
+    assert gh3.qb.option_sub_kind(st.option) == gh3.qb.SUB_CHEATS
+    gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHEATS)
+}
+
+fn ch_focusable_count(vm: gh3.qb.Vm, menu: str) -> u32 {
+    let parent = chkey(menu)
+    let n = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && gh3.qb.focusable(vm, e.id) { n += 1u32 }
+    }
+    n
+}
+
+fn ch_set_global(mut vm: gh3.qb.Vm, name: str, v: gh3.qb.Value) {
+    assert gh3.qb.set_global(mut vm, chkey(name), v)
+}
+
+/// Strum one held-fret pattern on the Enter Cheat screen: press strum, keep
+/// the frets held through create_cheat_guitar_strum's two-frame wait, then
+/// update so GetHeldPattern runs.
+fn ch_strum(mut st: gh3.qb.MenuState, blob: [u8], pattern: u32) {
+    st.sub_vm.input_bits = ch_frets(pattern)
+    assert gh3.qb.menu_step_sub(mut st, blob, CHSTRUM) == gh3.qb.SUB_STEP_ACCEPT
+    ch_updates(mut st.sub_vm, blob, 4u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    st.sub_vm.input_bits = 0u32
+}
+
+test "cheats menu builds from create_cheats_menu and shows locked cheats" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ch_open(mut st, blob, art)
+    assert ch_enter(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub == gh3.qb.MENU_OPTION_SUB && st.sub_kind == gh3.qb.SUB_CHEATS && st.sub_built
+    assert gh3.qb.element_count(st.sub_vm) == 43u32
+    assert ch_focusable_count(st.sub_vm, "cheats_vmenu") == 8u32
+}
+
+fn ch_word_w(s: str) -> f32 {
+    let t: [u8] = s
+    let w = 0.0f32
+    let units = 0u32
+    for i in 0u64..t.len() {
+        if t[i] == ' ' {
+            w += gh3.art.FONT_TEXT_A4_SPACE.to_f32()
+        } else {
+            let k = gh3.art.FONT_TEXT_A4_CHARS[t[i].to_u64()].to_u64()
+            w += gh3.art.FONT_TEXT_A4_W[k].to_f32()
+        }
+        units += 1u32
+        if units > 1u32 { w += 1.0f32 }
+    }
+    w
+}
+
+fn ch_has_text(vm: gh3.qb.Vm, blob: [u8], s: str) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if (e.kind == gh3.qb.KIND_TEXT || e.kind == gh3.qb.KIND_TEXTBLOCK) && e.text_len > 0u32 {
+            if ch_text_is(vm, blob, e.id, s) { return true }
+        }
+    }
+    false
+}
+
+fn ch_int(vm: gh3.qb.Vm, name: str) -> i32 {
+    gh3.qb.number(gh3.qb.global_value(vm, chkey(name))).to_i32()
+}
+
+/// The port's input bits for a GH3 held pattern (G=1<<16 .. O=1).
+fn ch_frets(pattern: u32) -> u32 {
+    let b = 0u32
+    if pattern & 0x10000u32 != 0u32 { b |= 1u32 }
+    if pattern & 0x1000u32 != 0u32 { b |= 2u32 }
+    if pattern & 0x100u32 != 0u32 { b |= 4u32 }
+    if pattern & 0x10u32 != 0u32 { b |= 8u32 }
+    if pattern & 1u32 != 0u32 { b |= 16u32 }
+    b
+}
+
+/// One item of a global array of structs' array field (the disc's
+/// guitar_hero_cheats[cheat].unlock_pattern[item]).
+fn ch_pattern(vm: gh3.qb.Vm, blob: [u8], cheat_index: u32, item: u32) -> u32 {
+    gh3.qb.global_array_member_item(vm, blob, chkey("guitar_hero_cheats"), cheat_index,
+        chkey("unlock_pattern"), item).a
+}
+
+fn ch_global(vm: gh3.qb.Vm, name: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_value(vm, chkey(name)))
+}
+
+fn ch_unlock_all(mut st: gh3.qb.MenuState) {
+    ch_set_tag(mut st.vm, "user_options", "unlock_Cheat_AirGuitar", 1)
+    ch_set_tag(mut st.vm, "user_options", "unlock_Cheat_PerformanceMode", 1)
+    ch_set_tag(mut st.vm, "user_options", "unlock_Cheat_Hyperspeed", 1)
+    ch_set_tag(mut st.vm, "user_options", "unlock_Cheat_NoFail", 1)
+    ch_set_tag(mut st.vm, "user_options", "unlock_Cheat_EasyExpert", 1)
+    ch_set_tag(mut st.vm, "user_options", "unlock_Cheat_PrecisionMode", 1)
+    ch_set_tag(mut st.vm, "user_options", "unlock_Cheat_LargeGems", 1)
+}
+
+test "cheats menu layout, textures, fonts, warning and locked rows" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ch_open(mut st, blob, art)
+    assert ch_enter(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(st.sub_vm) == 43u32
+    assert ch_focusable_count(st.sub_vm, "cheats_vmenu") == 8u32
+
+    // All seven cheat rows show 'locked' on a fresh tag store, plus the
+    // enter-cheat row.
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "locked")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_AirGuitar_Text"), "locked")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_Hyperspeed_Text"), "locked")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PerformanceMode_Text"), "locked")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_EasyExpert_Text"), "locked")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PrecisionMode_Text"), "locked")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_LargeGems_Text"), "locked")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_EnterCheat_Text"), "enter cheat")
+    assert ch_has_text(st.sub_vm, blob, "CHEATS")
+    assert ch_has_text(st.sub_vm, blob, "SELECT")
+    assert ch_has_text(st.sub_vm, blob, "BACK")
+    assert ch_has_text(st.sub_vm, blob, "UP/DOWN")
+
+    // Rows laid out left/top from menu_pos (360, 203) with scale .73/.9 and
+    // -3 spacing: first row top left at x 360, centre y 217.6.
+    let nofail = ch_by(st.sub_vm, "Cheat_NoFail_Text")
+    let enterse = ch_by(st.sub_vm, "Cheat_EnterCheat_Text")
+    assert gh3.qb.KIND_TEXT == nofail.kind && gh3.qb.KIND_TEXT == enterse.kind
+    assert chabout(gh3.qb.placed(st.sub_vm, nofail.id).x, 359.75)
+    assert chabout(gh3.qb.placed(st.sub_vm, nofail.id).y, 217.6)
+    assert chnear(nofail.scale_x, 0.73) && chnear(nofail.scale_y, 0.73)
+    assert chnear(enterse.scale_x, 0.9) && chabout(gh3.qb.placed(st.sub_vm, enterse.id).y, 404.4)
+    let hmenu = ch_by(st.sub_vm, "cheats_vmenu")
+    assert hmenu.kind == gh3.qb.KIND_VMENU
+    assert chnear(hmenu.rot_angle, 1.0)
+    let scroller = ch_by(st.sub_vm, "cheats_scroll")
+    assert scroller.kind == gh3.qb.KIND_VSCROLLINGMENU
+    assert chnear(gh3.qb.placed(st.sub_vm, scroller.id).x, 360.0)
+    assert chnear(gh3.qb.placed(st.sub_vm, scroller.id).y, 203.0)
+
+    // The highlight moved to the first row's hardcoded focus position and
+    // its width is the row's measured width + 22, height 30.
+    let hl = ch_by(st.sub_vm, "cheats_hilite")
+    assert hl.texture == chkey("white")
+    assert chnear(hl.target_x, 350.0) && chnear(hl.target_y, 217.0) && chnear(hl.time, 0.025)
+    let locked_w = (ch_word_w("locked") * 0.73f32).to_i32().to_f32()
+    assert chnear(hl.dims_x * hl.scale_x, locked_w + 22.0)
+    assert chnear(hl.dims_y * hl.scale_y, 30.0)
+
+    // Textures and the warning textblock (text_a6 -> text_a4 fallback, PS2
+    // warning, allow_expansion box 1400 wide, one line high).
+    assert ch_by(st.sub_vm, "menu_backdrop").texture == chkey("Venue_BG")
+    assert ch_by(st.sub_vm, "guitar_sprite").texture == chkey("training_guitar")
+    assert ch_by(st.sub_vm, "cheats_warning").texture == chkey("Control_pill_body")
+    let warn = ch_by(st.sub_vm, "first_warning")
+    assert warn.kind == gh3.qb.KIND_TEXTBLOCK
+    assert warn.font == chkey("text_a4")
+    assert chnear(warn.dims_x, 1400.0) && chnear(warn.dims_y, 40.0)
+    assert ch_text_is(st.sub_vm, blob, warn.id,
+        "WARNING: Some active cheats do not work in career modes. ")
+    let warn_sprite = ch_by(st.sub_vm, "cheats_warning")
+    assert chnear(warn_sprite.dims_x * warn_sprite.scale_x, 1400.0)
+    assert chnear(warn_sprite.dims_y * warn_sprite.scale_y, 80.0)
+    // Warning container starts hidden and all cheat globals are locked (-1).
+    let warn_cont = ch_by(st.sub_vm, "cheats_warning_container")
+    assert chnear(warn_cont.alpha, 0.0)
+    assert ch_int(st.sub_vm, "cheat_nofail") == -1
+    assert ch_int(st.sub_vm, "cheat_easyexpert") == -1
+    // The other cheat globals stay at their blob values (-1) while locked.
+    assert ch_int(st.sub_vm, "Cheat_AirGuitar") == -1
+    assert ch_int(st.sub_vm, "Cheat_Hyperspeed") == -1
+    assert ch_int(st.sub_vm, "cheat_performancemode") == -1
+    assert ch_int(st.sub_vm, "Cheat_PrecisionMode") == -1
+    assert ch_int(st.sub_vm, "Cheat_LargeGems") == -1
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chnear(gh3.qb.placed(st.sub_vm, hl.id).x, 350.0)
+    assert chnear(gh3.qb.placed(st.sub_vm, hl.id).y, 217.0)
+}
+
+test "cheats focus movement, enter-cheat hint and Back" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ch_open(mut st, blob, art)
+    assert ch_enter(mut st, blob, art)
+    ch_updates(mut st.sub_vm, blob, 2u32)
+
+    // Down moves through the rows to the script's hardcoded focus targets.
+    let xs: [f32; 8] = [350.0, 350.0, 350.0, 349.0, 349.0, 349.0, 349.0, 349.0]
+    let ys: [f32; 8] = [217.0, 244.0, 270.0, 296.0, 321.0, 348.0, 377.0, 404.0]
+    for i in 1u32..8u32 {
+        assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+        assert st.sub_focus == i && st.sub_vm.error == gh3.qb.OK
+        let h = ch_by(st.sub_vm, "cheats_hilite")
+        assert chnear(h.target_x, xs[i.to_u64()]) && chnear(h.target_y, ys[i.to_u64()])
+        assert chnear(h.time, 0.025)
+        ch_updates(mut st.sub_vm, blob, 2u32)
+        assert chnear(gh3.qb.placed(st.sub_vm, h.id).x, xs[i.to_u64()])
+        assert chnear(gh3.qb.placed(st.sub_vm, h.id).y, ys[i.to_u64()])
+    }
+    // Down wraps Enter Cheat -> No Fail; Up wraps back.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 0u32 && chnear(ch_by(st.sub_vm, "cheats_hilite").target_y, 217.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, CHUP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 7u32 && chnear(ch_by(st.sub_vm, "cheats_hilite").target_y, 404.0)
+
+    // Enter on 'enter cheat' zooms the guitar in (cheats_zoomin_guitar).
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK && st.hint_item == 0u32
+    assert ch_int(st.sub_vm, "entering_cheat") == 1
+    assert gh3.qb.element_exists(st.sub_vm, chkey("menu_new_cheat"))
+    assert gh3.qb.element_exists(st.sub_vm, chkey("vmenu_new_cheat"))
+    assert gh3.qb.element_exists(st.sub_vm, chkey("cheats_container"))
+    assert gh3.qb.element_exists(st.sub_vm, chkey("guitar_sprite"))
+    assert !gh3.qb.element_exists(st.sub_vm, chkey("cheats_scroll"))
+    assert !gh3.qb.element_exists(st.sub_vm, chkey("cheats_hilite"))
+    // Guitar sprite morphs to x 140 over 0.75 s; helpers change.
+    assert chnear(ch_by(st.sub_vm, "guitar_sprite").target_x, 140.0)
+    assert chnear(ch_by(st.sub_vm, "guitar_sprite").target_y, 545.0)
+    assert chnear(ch_by(st.sub_vm, "guitar_sprite").time, 0.75)
+    assert ch_has_text(st.sub_vm, blob, "FINISH ENTERING CHEAT")
+    assert ch_has_text(st.sub_vm, blob, "UP/DOWN TO STRUM")
+    // cheats_watch_buttons waits 0.75 s, then creates the five pressed-note
+    // sprites and loops reading GetHeldPattern.
+    ch_updates(mut st.sub_vm, blob, 48u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element_exists(st.sub_vm, chkey("green_pressed_sprite"))
+    assert gh3.qb.element_exists(st.sub_vm, chkey("orange_pressed_sprite"))
+    assert gh3.qb.running(st.sub_vm) >= 1u32
+    // START finishes entering (cheats_zoomout_guitar) and rebuilds the menu.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHSTART) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "entering_cheat") == 0
+    assert gh3.qb.element_count(st.sub_vm) == 43u32
+    assert st.sub_focus == 0u32
+    assert !gh3.qb.element_exists(st.sub_vm, chkey("menu_new_cheat"))
+
+    // Back leaves the sub-screen; options keeps its built VM and CHEATS focus.
+    let bg = gh3.qb.element(st.options_vm, chkey("om_black_bg"))
+    assert chnear(bg.x, 488.0) && chnear(bg.y, 555.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, CHBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built && !st.sub_built
+    assert st.sub_kind == gh3.qb.SUB_NONE && st.option == 8u32
+    assert st.focus == 5u32 && st.vm.error == gh3.qb.OK
+    assert gh3.qb.element_exists(st.options_vm, chkey("om_text_9"))
+    assert chnear(gh3.qb.element(st.options_vm, chkey("om_black_bg")).x, 488.0)
+    assert chnear(gh3.qb.element(st.options_vm, chkey("om_black_bg")).y, 555.0)
+
+    // Re-entering rebuilds a fresh cheats screen starting at No Fail.
+    assert gh3.qb.menu_step_options(mut st, blob, CHACCEPT) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHEATS)
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 43u32
+    assert st.sub_focus == 0u32
+    let hl2 = ch_by(st.sub_vm, "cheats_hilite")
+    assert chnear(hl2.target_x, 350.0) && chnear(hl2.target_y, 217.0)
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "locked")
+
+    // Enter on a locked cheat runs toggle_cheat, which just rewrites 'locked'
+    // and hides the warning; no error and no state change.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK && st.hint_item == 0u32
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "locked")
+    assert ch_int(st.sub_vm, "cheat_nofail") == -1
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 0.0)
+}
+
+test "cheats toggles run the script pad_choose handlers and persist" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ch_open(mut st, blob, art)
+    ch_unlock_all(mut st)
+    assert ch_enter(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+
+    // Unlocked rows start OFF: create_cheats_menu turns the -1 globals into 2
+    // (and hyperspeed's into 0) and formats '<name>:OFF'.
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "no fail : OFF")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_AirGuitar_Text"), "air guitar : OFF")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_Hyperspeed_Text"), "hyperspeed : OFF")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PerformanceMode_Text"), "performance mode : OFF")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_EasyExpert_Text"), "easy expert : OFF")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PrecisionMode_Text"), "precision mode : OFF")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_LargeGems_Text"), "large gems : OFF")
+    assert ch_int(st.sub_vm, "cheat_nofail") == 2
+    assert ch_int(st.sub_vm, "Cheat_AirGuitar") == 2
+    assert ch_int(st.sub_vm, "Cheat_Hyperspeed") == 0
+    assert ch_int(st.sub_vm, "cheat_performancemode") == 2
+    assert ch_int(st.sub_vm, "cheat_easyexpert") == 2
+    assert ch_int(st.sub_vm, "Cheat_PrecisionMode") == 2
+    assert ch_int(st.sub_vm, "Cheat_LargeGems") == 2
+    // Long formatted names (20+ chars) fit the extended text store.
+    assert gh3.qb.element(st.sub_vm, chkey("Cheat_PerformanceMode_Text")).text_len == 22u32
+    assert chnear(ch_by(st.sub_vm, "first_warning").dims_y, 40.0)
+
+    // No Fail ON: global 1 and text. show_cheat_warning tests the bare names
+    // cheat_nofail/cheat_easyexpert, which resolve to their globals (see
+    // qb.blood resolve_name), so the warning container morphs to alpha 1.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "cheat_nofail") == 1
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "no fail : ON")
+    assert chnear(ch_by(st.sub_vm, "Cheat_NoFail_Text").dims_x, ch_word_w("no fail : ON"))
+    let warn_cont = ch_by(st.sub_vm, "cheats_warning_container")
+    assert chnear(warn_cont.time, 0.1) && chnear(warn_cont.target_x, 640.0)
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 1.0)
+    // OFF: global 2, text, check times restored.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_int(st.sub_vm, "cheat_nofail") == 2
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "no fail : OFF")
+    assert chnear(ch_global(st.sub_vm, "check_time_early"),
+        ch_global(st.sub_vm, "original_check_time_early"))
+    assert chnear(ch_global(st.sub_vm, "check_time_late"),
+        ch_global(st.sub_vm, "original_check_time_late"))
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 0.0)
+
+    // Air Guitar (row 1): ON/OFF; no warning for it.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_int(st.sub_vm, "Cheat_AirGuitar") == 1
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_AirGuitar_Text"), "air guitar : ON")
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 0.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_int(st.sub_vm, "Cheat_AirGuitar") == 2
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_AirGuitar_Text"), "air guitar : OFF")
+
+    // Hyperspeed (row 2) cycles 0 -> 1..5 -> 0 and formats the level.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    for i in 1u32..6u32 {
+        assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+        assert st.sub_vm.error == gh3.qb.OK
+        assert ch_int(st.sub_vm, "Cheat_Hyperspeed") == i.to_i32()
+    }
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_Hyperspeed_Text"), "hyperspeed : ON, 5")
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "Cheat_Hyperspeed") == 0
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_Hyperspeed_Text"), "hyperspeed : OFF")
+
+    // Performance Mode (row 3): a 19-character ON.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_int(st.sub_vm, "cheat_performancemode") == 1
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PerformanceMode_Text"), "performance mode : ON")
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_int(st.sub_vm, "cheat_performancemode") == 2
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PerformanceMode_Text"), "performance mode : OFF")
+
+    // Easy Expert (row 4) doubles the hit windows; Precision Mode (row 5)
+    // halves them and turns Easy Expert back off.
+    let early = ch_global(st.sub_vm, "original_check_time_early")
+    let late = ch_global(st.sub_vm, "original_check_time_late")
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "cheat_easyexpert") == 1
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_EasyExpert_Text"), "easy expert : ON")
+    assert chnear(ch_global(st.sub_vm, "check_time_early"), early * 2.0)
+    assert chnear(ch_global(st.sub_vm, "check_time_late"), late * 2.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "Cheat_PrecisionMode") == 1
+    assert ch_int(st.sub_vm, "cheat_easyexpert") == 2
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PrecisionMode_Text"), "precision mode : ON")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_EasyExpert_Text"), "easy expert : OFF")
+    assert chnear(ch_global(st.sub_vm, "check_time_early"), early * 0.5)
+    assert chnear(ch_global(st.sub_vm, "check_time_late"), late * 0.5)
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "Cheat_PrecisionMode") == 2
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_PrecisionMode_Text"), "precision mode : OFF")
+    assert chnear(ch_global(st.sub_vm, "check_time_early"), early)
+    assert chnear(ch_global(st.sub_vm, "check_time_late"), late)
+
+    // Large Gems (row 6) multiplies the gem and whammy scales by large_gem_scale.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    let gs = ch_global(st.sub_vm, "gem_start_scale1_normal")
+    let ge = ch_global(st.sub_vm, "gem_end_scale1_normal")
+    let gs2 = ch_global(st.sub_vm, "gem_start_scale2_normal")
+    let ge2 = ch_global(st.sub_vm, "gem_end_scale2_normal")
+    let w1 = ch_global(st.sub_vm, "whammy_top_width1_normal")
+    let w2 = ch_global(st.sub_vm, "whammy_top_width2_normal")
+    let lgs = ch_global(st.sub_vm, "large_gem_scale")
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "Cheat_LargeGems") == 1
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_LargeGems_Text"), "large gems : ON")
+    assert chnear(ch_global(st.sub_vm, "gem_start_scale1"), gs * lgs)
+    assert chnear(ch_global(st.sub_vm, "gem_end_scale1"), ge * lgs)
+    assert chnear(ch_global(st.sub_vm, "gem_start_scale2"), gs2 * lgs)
+    assert chnear(ch_global(st.sub_vm, "gem_end_scale2"), ge2 * lgs)
+    assert chnear(ch_global(st.sub_vm, "whammy_top_width1"), w1 * lgs)
+    assert chnear(ch_global(st.sub_vm, "whammy_top_width2"), w2 * lgs)
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_int(st.sub_vm, "Cheat_LargeGems") == 2
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_LargeGems_Text"), "large gems : OFF")
+    assert chnear(ch_global(st.sub_vm, "gem_start_scale1"), gs)
+    assert chnear(ch_global(st.sub_vm, "whammy_top_width2"), w2)
+
+    // Enter Cheat (row 7) opens the zoom flow; START finishes and rebuilds
+    // the menu with No Fail focused.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 7u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK && ch_int(st.sub_vm, "entering_cheat") == 1
+    assert gh3.qb.menu_step_sub(mut st, blob, CHSTART) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_vm.error == gh3.qb.OK && st.sub_focus == 0u32
+    assert gh3.qb.element_count(st.sub_vm) == 43u32
+    assert ch_int(st.sub_vm, "Cheat_Hyperspeed") == 0
+
+    // Turn No Fail back on, leave, and check the cheat globals reached the
+    // main VM and survive re-entry (the script globals are per-VM here).
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_int(st.sub_vm, "cheat_nofail") == 1
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 1.0)
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert ch_int(st.vm, "cheat_nofail") == 1
+    assert gh3.qb.menu_step_sub(mut st, blob, CHBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert ch_int(st.vm, "cheat_nofail") == 1
+    assert gh3.qb.menu_step_options(mut st, blob, CHACCEPT) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHEATS)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "no fail : ON")
+    assert ch_int(st.sub_vm, "cheat_nofail") == 1
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 1.0)
+}
+
+test "cheats drawing: locked and unlocked rows match art and counts" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = ch_art_white()
+    let st = gh3.qb.MenuState {}
+    ch_open(mut st, blob, art)
+    assert ch_enter(mut st, blob, art)
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    gh3.draw.clear(mut fb, 0u32)
+    let a = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert a.no_font == 0u32 && a.no_texture == 0u32
+    // Sprites: Venue_BG, poster, 2 tapes + 2 shadows, guitar, hilite, 9 pill
+    // sprites = 17; texts: CHEATS, 8 rows, 3 helper labels, 3 buttons = 15;
+    // unseen: the 3 warning sprites and the warning text inside the alpha-0
+    // container = 4.
+    assert a.sprites == 17u32 && a.texts == 15u32 && a.unseen == 4u32
+    let lit = false
+    for i in 0u64..fb.len() { if fb[i] != 0u32 { lit = true; break } }
+    assert lit
+
+    // Unlock and turn No Fail on: the row text changes and
+    // show_cheat_warning morphs the warning container to alpha 1, so the
+    // warning sprites and text become drawn.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    ch_unlock_all(mut st)
+    assert gh3.qb.menu_step_options(mut st, blob, CHACCEPT) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CHEATS)
+    assert ch_int(st.sub_vm, "cheat_nofail") == 2
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "cheat_nofail") == 1
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "no fail : ON")
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 1.0)
+    gh3.draw.clear(mut fb, 0u32)
+    let b = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert b.no_font == 0u32 && b.no_texture == 0u32
+    assert b.sprites == 20u32 && b.texts == 16u32 && b.unseen == 0u32
+}
+
+
+test "Enter Cheat strums the disc's No Fail code and unlocks the row" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    ch_open(mut st, blob, art)
+    assert ch_enter(mut st, blob, art)
+    // focus starts at No Fail (0); Up wraps to Enter Cheat (7).
+    assert gh3.qb.menu_step_sub(mut st, blob, CHUP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 7u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK && ch_int(st.sub_vm, "entering_cheat") == 1
+    // A wrong first pattern does not unlock anything.
+    ch_strum(mut st, blob, 0x10000u32)
+    assert ch_int(st.sub_vm, "cheat_nofail") == -1
+    assert ch_tag(st.sub_vm, "user_options", "unlock_Cheat_NoFail") == 0.0
+    // The real No Fail unlock_pattern from guitar_hero_cheats (index 3,
+    // 13 held patterns) unlocks it, stores the user_options tag and sets the
+    // global to OFF (2).
+    for i in 0u32..13u32 {
+        let pat = ch_pattern(st.sub_vm, blob, 3u32, i)
+        assert pat != 0u32
+        ch_strum(mut st, blob, pat)
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert ch_int(st.sub_vm, "cheat_nofail") == 2
+    assert ch_tag(st.sub_vm, "user_options", "unlock_Cheat_NoFail") == 1.0
+    assert gh3.qb.element_exists(st.sub_vm, chkey("awardtext"))
+    assert ch_text_is(st.sub_vm, blob, chkey("awardtext"), "no fail")
+    assert gh3.qb.element_exists(st.sub_vm, chkey("awardtext_sub"))
+    assert ch_text_is(st.sub_vm, blob, chkey("awardtext_sub"), "unlocked")
+    // Tags and the cheat global reach the main VM.
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert ch_tag(st.vm, "user_options", "unlock_Cheat_NoFail") == 1.0
+    assert ch_int(st.vm, "cheat_nofail") == 2
+    // START finishes: the menu is rebuilt with No Fail unlocked but OFF,
+    // all seven rows' states visible, and No Fail at focus 0.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHSTART) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 43u32
+    assert st.sub_focus == 0u32
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "no fail : OFF")
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_AirGuitar_Text"), "locked")
+    assert ch_int(st.sub_vm, "cheat_nofail") == 2
+    // Accept toggles it ON; warning shows after its 0.1 s morph.
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert ch_text_is(st.sub_vm, blob, chkey("Cheat_NoFail_Text"), "no fail : ON")
+    assert ch_int(st.sub_vm, "cheat_nofail") == 1
+    ch_updates(mut st.sub_vm, blob, 8u32)
+    assert chnear(ch_by(st.sub_vm, "cheats_warning_container").alpha, 1.0)
+    let cs = gh3.qb.cheat_state(st.sub_vm)
+    assert cs.no_fail && !cs.air_guitar && !cs.performance && !cs.large_gems
+    assert chnear(cs.early_ms, 116.0) && chnear(cs.late_ms, 100.0)
+}
+
+test "cheat state feeds gameplay: Hyperspeed, Large Gems, Performance, Air Guitar" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let vm = gh3.qb.Vm {}
+    gh3.qb.init(mut vm, blob)
+    let d = gh3.qb.cheat_state(vm)
+    assert !d.no_fail && !d.easy_expert && !d.precision && d.hyperspeed == 0u32
+    assert !d.air_guitar && !d.performance && !d.large_gems
+    assert chnear(d.early_ms, 116.0) && chnear(d.late_ms, 100.0)
+    assert chnear(d.gem_start, 0.5) && chnear(d.whammy_top, 10.0)
+    // Hyperspeed scroll factors from guitar_difficulty.qb.q.
+    assert chnear(gh3.highway.travel_for(3u32, 0u32), 1500.0)
+    assert chnear(gh3.highway.travel_for(3u32, 1u32), 1320.0)
+    assert chnear(gh3.highway.travel_for(3u32, 2u32), 1245.0)
+    assert chnear(gh3.highway.travel_for(3u32, 3u32), 1170.0)
+    assert chnear(gh3.highway.travel_for(3u32, 4u32), 1095.0)
+    assert chnear(gh3.highway.travel_for(3u32, 5u32), 1020.0)
+    // Large Gems doubles gem scale (0.5 -> 1.0 start, 1.6 -> 3.2 end) and
+    // whammy half width (10 -> 20 top, 28 -> 56 at playline in 1280 units).
+    assert chnear(gh3.highway.gem_scale(d, 0.0), 0.5)
+    assert chnear(gh3.highway.gem_scale(d, 1.0), 1.6)
+    assert chnear(gh3.highway.sustain_half_width(d, 0.0), 7.5)
+    assert chnear(gh3.highway.sustain_half_width(d, 1.0), 21.0)
+    assert gh3.highway.whammy_glow_visible(d)
+    assert chnear(gh3.qb.hyperspeed_factor(3u32), 0.78)
+    // Set the globals the scripts set and read the state back.
+    ch_set_global(mut vm, "cheat_nofail", gh3.qb.int(1i32))
+    ch_set_global(mut vm, "cheat_easyexpert", gh3.qb.int(1i32))
+    ch_set_global(mut vm, "Cheat_PrecisionMode", gh3.qb.int(2i32))
+    ch_set_global(mut vm, "check_time_early", gh3.qb.float(0.232))
+    ch_set_global(mut vm, "check_time_late", gh3.qb.float(0.2))
+    ch_set_global(mut vm, "Cheat_Hyperspeed", gh3.qb.int(3i32))
+    ch_set_global(mut vm, "Cheat_AirGuitar", gh3.qb.int(1i32))
+    ch_set_global(mut vm, "cheat_performancemode", gh3.qb.int(1i32))
+    ch_set_global(mut vm, "Cheat_LargeGems", gh3.qb.int(1i32))
+    ch_set_global(mut vm, "gem_start_scale1", gh3.qb.float(1.0))
+    ch_set_global(mut vm, "whammy_top_width1", gh3.qb.float(20.0))
+    let c = gh3.qb.cheat_state(vm)
+    assert c.no_fail && c.easy_expert && !c.precision && c.hyperspeed == 3u32
+    assert c.air_guitar && c.performance && c.large_gems
+    assert chnear(c.early_ms, 232.0) && chnear(c.late_ms, 200.0)
+    assert chnear(gh3.highway.gem_scale(c, 0.0), 1.0)
+    assert chnear(gh3.highway.gem_scale(c, 1.0), 3.2)
+    assert chnear(gh3.highway.sustain_half_width(c, 0.0), 15.0)
+    assert chnear(gh3.highway.sustain_half_width(c, 1.0), 42.0)
+    assert !gh3.highway.whammy_glow_visible(c)
+    assert chnear(gh3.highway.travel_for(0u32, c.hyperspeed), 2500.0 * 0.78)
+    // Lag calibration tag helper used by game.begin.
+    gh3.qb.set_global_tag(mut vm, chkey("user_options"), chkey("lag_calibration"), gh3.qb.float(75.0))
+    assert chnear(gh3.qb.user_lag_calibration(vm), 75.0)
+}
+
+
+fn ch_enter_code(mut st: gh3.qb.MenuState, blob: [u8], cheat_index: u32, count: u32) {
+    assert gh3.qb.menu_step_sub(mut st, blob, CHUP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 7u32
+    assert gh3.qb.menu_step_sub(mut st, blob, CHACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK && ch_int(st.sub_vm, "entering_cheat") == 1
+    for i in 0u32..count {
+        let pat = ch_pattern(st.sub_vm, blob, cheat_index, i)
+        assert pat != 0u32
+        ch_strum(mut st, blob, pat)
+        assert st.sub_vm.error == gh3.qb.OK
+    }
+}
+
+test "Enter Cheat UnlockAll code unlocks the song lists" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    // UnlockAll (index 7, 21 patterns) unlocks the three song lists and
+    // bonus tier1, then spawns the award text.
+    let a = gh3.qb.MenuState {}
+    ch_open(mut a, blob, art)
+    assert ch_enter(mut a, blob, art)
+    ch_enter_code(mut a, blob, 7u32, 21u32)
+    assert a.sub_vm.error == gh3.qb.OK
+    assert a.sub_vm.tag_count > 10u32
+    assert gh3.qb.element_exists(a.sub_vm, chkey("awardtext"))
+    assert ch_text_is(a.sub_vm, blob, chkey("awardtext"), "unlocked all songs")
+    // The tags copy back to the main VM.
+    gh3.qb.menu_sync_sub_tags(mut a)
+    assert a.vm.tag_count == a.sub_vm.tag_count
+    assert a.vm.tag_count > 10u32
+}
+
+test "Enter Cheat UnlockAllEverything code unlocks every tag" {
+    let blob = provide { std.sys.Host } { chfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    // UnlockAllEverything (index 8, 13 patterns) unlocks every instrument,
+    // outfit, video and song; the tag store needs more than the old 512
+    // fields and MAX_RUN must allow the long tag loops.
+    let b = gh3.qb.MenuState {}
+    ch_open(mut b, blob, art)
+    assert ch_enter(mut b, blob, art)
+    ch_enter_code(mut b, blob, 8u32, 13u32)
+    assert b.sub_vm.error == gh3.qb.OK
+    assert b.sub_vm.tag_count > 512u32 && b.sub_vm.tag_count <= 2560u32
+    assert gh3.qb.element_exists(b.sub_vm, chkey("awardtext"))
+    assert ch_text_is(b.sub_vm, blob, chkey("awardtext"), "unlocked everything")
+    gh3.qb.menu_sync_sub_tags(mut b)
+    assert b.vm.tag_count == b.sub_vm.tag_count
+}

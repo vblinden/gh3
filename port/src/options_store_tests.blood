@@ -1,0 +1,443 @@
+namespace gh3.menugame
+
+// The store behind OPTIONS -> THE STORE: the disc's create_store_menu and
+// its category menus in MenuState.sub_vm.
+
+const STDT: f32 = 1.0f32 / 60.0f32
+const STUP: u32 = 1u32 << 9u32
+const STDOWN: u32 = 1u32 << 10u32
+const STLEFT: u32 = 1u32 << 11u32
+const STRIGHT: u32 = 1u32 << 12u32
+const STACCEPT: u32 = 1u32 << 13u32
+const STBACK: u32 = 1u32 << 14u32
+
+fn stkey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn stfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn stnear(a: f32, b: f32) -> bool { a - b < 0.05f32 && b - a < 0.05f32 }
+
+fn st_text_is(vm: gh3.qb.Vm, blob: [u8], id: u32, text: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    let have = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = text
+    if have.len() != want.len() { return false }
+    for i in 0u64..have.len() { if have[i] != want[i] { return false } }
+    true
+}
+
+fn st_text(vm: gh3.qb.Vm, blob: [u8], e: gh3.qb.Element) -> str {
+    if e.kind != gh3.qb.KIND_TEXT && e.kind != gh3.qb.KIND_TEXTBLOCK { return "" }
+    let b = gh3.qb.text_of(vm, blob, e)
+    if b.len() == 0u64 { return "" }
+    let v = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() { v.push(b[i]) }
+    std.text.from_utf8(v) ?? ""
+}
+
+fn st_tag(vm: gh3.qb.Vm, section: str, key: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_tag(vm, stkey(section), stkey(key)))
+}
+
+fn st_cash(vm: gh3.qb.Vm) -> f32 { st_tag(vm, "band1_info_p1_career", "cash") }
+
+fn st_set_cash(mut vm: gh3.qb.Vm, cash: i32) {
+    let sec = stkey("band1_info_p1_career")
+    let k = stkey("cash")
+    for i in 0u32..vm.tag_count {
+        if vm.global_tags[i.to_u64()].section == sec && vm.global_tags[i.to_u64()].key == k {
+            vm.global_tags[i.to_u64()] = gh3.qb.GlobalTag { section: sec, key: k, value: gh3.qb.int(cash) }
+        }
+    }
+}
+
+fn st_unlocked_count(vm: gh3.qb.Vm, kind: u32) -> u32 {
+    let n = 0u32
+    for i in 0u32..gh3.campaign.ITEMS {
+        if gh3.campaign.ITEM_KIND[i.to_u64()] == kind &&
+            gh3.qb.number(gh3.qb.global_tag(vm, stkey(gh3.campaign.ITEM_ID[i.to_u64()]), stkey("unlocked"))) > 0.0 {
+            n += 1u32
+        }
+    }
+    n
+}
+
+fn st_updates(mut vm: gh3.qb.Vm, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut vm, blob, 0.0, STDT) }
+}
+
+fn st_open(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+}
+
+fn st_enter(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    let ok = gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_STORE)
+    st_updates(mut st.sub_vm, blob, 20u32)
+    ok
+}
+
+fn st_enter_cat(mut st: gh3.qb.MenuState, blob: [u8], row: u32) {
+    st.sub_focus = row
+    assert gh3.qb.menu_step_sub(mut st, blob, STACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    st_updates(mut st.sub_vm, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+}
+
+fn st_row_ids(vm: gh3.qb.Vm) -> ([u32; 8], u32) {
+    let ids: [u32; 8] = [0u32; 8]
+    let n = 0u32
+    let menu = stkey("ms_vmenu")
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == menu && e.kind == gh3.qb.KIND_TEXT {
+            if n < 8u32 { ids[n.to_u64()] = e.id }
+            n += 1u32
+        }
+    }
+    (ids, n)
+}
+
+fn st_price_text(vm: gh3.qb.Vm, blob: [u8]) -> str {
+    st_text(vm, blob, gh3.qb.element(vm, stkey("store_price_tag_text")))
+}
+
+test "store: create_store_menu builds the hub, highlights GUITARS and lays rows on hilite_pos" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        assert gh3.qb.option_sub_kind(6u32) == gh3.qb.SUB_STORE
+        assert st_enter(mut st, blob, art)
+        assert st.sub == gh3.qb.MENU_OPTION_SUB && st.sub_built && st.sub_kind == gh3.qb.SUB_STORE
+        assert st.store_screen == gh3.qb.STORE_HUB && st.sub_vm.error == gh3.qb.OK
+        assert gh3.qb.element_count(st.sub_vm) == 39u32
+        // options_menu_flow's set_store_came_from_options set game_mode to
+        // p1_career and called progression_pop_current before the menu opened.
+        assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, stkey("progression_pop_count"))) == 1.0
+        assert st_tag(st.sub_vm, "Progression", "current_gamemode") != 0.0
+        // Tag store from campaign_meta: new-save cash, sale flags, item states.
+        assert st_cash(st.sub_vm) == 0.0
+        assert st_tag(st.sub_vm, "Instrument_focus01", "unlocked") == 0.0
+        assert st_tag(st.sub_vm, "Instrument_focus01", "unlocked_for_purchase") == 1.0
+        assert st_tag(st.sub_vm, "avalancha", "unlocked") == 0.0
+        assert st_tag(st.sub_vm, "Guitarist_Slash_Outfit1_Style1", "unlocked_for_purchase") == 0.0
+        assert st_tag(st.sub_vm, "Guitarist_Fowlvis_Outfit1_Style1", "unlocked_for_purchase") == 1.0
+
+        let (rows, n) = st_row_ids(st.sub_vm)
+        assert n == 7u32
+        let labels: [str; 7] = ["GUITARS", "FINISHES", "SONGS", "CHARACTERS", "OUTFITS", "STYLES", "VIDEOS"]
+        for i in 0u32..7u32 { assert st_text_is(st.sub_vm, blob, rows[i.to_u64()], labels[i.to_u64()]) }
+        let row0 = gh3.qb.element(st.sub_vm, rows[0])
+        let p0 = gh3.qb.placed(st.sub_vm, rows[0])
+        assert row0.rgba == 0x7f000040u32   // menu_focus_color [128 0 0 255] halved
+        let row1 = gh3.qb.element(st.sub_vm, rows[1])
+        assert row1.rgba == 0x7f1e325au32   // menu_unfocus_color [180 100 60 255] halved
+        // The row anchors sit a full row height below menu_pos y=90, which
+        // puts the GUITARS glyph inside the first hilite bar at (897, 155).
+        assert stnear(p0.x, 893.94f32) && stnear(p0.y, 143.2f32)
+        let hilite = gh3.qb.element(st.sub_vm, stkey("store_hilite_container"))
+        assert stnear(hilite.x, 897.0f32) && stnear(hilite.y, 155.0f32)
+        assert st_text_is(st.sub_vm, blob, stkey("store_cash_text"), "$0")
+        assert gh3.qb.element_exists(st.sub_vm, stkey("store_frame_container"))
+        let row1_2 = gh3.qb.element(st.sub_vm, rows[1])
+        assert stnear(row1_2.x - row0.x, 0.0f32)
+        assert stnear(row1_2.y - row0.y, row0.dims_y * row0.scale_y - 4.0f32)
+    }
+}
+
+test "store: hub focus moves with wrap, highlight follows, Back leaves to options" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        assert st_enter(mut st, blob, art)
+        let (rows, _n) = st_row_ids(st.sub_vm)
+        let hilite_id = stkey("store_hilite_container")
+
+        // Down moves GUITARS -> FINISHES; focus/unfocus handlers change colors
+        // and menu_store_focus moves the highlight to hilite_pos[1].
+        assert gh3.qb.menu_step_sub(mut st, blob, STDOWN) == gh3.qb.SUB_STEP_MOVE
+        assert st.sub_focus == 1u32 && st.sub_vm.error == gh3.qb.OK
+        assert gh3.qb.element(st.sub_vm, rows[0]).rgba == 0x7f1e325au32
+        assert gh3.qb.element(st.sub_vm, rows[1]).rgba == 0x7f000040u32
+        let hl = gh3.qb.element(st.sub_vm, hilite_id)
+        assert stnear(hl.target_x, 897.0f32) && stnear(hl.target_y, 204.0f32)
+
+        // Up wraps from GUITARS to VIDEOS (row 6), with hilite_pos[6].
+        assert gh3.qb.menu_step_sub(mut st, blob, STUP) == gh3.qb.SUB_STEP_MOVE
+        assert gh3.qb.menu_step_sub(mut st, blob, STUP) == gh3.qb.SUB_STEP_MOVE
+        assert st.sub_focus == 6u32
+        assert gh3.qb.element(st.sub_vm, rows[6]).rgba == 0x7f000040u32
+        assert gh3.qb.element(st.sub_vm, rows[0]).rgba == 0x7f1e325au32
+        let hl2 = gh3.qb.element(st.sub_vm, hilite_id)
+        assert stnear(hl2.target_x, 897.0f32) && stnear(hl2.target_y, 450.0f32)
+
+        // Down wraps back to GUITARS.
+        assert gh3.qb.menu_step_sub(mut st, blob, STDOWN) == gh3.qb.SUB_STEP_MOVE
+        assert st.sub_focus == 0u32
+
+        // Back on the hub asks the host to leave; menu_exit_sub returns to
+        // options with its built menu intact.
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_BACK
+        gh3.qb.menu_exit_sub(mut st)
+        assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built
+        assert gh3.qb.element_exists(st.options_vm, stkey("om_black_bg"))
+    }
+}
+
+test "store: every category script builds, handles input and Back rebuilds the hub" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        assert st_enter(mut st, blob, art)
+        let screens: [u32; 7] = [
+            gh3.qb.STORE_GUITARS, gh3.qb.STORE_FINISHES, gh3.qb.STORE_SONGS,
+            gh3.qb.STORE_CHARACTERS, gh3.qb.STORE_OUTFITS, gh3.qb.STORE_STYLES, gh3.qb.STORE_VIDEOS,
+        ]
+        let counts: [u32; 7] = [42u32, 42u32, 44u32, 37u32, 37u32, 37u32, 40u32]
+        for row in 0u32..7u32 {
+            st_enter_cat(mut st, blob, row)
+            assert st.store_screen == screens[row.to_u64()]
+            assert gh3.qb.element_count(st.sub_vm) == counts[row.to_u64()]
+            // Back in a category returns to the hub.
+            assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+            st_updates(mut st.sub_vm, blob, 20u32)
+            assert st.store_screen == gh3.qb.STORE_HUB && st.sub_vm.error == gh3.qb.OK
+            assert gh3.qb.element_count(st.sub_vm) == 39u32
+            assert gh3.qb.element_exists(st.sub_vm, stkey("ms_scroll"))
+        }
+    }
+}
+
+test "store: category handlers move selection and update price/title text" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        assert st_enter(mut st, blob, art)
+
+        // SONGS: pad_left calls store_songs_right (+1), pad_right store_songs_left.
+        st_enter_cat(mut st, blob, 2u32)
+        assert st_text_is(st.sub_vm, blob, stkey("store_song_title"), "Avalancha")
+        assert st_text_is(st.sub_vm, blob, stkey("store_song_artist"), "Heroes del Silencio")
+        assert st_price_text(st.sub_vm, blob) == "$500"
+        assert gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("store_song_artist"), stkey("song_index"))) == 0.0
+        assert gh3.qb.menu_step_sub(mut st, blob, STLEFT) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 120u32)   // finish the 1.5 s blurb fade-in
+        assert gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("store_song_artist"), stkey("song_index"))) == 1.0
+        assert st.sub_vm.error == gh3.qb.OK
+        // The album art/artist/title changed, and the block description (made
+        // by select_guitar_scroll_instrument_info with line_spacing 1.25) faded in.
+        assert !st_text_is(st.sub_vm, blob, stkey("store_song_title"), "Avalancha")
+        let found = false
+        for i in 0u32..gh3.qb.element_count(st.sub_vm) {
+            let e = gh3.qb.element_at(st.sub_vm, i)
+            if e.kind == gh3.qb.KIND_TEXTBLOCK && e.line_spacing > 1.2f32 && e.alpha > 0.99 {
+                found = true
+            }
+        }
+        assert found
+        assert gh3.qb.menu_step_sub(mut st, blob, STRIGHT) == gh3.qb.SUB_STEP_MOVE
+        assert st_text_is(st.sub_vm, blob, stkey("store_song_title"), "Avalancha")
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 20u32)
+
+        // VIDEOS: pad_left -> store_videos_right (+1), pad_right -> left (-1).
+        st_enter_cat(mut st, blob, 6u32)
+        assert st_text_is(st.sub_vm, blob, stkey("store_videos_artist"), "The Sex Pistols")
+        assert st_price_text(st.sub_vm, blob) == "$1500"
+        assert gh3.qb.menu_step_sub(mut st, blob, STLEFT) == gh3.qb.SUB_STEP_MOVE
+        assert gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("store_videos_artist"), stkey("videos_index"))) == 1.0
+        assert st_text_is(st.sub_vm, blob, stkey("store_videos_artist"), "Bret Michaels")
+        assert gh3.qb.menu_step_sub(mut st, blob, STRIGHT) == gh3.qb.SUB_STEP_MOVE
+        assert gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("store_videos_artist"), stkey("videos_index"))) == 0.0
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 20u32)
+
+        // GUITARS: next/previous change guitar_index and the price tag.
+        st_enter_cat(mut st, blob, 0u32)
+        assert st_text_is(st.sub_vm, blob, stkey("store_guitar_name"), "FOCUS")
+        assert st_text_is(st.sub_vm, blob, stkey("store_guitar_finish_name"), "FATBOY")
+        assert st_price_text(st.sub_vm, blob) == "$200"
+        assert gh3.qb.menu_step_sub(mut st, blob, STRIGHT) == gh3.qb.SUB_STEP_MOVE
+        assert gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("store_guitar_name"), stkey("guitar_index"))) == 1.0
+        assert st_price_text(st.sub_vm, blob) == "$300"
+        assert gh3.qb.menu_step_sub(mut st, blob, STLEFT) == gh3.qb.SUB_STEP_MOVE
+        assert st_price_text(st.sub_vm, blob) == "$200"
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 20u32)
+
+        // FINISHES uses the same guitar holder handlers.
+        st_enter_cat(mut st, blob, 1u32)
+        assert st_text_is(st.sub_vm, blob, stkey("store_guitar_finish_name"), "EBONY")
+        assert st_price_text(st.sub_vm, blob) == "$500"
+        assert gh3.qb.menu_step_sub(mut st, blob, STRIGHT) == gh3.qb.SUB_STEP_MOVE
+        assert gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("store_guitar_name"), stkey("guitar_index"))) == 1.0
+        assert gh3.qb.menu_step_sub(mut st, blob, STLEFT) == gh3.qb.SUB_STEP_MOVE
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 20u32)
+
+        // CHARACTERS/OUTFITS/STYLES use character_name_text handlers.
+        st_enter_cat(mut st, blob, 3u32)
+        let goal0 = gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("character_name_text"), stkey("goal_character")))
+        assert st_text_is(st.sub_vm, blob, stkey("character_name_text"), "Metalhead")
+        assert goal0 == 4.0
+        // The vmenu is laid out from the title's measured text and the rows
+        // sit half a row lower so the title lands in the frame's name bar.
+        let cm = gh3.qb.element(st.sub_vm, stkey("cs_vmenu"))
+        let ct = gh3.qb.element(st.sub_vm, stkey("character_name_text"))
+        assert cm.dims_x > 150.0f32 && stnear(ct.x, cm.dims_x * 0.5f32)
+        assert stnear(ct.y, cm.dims_y) && ct.y > 40.0f32
+        assert gh3.qb.menu_step_sub(mut st, blob, STRIGHT) == gh3.qb.SUB_STEP_MOVE
+        let goal1 = gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("character_name_text"), stkey("goal_character")))
+        assert goal1 == 3.0 && !st_text_is(st.sub_vm, blob, stkey("character_name_text"), "Metalhead")
+        assert gh3.qb.menu_step_sub(mut st, blob, STLEFT) == gh3.qb.SUB_STEP_MOVE
+        assert gh3.qb.number(gh3.qb.tag(st.sub_vm, stkey("character_name_text"), stkey("goal_character"))) == goal0
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 20u32)
+
+        st_enter_cat(mut st, blob, 4u32)
+        assert st_price_text(st.sub_vm, blob) == "$2000"
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 20u32)
+
+        st_enter_cat(mut st, blob, 5u32)
+        assert st_price_text(st.sub_vm, blob) == "$250"
+        assert gh3.qb.menu_step_sub(mut st, blob, STBACK) == gh3.qb.SUB_STEP_MOVE
+        st_updates(mut st.sub_vm, blob, 20u32)
+    }
+}
+
+test "store: buying with band cash changes the tag, the cash and SOLD label" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+
+        // Each category buys its first displayed item with real script code.
+        // rows: guitars, finishes, songs, characters, outfits, styles, videos.
+        let rows: [u32; 7] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+        let prices: [i32; 7] = [200i32, 500i32, 500i32, 10000i32, 2000i32, 250i32, 1500i32]
+        for c in 0u32..7u32 {
+            let art = Vec.new<u8>()
+            let st = gh3.qb.MenuState {}
+            st_open(mut st, blob, art)
+            gh3.qb.store_ensure_tags(mut st)
+            st_set_cash(mut st.vm, 100000)
+            assert st_enter(mut st, blob, art)
+            st_enter_cat(mut st, blob, rows[c.to_u64()])
+            let before_cash = st_cash(st.sub_vm)
+            let kind = if c == 0u32 { gh3.campaign.KIND_GUITAR }
+                else if c == 1u32 { gh3.campaign.KIND_GUITAR_FINISH }
+                else if c == 2u32 { gh3.campaign.KIND_SONG }
+                else if c == 3u32 { gh3.campaign.KIND_CHARACTER }
+                else if c == 4u32 { gh3.campaign.KIND_OUTFIT }
+                else if c == 5u32 { gh3.campaign.KIND_STYLE }
+                else { gh3.campaign.KIND_VIDEO }
+            let before_unlocked = st_unlocked_count(st.sub_vm, kind)
+            assert before_unlocked == st_unlocked_count(st.vm, kind)
+            assert gh3.qb.menu_step_sub(mut st, blob, STACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+            st_updates(mut st.sub_vm, blob, 10u32)
+            assert st.sub_vm.error == gh3.qb.OK
+            let price = prices[c.to_u64()].to_f32()
+            assert stnear(st_cash(st.sub_vm), before_cash - price)
+            assert stnear(st_cash(st.vm), before_cash - price)   // synced back to main
+            assert st_unlocked_count(st.sub_vm, kind) == before_unlocked + 1u32
+            assert st_unlocked_count(st.vm, kind) == before_unlocked + 1u32
+            assert gh3.qb.element_exists(st.sub_vm, stkey("store_price_tag"))
+        }
+    }
+}
+
+test "store: song purchase unlocks both tags and survives progression push/pop" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        gh3.qb.store_ensure_tags(mut st)
+        st_set_cash(mut st.vm, 1000)
+        assert st_enter(mut st, blob, art)
+        st_enter_cat(mut st, blob, 2u32)
+        assert st_tag(st.sub_vm, "avalancha", "unlocked") == 0.0
+        assert st_tag(st.sub_vm, "bonus_song1_tier1", "unlocked") == 0.0
+        assert gh3.qb.menu_step_sub(mut st, blob, STACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+        st_updates(mut st.sub_vm, blob, 10u32)
+        assert st.sub_vm.error == gh3.qb.OK
+        assert st_cash(st.sub_vm) == 500.0
+        assert st_tag(st.sub_vm, "avalancha", "unlocked") == 1.0
+        assert st_tag(st.sub_vm, "bonus_song1_tier1", "unlocked") == 1.0
+        assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, stkey("progression_pop_count"))) == 1.0
+        assert st_text_is(st.sub_vm, blob, stkey("store_price_tag_text"), "SOLD")
+        gh3.qb.menu_exit_sub(mut st)
+    }
+}
+
+test "store: buying without enough cash leaves tags and price unchanged" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        gh3.qb.store_ensure_tags(mut st)
+        st_set_cash(mut st.vm, 0)
+        assert st_enter(mut st, blob, art)
+        st_enter_cat(mut st, blob, 2u32)
+        assert gh3.qb.menu_step_sub(mut st, blob, STACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+        st_updates(mut st.sub_vm, blob, 4u32)
+        assert st.sub_vm.error == gh3.qb.OK && st_cash(st.sub_vm) == 0.0
+        assert st_tag(st.sub_vm, "avalancha", "unlocked") == 0.0
+        assert st_price_text(st.sub_vm, blob) == "$500"
+        gh3.qb.menu_exit_sub(mut st)
+    }
+}
+
+test "store: character purchase unlocks the character and its default instrument" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        gh3.qb.store_ensure_tags(mut st)
+        st_set_cash(mut st.vm, 20000)
+        assert st_enter(mut st, blob, art)
+        st_enter_cat(mut st, blob, 3u32)
+        let guitars = st_unlocked_count(st.sub_vm, gh3.campaign.KIND_GUITAR)
+        let chars = st_unlocked_count(st.sub_vm, gh3.campaign.KIND_CHARACTER)
+        assert gh3.qb.menu_step_sub(mut st, blob, STACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+        st_updates(mut st.sub_vm, blob, 10u32)
+        assert st.sub_vm.error == gh3.qb.OK
+        assert st_cash(st.sub_vm) == 10000.0
+        assert st_unlocked_count(st.sub_vm, gh3.campaign.KIND_CHARACTER) == chars + 1u32
+        assert st_unlocked_count(st.sub_vm, gh3.campaign.KIND_GUITAR) == guitars
+        assert st_tag(st.sub_vm, "Guitarist_Robot_Outfit1_Style1", "unlocked") == 1.0
+        assert st_tag(st.sub_vm, "Instrument_Rifle", "unlocked") == 1.0
+        gh3.qb.menu_exit_sub(mut st)
+    }
+}
+
+test "store: video purchase sets its tag and SOLD label" {
+    provide { std.sys.Host } {
+        let blob = stfile("assets/qb.bin")?
+        let art = Vec.new<u8>()
+        let st = gh3.qb.MenuState {}
+        st_open(mut st, blob, art)
+        gh3.qb.store_ensure_tags(mut st)
+        st_set_cash(mut st.vm, 2000)
+        assert st_enter(mut st, blob, art)
+        st_enter_cat(mut st, blob, 6u32)
+        assert gh3.qb.menu_step_sub(mut st, blob, STACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+        st_updates(mut st.sub_vm, blob, 4u32)
+        assert st.sub_vm.error == gh3.qb.OK
+        assert st_tag(st.sub_vm, "sexpistols", "unlocked") == 1.0
+        assert st_cash(st.sub_vm) == 500.0
+        assert st_text_is(st.sub_vm, blob, stkey("store_price_tag_text"), "SOLD")
+        assert st_tag(st.sub_vm, "achievement_info", "total_cash_in_career_mode") == 0.0
+        gh3.qb.menu_exit_sub(mut st)
+    }
+}
+
+

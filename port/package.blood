@@ -1,0 +1,7 @@
+/// Guitar Hero III (PS2) port in Blood.
+Package {
+    name: "gh3"
+    ffi: Ffi {
+        symbols: ["gh_*"]
+    }
+}

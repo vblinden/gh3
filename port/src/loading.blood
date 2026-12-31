@@ -1,0 +1,224 @@
+namespace gh3.loading
+
+// The loading screen shown while a song's audio loads (docs/MENUFLOW.md).
+// The disc's own create_loading_screen / destroy_loading_screen scripts build
+// and tear down loading_screen_container in MenuState.sub_vm:
+//   loading_background  full screen, z 4000
+//   loading_text        LOADING title art at (241, 80), z 4500
+//   loading_tip_text    a random tip from $loading_screen_tips, text_a4
+//                       block at (910, 250), scale 1.1, z 4999, with shadow
+// create waits 5 gameframes then DisplayLoadingScreen; destroy removes the
+// tip, fades the container over 0.3 s and removes it in the OnExitRun
+// callback. Quickplay and direct starts run the scripts fresh in sub_vm;
+// career/co-op flow transitions have already created the same screen there
+// and this drives it without letting the 0.3 s fade run out while the host is
+// still loading audio.
+
+pub const MODE_SCRIPT: u32 = 0u32
+pub const MODE_FLOW: u32 = 1u32
+pub const MODE_FALLBACK: u32 = 2u32
+
+/// destroy_loading_screen_spawned's default `time = 0.3`.
+pub const FADE_MS: f32 = 300.0f32
+
+@repr(C)
+pub struct State {
+    /// A loading screen request is active (WAIT or the 0.3 s fade in PLAY).
+    pub active: bool = false,
+    /// ensure() has initialised the loading presentation for this request.
+    pub initialized: bool = false,
+    pub mode: u32 = MODE_FALLBACK,
+    /// The host called gh_audio_ready.
+    pub audio_ready: bool = false,
+    /// DisplayLoadingScreen / hideloadingscreen calls already seen when a
+    /// flow transition's screen was picked up.
+    pub display_start: u32 = 0u32,
+    pub hide_start: u32 = 0u32,
+    /// Remaining fade, ms.
+    pub fade_ms: f32 = 0.0f32,
+    /// Varies the fresh VM's seed so successive loads pick other tips.
+    pub serial: u32 = 0u32,
+}
+
+fn diff_name(d: u32) -> str {
+    if d == 0u32 { "easy" } else if d == 1u32 { "medium" } else if d == 2u32 { "hard" } else { "expert" }
+}
+
+fn game_mode_name(coop: bool, career: bool) -> str {
+    if coop { "p2_career" } else if career { "p1_career" } else { "p1_quickplay" }
+}
+
+fn set_int(mut vm: gh3.qb.Vm, name: str, v: i32) {
+    let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey(name), gh3.qb.int(v))
+}
+
+fn set_name(mut vm: gh3.qb.Vm, name: str, v: str) {
+    let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey(name), gh3.qb.name(gh3.qb.qbkey(v)))
+}
+
+/// Called when a song start enters WAIT (start_song_request / devil restart).
+pub fn request(mut s: State) {
+    s.active = true
+    s.initialized = false
+    s.mode = MODE_FALLBACK
+    s.audio_ready = false
+    s.display_start = 0u32
+    s.hide_start = 0u32
+    s.fade_ms = 0.0f32
+    s.serial += 1u32
+}
+
+/// Leaving WAIT/play without a loading screen (Back cancels, menu return).
+pub fn reset(mut s: State) {
+    s.active = false
+    s.initialized = false
+    s.mode = MODE_FALLBACK
+    s.audio_ready = false
+    s.display_start = 0u32
+    s.hide_start = 0u32
+    s.fade_ms = 0.0f32
+}
+
+/// The host's gh_audio_ready: remember it; wait_tick starts play when the
+/// original loading scripts have finished their own timing.
+pub fn mark_audio_ready(mut s: State) {
+    s.audio_ready = true
+}
+
+/// Set up the loading screen for the current WAIT request if not done yet.
+/// `coop`/`career` pick the game_mode the tip rules read; `song`/`diff` are
+/// the current song/difficulty globals the scripts test.
+pub fn ensure(mut s: State, mut menu: gh3.qb.MenuState, blob: [u8], art: [u8], song: u32, diff: u32,
+              coop: bool, career: bool) {
+    if s.initialized || !s.active { return }
+    s.initialized = true
+    if blob.len() == 0u64 {
+        s.mode = MODE_FALLBACK
+        return
+    }
+    // A career/co-op flow transition creates the loading screen in sub_vm
+    // before the game enters WAIT (setlist_choose_song, warnings, boss help,
+    // co-op choose part). Reuse it instead of building a second one.
+    if menu.sub_built && (menu.sub_kind == gh3.qb.SUB_CAREER || menu.sub_kind == gh3.qb.SUB_COOP_CAREER) &&
+        menu.sub_vm.error == gh3.qb.OK &&
+        gh3.qb.element_exists(menu.sub_vm, gh3.qb.qbkey("loading_screen_container")) {
+        s.mode = MODE_FLOW
+        s.display_start = menu.sub_vm.loading_display
+        s.hide_start = menu.sub_vm.loading_hide
+        return
+    }
+    // Fresh VM (quickplay, direct gh_start, boss battle-help accept): run the
+    // original creation script in the sub-screen VM.
+    s.mode = MODE_SCRIPT
+    if menu.sub_built && (menu.sub_kind == gh3.qb.SUB_CAREER || menu.sub_kind == gh3.qb.SUB_COOP_CAREER) {
+        menu.sub_built = false
+        menu.sub_kind = gh3.qb.SUB_NONE
+    }
+    gh3.qb.init(mut menu.sub_vm, blob)
+    if menu.sub_vm.error != gh3.qb.OK {
+        s.mode = MODE_FALLBACK
+        return
+    }
+    gh3.menuscript.add_textures(mut menu.sub_vm, art)
+    gh3.qb.add_element(mut menu.sub_vm, gh3.qb.qbkey("root_window"))
+    gh3.qb.seed(mut menu.sub_vm,
+        gh3.qb.FIRST_SEED ^ s.serial.wrapping_mul(0x9e3779b9u32))
+    set_int(mut menu.sub_vm, "isMenuMusicOn", 1i32)
+    set_int(mut menu.sub_vm, "is_changing_levels", 0i32)
+    set_int(mut menu.sub_vm, "playing_song", 0i32)
+    set_int(mut menu.sub_vm, "transitions_locked", 0i32)
+    set_name(mut menu.sub_vm, "game_mode", game_mode_name(coop, career))
+    set_name(mut menu.sub_vm, "current_song", gh3.songs.name(song))
+    set_name(mut menu.sub_vm, "current_difficulty", diff_name(diff))
+    set_name(mut menu.sub_vm, "current_difficulty2", diff_name(diff))
+    gh3.qb.spawn(mut menu.sub_vm, blob, gh3.qb.qbkey("create_loading_screen"))
+    if menu.sub_vm.error != gh3.qb.OK {
+        s.mode = MODE_FALLBACK
+        s.initialized = false
+    }
+}
+
+/// Advance the loading screen in WAIT. `dt` is in seconds, like qb.update.
+/// Returns true when the game should enter PLAY (start gameplay/audio); the
+/// 0.3 s container fade then runs as an overlay in PLAY via play_tick/draw_overlay.
+pub fn wait_tick(mut s: State, mut menu: gh3.qb.MenuState, blob: [u8], art: [u8], dt: f32, song: u32,
+                 diff: u32, coop: bool, career: bool) -> bool {
+    ensure(mut s, mut menu, blob, art, song, diff, coop, career)
+    if !s.active { return false }
+    if s.mode == MODE_FALLBACK {
+        if s.audio_ready {
+            s.active = false
+            return true
+        }
+        return false
+    }
+    if s.mode == MODE_SCRIPT {
+        // Let create_loading_screen finish its own wait {5 gameframes} and
+        // DisplayLoadingScreen call even while the host is still decoding.
+        gh3.qb.update(mut menu.sub_vm, blob, 0.0, dt)
+        if menu.sub_vm.error != gh3.qb.OK {
+            s.active = false
+            return true
+        }
+        if s.audio_ready && menu.sub_vm.loading_display > 0u32 {
+            gh3.qb.spawn(mut menu.sub_vm, blob, gh3.qb.qbkey("destroy_loading_screen"))
+            s.fade_ms = FADE_MS
+            return true
+        }
+        return false
+    }
+    // MODE_FLOW: the flow transition's create_loading_screen is still waiting
+    // when WAIT begins. Keep the VM frozen (full opacity, old tip intact)
+    // until the audio is ready so the flow's own destroy fade does not run
+    // out during a long decode.
+    if !s.audio_ready { return false }
+    if s.hide_start == 0u32 && menu.sub_vm.loading_hide == 0u32 {
+        gh3.qb.update(mut menu.sub_vm, blob, 0.0, dt)
+        if menu.sub_vm.error != gh3.qb.OK {
+            s.active = false
+            return true
+        }
+    }
+    if s.hide_start != 0u32 || menu.sub_vm.loading_hide > 0u32 {
+        s.fade_ms = FADE_MS
+        return true
+    }
+    // If the flow transition had already displayed/removed the screen before
+    // WAIT began there is nothing left to hold.
+    if !gh3.qb.element_exists(menu.sub_vm, gh3.qb.qbkey("loading_screen_container")) {
+        s.active = false
+        return true
+    }
+    false
+}
+
+/// Advance the fading loading screen during PLAY. `dt` is in seconds.
+pub fn play_tick(mut s: State, mut menu: gh3.qb.MenuState, blob: [u8], dt: f32) {
+    if !s.active || s.mode == MODE_FALLBACK || s.fade_ms <= 0.0f32 { return }
+    gh3.qb.update(mut menu.sub_vm, blob, 0.0, dt)
+    s.fade_ms -= dt * 1000.0f32
+    if menu.sub_vm.error != gh3.qb.OK ||
+        !gh3.qb.element_exists(menu.sub_vm, gh3.qb.qbkey("loading_screen_container")) ||
+        s.fade_ms <= 0.0f32 {
+        s.active = false
+        s.fade_ms = 0.0f32
+    }
+}
+
+/// Draw the full-screen loading screen for WAIT. False when the no-qb
+/// fallback is in use (the caller draws the plain old background).
+pub fn draw_full(mut fb: [u32], s: State, menu: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    if !s.active || !s.initialized || s.mode == MODE_FALLBACK { return false }
+    if !gh3.qb.element_exists(menu.sub_vm, gh3.qb.qbkey("loading_screen_container")) { return false }
+    gh3.draw.clear(mut fb, 0xff000000u32)
+    let _ = gh3.menuscript.draw(mut fb, menu.sub_vm, blob, art, false)
+    true
+}
+
+/// Draw the fading loading screen over gameplay in the first 0.3 s of PLAY.
+pub fn draw_overlay(mut fb: [u32], s: State, menu: gh3.qb.MenuState, blob: [u8], art: [u8]) -> bool {
+    if !s.active || !s.initialized || s.mode == MODE_FALLBACK || s.fade_ms <= 0.0f32 { return false }
+    if !gh3.qb.element_exists(menu.sub_vm, gh3.qb.qbkey("loading_screen_container")) { return false }
+    let _ = gh3.menuscript.draw(mut fb, menu.sub_vm, blob, art, false)
+    true
+}

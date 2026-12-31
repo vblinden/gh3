@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Guitar Hero III</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #e6c26a; font: 14px system-ui, sans-serif; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { width: min(100vw, 100vh * 16 / 9); aspect-ratio: 16 / 9; outline: none; }
+  #status { position: fixed; bottom: 8px; left: 0; right: 0; text-align: center; pointer-events: none; }
+</style>
+</head>
+<body>
+  <canvas id="game" width="960" height="540" tabindex="0" aria-label="Guitar Hero III"></canvas>
+  <div id="status">Loading</div>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

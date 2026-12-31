@@ -1,0 +1,158 @@
+namespace gh3.menuscript
+
+// The disc's `create_main_menu` run through gh3.qb, the element tree it makes,
+// and drawing it with a made-up white art.bin. The real art is only looked at
+// in tools/menu_preview.sh.
+
+const DT: f32 = 1.0f32 / 60.0f32
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.01f32 && b - a < 0.01f32 }
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn by_id(vm: gh3.qb.Vm, name: str) -> gh3.qb.Element {
+    gh3.qb.element(vm, key(name))
+}
+
+/// An art.bin of every image, 256 x 512 white pixels each, all sharing one
+/// pixel buffer. That covers every glyph box of art_meta and every sprite.
+fn art_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 {
+        out.push_u32_le(0xffffffffu32)
+    }
+    out
+}
+
+fn count_pixels(fb: [u32], want: u32) -> u32 {
+    let n = 0u32
+    for c in fb { if c == want { n += 1u32 } }
+    n
+}
+
+test "create_main_menu from the disc builds the main menu" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    assert build(mut vm, blob, art)
+    assert vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(vm) == 43u32
+    assert gh3.qb.running(vm) == 6u32   // the six glow_menu_element threads
+
+    // The boot script's user options reached the tag store, then the menu
+    // script's GetGlobalTags and the volume scripts.
+    let opt = key("user_options")
+    assert gh3.qb.number(gh3.qb.global_tag(vm, opt, key("guitar_volume"))) == 11.0
+    assert gh3.qb.number(gh3.qb.global_tag(vm, opt, key("band_volume"))) == 11.0
+    assert gh3.qb.number(gh3.qb.global_tag(vm, opt, key("sfx_volume"))) == 11.0
+    assert vm.menu_repeat_first_ms == 300u32 && vm.menu_repeat_second_ms == 50u32
+    assert near(vm.menu_music_volume, 1.0)
+    assert vm.buss_count >= 4u32
+    assert near(vm.last_sound_param_vol, 50.0)
+    assert vm.sound_param_count >= 1u32
+    assert vm.atom_count == 1u32 && vm.atoms[0u64] == key("achievement")
+    assert !vm.paused
+
+    // The container at base_menu_pos (730, 90) scaled 0.8, and the items.
+    let box = gh3.qb.element(vm, 0x00d40671u32)
+    assert box.kind == gh3.qb.KIND_CONTAINER && near(box.x, 730.0) && near(box.y, 90.0)
+    assert near(box.scale_x, 0.8) && near(box.scale_y, 0.8)
+    let career = by_id(vm, "main_menu_career_text")
+    let p = gh3.qb.placed(vm, career.id)
+    assert near(p.x, 706.0) && near(p.y, 90.0)
+    assert near(p.ul_x, 706.0) && near(p.ul_y, 90.0)
+    assert near(career.scale_x, 2.0667) && near(career.scale_y, 1.9333)
+    assert career.kind == gh3.qb.KIND_TEXT && career.font == key("fontgrid_title_gh3")
+    // Focus: retail_menu_focus gave it $menu_focus_color (125, 0, 0, 255) halved,
+    // and the CFunc handler removed its shadow.
+    assert career.rgba == (62u32 | (127u32 << 24u32))
+    assert !career.shadow
+    assert near(career.dims_x, 116.0) && near(career.dims_y, 42.0)
+    let coop = by_id(vm, "main_menu_coop_career_text")
+    let cp = gh3.qb.placed(vm, coop.id)
+    assert near(cp.x, 730.0) && near(cp.y, 150.0)
+    assert coop.shadow
+    // (215, 160, 110, 255) halved.
+    assert coop.rgba == (107u32 | (80u32 << 8u32) | (55u32 << 16u32) | (127u32 << 24u32))
+    let qp = by_id(vm, "main_menu_quickplay_text")
+    assert near(gh3.qb.placed(vm, qp.id).x, 702.0) && near(gh3.qb.placed(vm, qp.id).y, 174.0)
+    let dbg = by_id(vm, "main_menu_debug_menu_text")
+    assert near(gh3.qb.placed(vm, dbg.id).x, 694.0) && near(gh3.qb.placed(vm, dbg.id).y, 498.0)
+
+    // The menu's own LaunchEvent focus went vmenu -> first item and ran
+    // guitar_menu_highlighter on the three highlight sprites: z 50.
+    assert vm.events == 2u32
+    assert vm.last_event == key("focus") && vm.last_event_target == key("vmenu_main_menu")
+    let high = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_SPRITE && e.parent == 0x00d40671u32 && e.z_priority == 50.0 {
+            high += 1u32
+            if e.flip_h { assert near(e.dims_x, 40.5) && near(e.dims_y, 40.5) }
+        }
+    }
+    assert high == 3u32
+
+    // The helper pill: text_a4 labels, buttonsxenon mapped to buttonsps2,
+    // and three pill sprites for each of the two helpers.
+    assert gh3.qb.element_exists(vm, key("user_control_container"))
+    let sel = gh3.qb.element(vm, key("uc_text_0"))
+    assert sel.kind == gh3.qb.KIND_TEXT && sel.font == key("text_a4")
+    let btn = gh3.qb.element(vm, key("uc_button_0"))
+    assert btn.font == key("buttonsps2")
+    assert near(gh3.qb.placed(vm, btn.id).x, 471.0)
+    assert near(gh3.qb.element(vm, key("uc_pill_0")).x, 447.0)
+
+    // The glow threads wait, then morph an eye alpha away from 1.
+    let morphed = false
+    for _ in 1u32..=360u32 {
+        gh3.qb.update(mut vm, blob, 1.0, DT)
+        assert vm.error == gh3.qb.OK
+        if gh3.qb.element(vm, key("eyes_BL")).alpha < 0.99 {
+            morphed = true
+        }
+    }
+    assert morphed
+    assert gh3.qb.running(vm) == 6u32
+}
+
+test "main menu drawing: outlines and a white atlas" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = art_white()
+    let vm = gh3.qb.Vm {}
+    assert build(mut vm, blob, art)
+    assert vm.error == gh3.qb.OK
+
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let outlines = gh3.menuscript.draw(mut fb, vm, blob, art, true)
+    // 17 sprites (8 background, 3 highlight and 6 pill), 11 texts, 7 empty
+    // menu items; every texture and font is in the white atlas.
+    assert outlines.sprites == 17u32 && outlines.texts == 11u32 && outlines.unseen == 7u32
+    assert outlines.no_texture == 0u32 && outlines.no_font == 0u32
+    let out_pixels = fb.len().to_u32() - count_pixels(fb, 0u32)
+    assert out_pixels > 100u32
+
+    gh3.draw.clear(mut fb, 0u32)
+    let drawn = gh3.menuscript.draw(mut fb, vm, blob, art, false)
+    assert drawn.sprites == 17u32 && drawn.texts == 11u32
+    assert drawn.no_texture == 0u32 && drawn.no_font == 0u32
+    // The white background plus the red focused CAREER title over it: some
+    // pixels are not plain white.
+    assert count_pixels(fb, 0xffffffffu32) > 0u32
+    assert count_pixels(fb, 0xffffffffu32) < 518400u32
+}

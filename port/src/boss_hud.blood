@@ -1,0 +1,449 @@
+namespace gh3.boss_hud
+
+// Boss battle HUD and the second highway, from guitar_hud_2d_battle.qb.q,
+// guitar_boss.qb.q, guitar_battle.qb.q and guitar_battle_hud_icons.qb.q.
+// Coordinates are the original 1280x720 units; the battle container scale
+// is 0.75.
+
+const BS: f32 = 0.75
+const RAD: f32 = 0.017453293
+
+fn card_icon(attack: u32) -> u32 {
+    if attack == gh3.boss.P_LIGHTNING { gh3.art.ICON_ATTACK_BLAST }
+    else if attack == gh3.boss.P_DIFFICULTY_UP { gh3.art.ICON_ATTACK_DIFFICULTY }
+    else if attack == gh3.boss.P_DOUBLE_NOTES { gh3.art.ICON_ATTACK_ADDNOTE }
+    else if attack == gh3.boss.P_POWERUP_STEAL { gh3.art.ICON_ATTACK_DRAIN }
+    else if attack == gh3.boss.P_LEFTY_NOTES { gh3.art.ICON_ATTACK_LEFTYRIGHTY }
+    else if attack == gh3.boss.P_BROKEN_STRING { gh3.art.ICON_ATTACK_STRING }
+    else if attack == gh3.boss.P_WHAMMY_ATTACK { gh3.art.ICON_ATTACK_WHAMMY }
+    else if attack == gh3.boss.P_DEATH_LICK { gh3.art.ICON_ATTACK_DETH }
+    else { gh3.art.ICON_ATTACK_DEFAULT2 }
+}
+
+fn put_tl(mut g: gh3.Game, art: [u8], img: u32, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let s = gh3.draw.sprite(art, img, x, y)
+    s.w = w
+    s.h = h
+    s.jx = -1.0
+    s.jy = -1.0
+    s.alpha = alpha
+    gh3.draw.draw(mut g.fb, art, s)
+}
+
+fn put_c(mut g: gh3.Game, art: [u8], img: u32, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let s = gh3.draw.sprite(art, img, x, y)
+    s.w = w
+    s.h = h
+    s.alpha = alpha
+    gh3.draw.draw(mut g.fb, art, s)
+}
+
+fn put_c_tint(mut g: gh3.Game, art: [u8], img: u32, x: f32, y: f32, w: f32, h: f32,
+              alpha: f32, tint: u32, mirror: bool) {
+    let s = gh3.draw.sprite(art, img, x, y)
+    s.w = w
+    s.h = h
+    s.alpha = alpha
+    s.tint = tint
+    s.mirror = mirror
+    gh3.draw.draw(mut g.fb, art, s)
+}
+
+fn put_j(mut g: gh3.Game, art: [u8], img: u32, x: f32, y: f32, w: f32, h: f32,
+         jx: f32, jy: f32, alpha: f32) {
+    let s = gh3.draw.sprite(art, img, x, y)
+    s.w = w
+    s.h = h
+    s.jx = jx
+    s.jy = jy
+    s.alpha = alpha
+    gh3.draw.draw(mut g.fb, art, s)
+}
+
+/// One battle rock meter: container at (rx, ry) in 1280 units, scale 0.75.
+fn rock_meter(mut g: gh3.Game, art: [u8], rx: f32, ry: f32, health: f32) {
+    let angle = gh3.hud.needle_angle(health)
+    let red: f32 = if angle < -31.5f32 { 0.65f32 + 0.35f32 * std.f32.sin(g.hw.time / 200.0f32 * 3.14159f32) } else { 1.0f32 }
+    let bx = rx * BS
+    let by = ry * BS
+    // backgrounds (z 14..16)
+    put_tl(mut g, art, gh3.art.HUD_ROCK_BG_RED, bx, by, 256.0f32 * BS, 256.0f32 * BS, red)
+    put_tl(mut g, art, gh3.art.HUD_ROCK_BG_YELLOW, bx, by, 256.0f32 * BS, 256.0f32 * BS,
+        if angle >= 0.0f32 { 1.0f32 } else { std.f32.max(1.0f32 + angle / 14.0f32, 0.0f32) })
+    put_tl(mut g, art, gh3.art.HUD_ROCK_BG_GREEN, bx, by, 256.0f32 * BS, 256.0f32 * BS,
+        std.f32.clamp(angle / 14.0f32, 0.0f32, 1.0f32))
+    put_tl(mut g, art, gh3.art.HUD_ROCK_LIGHTS_ALL, bx, by, 256.0f32 * BS, 128.0f32 * BS, 1.0f32)
+    if angle > 14.0f32 {
+        put_tl(mut g, art, gh3.art.HUD_ROCK_LIGHTS_GREEN, bx + 128.0f32 * BS, by, 128.0f32 * BS, 128.0f32 * BS, 1.0f32)
+    } else if angle >= -14.0f32 {
+        put_tl(mut g, art, gh3.art.HUD_ROCK_LIGHTS_YELLOW, bx + 128.0f32 * BS, by, 128.0f32 * BS, 128.0f32 * BS, 1.0f32)
+    } else {
+        put_tl(mut g, art, gh3.art.HUD_ROCK_LIGHTS_RED, bx, by, 128.0f32 * BS, 128.0f32 * BS, red)
+    }
+    let n = gh3.draw.sprite(art, gh3.art.HUD_ROCK_NEEDLE, (rx + 132.0f32) * BS, (ry + 165.0f32) * BS)
+    n.w = 16.0f32 * BS
+    n.h = 128.0f32 * BS
+    n.jx = 0.0
+    n.jy = 0.6
+    n.rot = angle * RAD
+    gh3.draw.draw(mut g.fb, art, n)
+    put_tl(mut g, art, gh3.art.HUD_2P_BATTLE_FRAME, bx, by + 10.0f32 * BS, 256.0f32 * BS, 256.0f32 * BS, 1.0f32)
+}
+
+fn cards(mut g: gh3.Game, art: [u8], player: u32, now: f32) {
+    let rx: f32 = if player == 0u32 { 280.0f32 } else { 1180.0f32 }
+    let ry: f32 = 100.0f32
+    // Default (empty) slot icons in the rock meter.
+    let d2x: f32 = if player == 0u32 { 72.0f32 } else { 184.0f32 }
+    let d3x: f32 = if player == 0u32 { 60.0f32 } else { 200.0f32 }
+    put_c(mut g, art, gh3.art.ICON_ATTACK_DEFAULT2, (rx + 90.0f32) * BS, (ry + 150.0f32) * BS, 74.0f32 * BS, 74.0f32 * BS, 0.85f32)
+    put_c(mut g, art, gh3.art.ICON_ATTACK_DEFAULT2, (rx + d2x) * BS, (ry + 196.0f32) * BS, 48.0f32 * BS, 48.0f32 * BS, 0.85f32)
+    put_c(mut g, art, gh3.art.ICON_ATTACK_DEFAULT2, (rx + d3x) * BS, (ry + 234.0f32) * BS, 28.0f32 * BS, 28.0f32 * BS, 0.85f32)
+    let p = player.to_u64()
+    let count = g.boss.card_count[p]
+    for i in 0u32..count {
+        let sel = g.boss.cards[p * 3u64 + i.to_u64()].to_u32()
+        let (x, y, k) = gh3.boss.card_draw_state(g.boss, player, i, now)
+        put_c(mut g, art, card_icon(sel), x, y, 64.0f32 * k, 64.0f32 * k, 1.0f32)
+    }
+}
+
+fn attack_name(g: gh3.Game, player: u32, select: u32, now: f32) -> str {
+    if select == gh3.boss.P_LEFTY_NOTES {
+        let target = 1u32 - player
+        let active = g.boss.lefty_until[target.to_u64()] > 0.5f32
+        let flipped = gh3.boss.effective_lefty(g.boss, target, now)
+        if !active {
+            if !flipped { return "Righty Flip" }
+        } else {
+            if flipped { return "Righty Flip" }
+        }
+    }
+    gh3.boss.name(select)
+}
+
+fn ready_text(mut g: gh3.Game, art: [u8], now: f32) {
+    for player in 0u32..2u32 {
+        let p = player.to_u64()
+        let at = g.boss.ready_at[p]
+        let elapsed = now - at
+        if elapsed < gh3.boss.ATTACK_TEXT_DELAY { continue }
+        if elapsed > gh3.boss.ATTACK_TEXT_DELAY + gh3.boss.ATTACK_TEXT_HOLD + gh3.boss.ATTACK_TEXT_FADE { continue }
+        let a = if elapsed <= gh3.boss.ATTACK_TEXT_DELAY + gh3.boss.ATTACK_TEXT_HOLD { 1.0f32 }
+            else { 1.0f32 - (elapsed - gh3.boss.ATTACK_TEXT_DELAY - gh3.boss.ATTACK_TEXT_HOLD) / gh3.boss.ATTACK_TEXT_FADE }
+        let sel = g.boss.ready_sel[p].to_u32()
+        let name = attack_name(g, player, sel, now)
+        // text_a4 fallback for the script's text_a4 (P1/P2 attack_ready_text
+        // uses text_a4 scale 0.9; positions 347,224 left-bottom / 941,224 right-bottom).
+        let scale = 0.9f32
+        let th = gh3.text.height(gh3.text.BODY) * scale
+        if player == 0u32 {
+            gh3.text.left(mut g.fb, art, gh3.text.BODY, name, 347.0f32, 224.0f32 - th, scale, 0xffffffu32, a)
+        } else {
+            let w = gh3.text.width(gh3.text.BODY, name, scale)
+            gh3.text.left(mut g.fb, art, gh3.text.BODY, name, 941.0f32 - w, 224.0f32 - th, scale, 0xffffffu32, a)
+        }
+    }
+}
+
+fn alert_icon_tex(which: u32) -> u32 {
+    if which == 1u32 { gh3.art.ICON_ATTACK_DIFFICULTY }
+    else if which == 2u32 { gh3.art.ICON_ATTACK_ADDNOTE }
+    else { gh3.art.ICON_ATTACK_LEFTYRIGHTY }
+}
+
+fn battle_alert(mut g: gh3.Game, art: [u8], now: f32) {
+    // battle_hud_2d_elements attack_ready_text positions and the alert
+    // container at (640 +- x_offset_p2, (playline - height) - 48).
+    for player in 0u32..2u32 {
+        let p = player.to_u64()
+        let harder = g.boss.diffup_pending[p] || g.boss.diffup_active[p]
+        let double = g.boss.double_until[p] > now
+        let lefty = g.boss.lefty_until[p] > now
+        let num = (if harder { 1u32 } else { 0u32 }) + (if double { 1u32 } else { 0u32 }) +
+            (if lefty { 1u32 } else { 0u32 })
+        if num == 0u32 { continue }
+        let cx = (640.0f32 - 235.0f32) + if player == 1u32 { 470.0f32 } else { 0.0f32 }
+        let cy = (655.0f32 - 270.0f32) - 48.0f32
+        let frame_scale = if num == 1u32 { 3.0f32 } else if num == 2u32 { 5.0f32 } else { 7.0f32 }
+        let new_pos = frame_scale * 16.0f32
+        // frame end/middle pieces: end textures 16x32, dims (32,72)
+        put_j(mut g, art, gh3.art.BATTLE_ALERT_FRAME_END, cx - new_pos, cy, 32.0f32, 72.0f32, 1.0, 0.0, 1.0)
+        put_j(mut g, art, gh3.art.BATTLE_ALERT_FRAME_MIDDLE, cx, cy, 32.0f32 * frame_scale, 72.0f32, 0.0, 0.0, 1.0)
+        put_j(mut g, art, gh3.art.BATTLE_ALERT_FRAME_END, cx + new_pos, cy, 32.0f32, 72.0f32, -1.0, 0.0, 1.0)
+
+        let labels = if harder {
+            let base = g.boss.difficulty
+            if base == 0u32 { "MEDIUM " } else if base == 1u32 { "HARD " } else { "EXPERT " }
+        } else { "" }
+        if double { labels = "${labels}DOUBLE " }
+        if lefty {
+            if g.boss.lefty_user[p] { labels = "${labels}RIGHTY" } else { labels = "${labels}LEFTY " }
+        }
+        // Single icon: fill_single, icon #2 at (0,-40), frame_scale 3.
+        if num == 1u32 {
+            let tint = if lefty { 0x37aa82u32 } else if double { 0xc873c8u32 } else { 0xd2d2d2u32 }
+            put_c_tint(mut g, art, gh3.art.BATTLE_ALERT_FILL_SINGLE, cx, cy, 128.0f32 * 1.2f32, 40.0f32, 1.0, tint, false)
+            // update_battle_alert_icon chooses the one icon by attack type.
+            let tx = if lefty { 3u32 } else if double { 2u32 } else { 1u32 }
+            put_c_tint(mut g, art, alert_icon_tex(tx), cx, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, tint, false)
+        } else if num == 2u32 {
+            let bg = if lefty && harder { gh3.art.BATTLE_ALERT_FILL_HARD_LEFTY }
+                else if lefty { gh3.art.BATTLE_ALERT_FILL_DOUBLE_LEFTY }
+                else { gh3.art.BATTLE_ALERT_FILL_HARD_DOUBLE }
+            put_c(mut g, art, bg, cx, cy, 256.0f32 * 1.1f32, 40.0f32, 1.0)
+            if lefty && harder {
+                put_c_tint(mut g, art, gh3.art.ICON_ATTACK_DIFFICULTY, cx - 24.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0xd2d2d2u32, false)
+                put_c_tint(mut g, art, gh3.art.ICON_ATTACK_LEFTYRIGHTY, cx + 24.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0x37aa82u32, false)
+            } else if lefty {
+                put_c_tint(mut g, art, gh3.art.ICON_ATTACK_ADDNOTE, cx - 24.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0xc873c8u32, false)
+                put_c_tint(mut g, art, gh3.art.ICON_ATTACK_LEFTYRIGHTY, cx + 24.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0x37aa82u32, false)
+            } else {
+                put_c_tint(mut g, art, gh3.art.ICON_ATTACK_DIFFICULTY, cx - 24.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0xd2d2d2u32, false)
+                put_c_tint(mut g, art, gh3.art.ICON_ATTACK_ADDNOTE, cx + 24.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0xc873c8u32, false)
+            }
+        } else {
+            put_c(mut g, art, gh3.art.BATTLE_ALERT_FILL_TRIPLE, cx, cy, 256.0f32, 40.0f32, 1.0)
+            put_c_tint(mut g, art, gh3.art.ICON_ATTACK_DIFFICULTY, cx - 48.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0xd2d2d2u32, false)
+            put_c_tint(mut g, art, gh3.art.ICON_ATTACK_ADDNOTE, cx, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0xc873c8u32, false)
+            put_c_tint(mut g, art, gh3.art.ICON_ATTACK_LEFTYRIGHTY, cx + 48.0f32, cy - 40.0f32, 40.0f32, 40.0f32, 1.0, 0x37aa82u32, false)
+        }
+        let star_img = if num == 1u32 { gh3.art.BATTLE_ALERT_STAR_1 }
+            else if num == 2u32 { gh3.art.BATTLE_ALERT_STAR_2 } else { gh3.art.BATTLE_ALERT_STAR_3 }
+        let sw = gh3.draw.img_w(art, star_img).to_f32() * 2.0f32
+        let sh = gh3.draw.img_h(art, star_img).to_f32() * 2.0f32
+        put_c(mut g, art, star_img, cx, cy - 52.0f32, sw, sh, 1.0)
+        // text_a6 in the script; text_a4 is the packed fallback.
+        let tw = gh3.text.width(gh3.text.BODY, labels, 0.42f32)
+        gh3.text.left(mut g.fb, art, gh3.text.BODY, labels, cx - tw * 0.5f32, cy - 8.0f32, 0.42f32, 0x640000u32, 1.0)
+    }
+}
+
+fn attack_bolt(mut g: gh3.Game, art: [u8], now: f32) {
+    for player in 0u32..2u32 {
+        let p = player.to_u64()
+        let at = g.boss.bolt_at[p]
+        let el = now - at
+        if el < 0.0f32 || el >= gh3.boss.BOLT_MS { continue }
+        let s = gh3.draw.sprite(art, gh3.art.BIG_LIGHNING01, if player == 0u32 { 310.0f32 } else { 970.0f32 }, 230.0f32)
+        s = gh3.draw.frame(art, s, 8, 1, ((el / gh3.boss.BOLT_MS) * 8.0f32).to_i32())
+        s.w = 32.0f32 * 0.5f32
+        s.h = 128.0f32 * 0.5f32
+        s.jx = 0.0
+        s.jy = -1.0
+        // attack_bolt: P1 has rot -angle and scale(-1,1).
+        s.rot = (if player == 0u32 { -g.boss.bolt_angle[p] } else { g.boss.bolt_angle[p] }) * RAD
+        s.mirror = player == 0u32
+        s.add = true
+        gh3.draw.draw(mut g.fb, art, s)
+    }
+}
+
+fn steal_anim(mut g: gh3.Game, art: [u8], now: f32) {
+    if !g.boss.steal_active { return }
+    let victim = g.boss.steal_victim
+    let attacker = 1u32 - victim
+    let start_x: f32 = if victim == 0u32 { 306.0f32 } else { 980.0f32 }
+    let start_y: f32 = 214.0f32
+    let to_x: f32 = if attacker == 0u32 { 306.0f32 } else { 980.0f32 }
+    let to_y: f32 = 214.0f32
+    let hy = -10.0f32
+    let hx: f32 = if victim == 0u32 { -40.0f32 } else { 40.0f32 }
+    let mirror = victim == 0u32
+    let el = now - g.boss.steal_at
+    if el >= 0.0f32 && el < 500.0f32 {
+        let k = el / 500.0f32
+        let x = to_x + (start_x - hx - to_x) * k
+        let y = (to_y + hy) + ((start_y + hy) - (to_y + hy)) * k
+        put_c_tint(mut g, art, gh3.art.BATTLE_HUD_STEAL_HAND_OPEN, x, y, 128.0f32, 128.0f32, k, 0xffffffu32, mirror)
+    } else if el >= 500.0f32 && el < 1000.0f32 {
+        let k = (el - 500.0f32) / 500.0f32
+        let cx = start_x + (to_x - start_x) * k
+        let cy = start_y + (to_y - start_y) * k
+        put_c(mut g, art, card_icon(g.boss.steal_sel.to_u32()), cx, cy, 64.0f32, 64.0f32, 1.0f32)
+        let hx0 = start_x - hx
+        let hx1 = to_x - hx
+        put_c_tint(mut g, art, gh3.art.BATTLE_HUD_STEAL_HAND, (hx0 + (hx1 - hx0) * k),
+            ((start_y + hy) + ((to_y + hy) - (start_y + hy)) * k), 128.0f32, 128.0f32, 1.0, 0xffffffu32, mirror)
+    } else if el >= 1000.0f32 && el < 1500.0f32 {
+        put_c(mut g, art, card_icon(g.boss.steal_sel.to_u32()), to_x, to_y, 64.0f32, 64.0f32, 1.0f32)
+        let a = if el >= 1400.0f32 { 1.0f32 - (el - 1400.0f32) / 100.0f32 } else { 1.0f32 }
+        put_c_tint(mut g, art, gh3.art.BATTLE_HUD_STEAL_HAND, (to_x - hx), (to_y + hy),
+            128.0f32, 128.0f32, a, 0xffffffu32, mirror)
+    }
+}
+
+fn whammy_bar(mut g: gh3.Game, art: [u8], player: u32, now: f32) {
+    let p = player.to_u64()
+    let attacks = g.boss.whammy_attack[p]
+    if attacks < 1i32 { return }
+    let wx = if player == 0u32 { 610.0f32 } else { 1060.0f32 }
+    let y = 700.0f32 - 15.0f32 * attacks.to_f32()
+    let pulse = (((now / 150.0f32).to_i32()) % 2i32) == 0i32
+    let s = gh3.draw.sprite(art, gh3.art.BATTLE_HUD_WHAMMY_BAR, wx, y)
+    s.w = 128.0f32 * 0.8f32
+    s.h = 256.0f32 * 0.8f32
+    s.jx = 0.0
+    s.jy = 1.0
+    s.rot = (if pulse { -45.0f32 } else { -25.0f32 }) * RAD
+    gh3.draw.draw(mut g.fb, art, s)
+    let cx: f32 = if player == 0u32 { 405.0f32 } else { 875.0f32 }
+    gh3.text.center(mut g.fb, art, "WHAMMY", cx, 640.0f32, 0.65, 0xffffffu32, 1.0)
+}
+
+fn broken_arrows(mut g: gh3.Game, art: [u8], now: f32) {
+    for player in 0u32..2u32 {
+        let p = player.to_u64()
+        let mask = g.boss.broken_mask[p]
+        if mask == 0u32 { continue }
+        let lefty = gh3.boss.effective_lefty(g.boss, player, now)
+        let pulse_on = (((now / 100.0f32).to_i32()) % 2i32) == 0i32
+        for l in 0u32..5u32 {
+            let bit = 1u32 << l
+            if (mask & bit) == 0u32 { continue }
+            // gem_colors order is green..orange; lefty mirrors the button x.
+            let lane = if lefty { 4u32 - l } else { l }
+            let bx = if lane == 0u32 { 481.56f32 } else if lane == 1u32 { 560.78f32 }
+                else if lane == 2u32 { 640.0f32 } else if lane == 3u32 { 719.22f32 } else { 798.44f32 }
+            let x = if player == 0u32 { bx - 225.0f32 } else { bx + 225.0f32 }
+            let up = g.boss.broken_count[p * 5u64 + l.to_u64()] * 5u32
+            let wa = g.boss.whammy_attack[p]
+            let lift = if wa >= 1i32 { 15u32 * wa.to_u32() } else { 0u32 }
+            let y = 655.0f32 - 30.0f32 - (up + lift).to_f32()
+            let yy = if pulse_on { y - 10.0f32 } else { y }
+            put_j(mut g, art, gh3.art.BATTLE_HUD_ARROW, x, yy, 32.0f32 * 1.2f32,
+                64.0f32 * 1.2f32, 0.0, 1.0, 1.0)
+            // PUSH child: x_offset = width/2, scale 0.5, centred above/beside arrow bottom.
+            let w = gh3.text.width(gh3.text.BODY, "PUSH", 0.5f32)
+            let th = gh3.text.height(gh3.text.BODY) * 0.5f32
+            gh3.text.left(mut g.fb, art, gh3.text.BODY, "PUSH", x + 32.0f32 * 1.2f32 * 0.5f32 - w * 0.5f32,
+                yy - th, 0.5f32, 0xffffffu32, 1.0)
+        }
+    }
+}
+
+fn death_icon(mut g: gh3.Game, art: [u8], now: f32) {
+    if !g.boss.has_death || g.boss.devil_finish || !g.boss.death_started { return }
+    let tex = if g.boss.kind == gh3.boss.KIND_SLASH { gh3.art.ICON_ATTACK_BOSS_SLASH }
+        else if g.boss.kind == gh3.boss.KIND_TOM { gh3.art.ICON_ATTACK_BOSS_MORELLO }
+        else { gh3.art.ICON_ATTACK_DETH_128 }
+    // Victim is player 1, attacker player 2; icon flies to player1_pos (300,183).
+    let pos = 0.5f32
+    let pulse = (((now / 150.0f32).to_i32()) % 2i32) == 0i32
+    let size = if pulse { 140.8f32 } else { 153.6f32 }
+    let alpha = if pulse { 0.1f32 } else { 0.95f32 }
+    let _ = pos
+    put_c(mut g, art, tex, 300.0f32, 183.0f32, size, size, alpha)
+    // death_text: battle_alert_death bg + wings + DEATH / DRAIN.  The script
+    // scales the bg to 2.2 (0.7 for 0.02 s) and moves it up with lost health.
+    let lost = std.f32.clamp(1.0f32 - g.play.health, 0.0f32, 1.0f32)
+    let bg_scale = 2.2f32 + 0.3f32 * lost
+    let bg_y = 430.0f32 + 220.0f32 * lost
+    put_j(mut g, art, gh3.art.BATTLE_ALERT_DEATH, 415.0f32, bg_y, 128.0f32 * bg_scale, 64.0f32 * bg_scale,
+        0.0, 1.0, 1.0)
+    let bw = 128.0f32 * bg_scale
+    let bh = 64.0f32 * bg_scale
+    let bl = 415.0f32 - bw * 0.5f32
+    let bt = bg_y - bh
+    // right wing child at (100,5) scale 0.8, left wing at (30,5) scale (-0.8,0.8).
+    let wr = gh3.draw.sprite(art, gh3.art.BATTLE_ALERT_DEATH_WING, bl + (100.0f32 + 30.0f32) * bg_scale,
+        bt + (5.0f32 + 18.0f32) * bg_scale)
+    wr.w = 64.0f32 * 0.8f32 * bg_scale
+    wr.h = 32.0f32 * 0.8f32 * bg_scale
+    wr.jx = -1.0
+    wr.jy = -1.0
+    wr.rot = (if pulse { -40.0f32 } else { -10.0f32 }) * RAD
+    gh3.draw.draw(mut g.fb, art, wr)
+    let wl = gh3.draw.sprite(art, gh3.art.BATTLE_ALERT_DEATH_WING, bl + (30.0f32 - 30.0f32) * bg_scale,
+        bt + (5.0f32 + 18.0f32) * bg_scale)
+    wl.w = 64.0f32 * 0.8f32 * bg_scale
+    wl.h = 32.0f32 * 0.8f32 * bg_scale
+    wl.jx = 1.0
+    wl.jy = -1.0
+    wl.rot = (if pulse { 40.0f32 } else { 10.0f32 }) * RAD
+    wl.mirror = true
+    gh3.draw.draw(mut g.fb, art, wl)
+    let tx = bl + 67.0f32 * bg_scale
+    let tw1 = gh3.text.width(gh3.text.BODY, "DEATH", 0.4f32 * bg_scale)
+    let tw2 = gh3.text.width(gh3.text.BODY, "DRAIN", 0.7f32 * bg_scale)
+    let th1 = gh3.text.height(gh3.text.BODY) * 0.4f32 * bg_scale
+    let th2 = gh3.text.height(gh3.text.BODY) * 0.7f32 * bg_scale
+    let d1y = bt + (5.0f32 - 18.0f32) * bg_scale - th1
+    let d2y = bt + (5.0f32 + 10.0f32) * bg_scale - th2
+    // text_a10 fallback to text_a4 (BODY), with the script's dark shadow.
+    gh3.text.left(mut g.fb, art, gh3.text.BODY, "DEATH", tx - tw1 * 0.5f32 + 6.6f32,
+        d1y + 6.6f32, 0.4f32 * bg_scale, 0u32, 0.7f32)
+    gh3.text.left(mut g.fb, art, gh3.text.BODY, "DEATH", tx - tw1 * 0.5f32,
+        d1y, 0.4f32 * bg_scale, 0xffffffu32, 1.0)
+    gh3.text.left(mut g.fb, art, gh3.text.BODY, "DRAIN", tx - tw2 * 0.5f32 + 6.6f32,
+        d2y + 6.6f32, 0.7f32 * bg_scale, 0u32, 0.7f32)
+    gh3.text.left(mut g.fb, art, gh3.text.BODY, "DRAIN", tx - tw2 * 0.5f32,
+        d2y, 0.7f32 * bg_scale, 0xffffffu32, 1.0)
+}
+
+fn death_meter(mut g: gh3.Game, art: [u8], now: f32) {
+    if !g.boss.has_death || g.boss.devil_finish { return }
+    let end = g.boss.meter_end
+    if end <= 0.0f32 { return }
+    let progress = std.f32.clamp(now / end, 0.0f32, 1.0f32)
+    let s = gh3.draw.sprite(art, gh3.art.BATTLE_DEATH_METER, 648.0f32, 500.0f32)
+    s.w = 64.0f32
+    s.h = 256.0f32
+    s.jx = 0.0
+    s.jy = 0.0
+    gh3.draw.draw(mut g.fb, art, s)
+    let pulse = (now / 1000.0f32).to_i32() % 2i32
+    // Marker: child pos (14.5,100)..(14.5,25) in meter pixels, scale .9.
+    let mx = (648.0f32 + 14.5f32 * 2.0f32)
+    let my = (500.0f32 + (100.0f32 - 75.0f32 * progress) * 2.0f32)
+    let marker = gh3.draw.sprite(art, gh3.art.BATTLE_DEATH_METER_MARKER, mx, my)
+    marker.w = 32.0f32 * 0.9f32
+    marker.h = 32.0f32 * 0.9f32
+    marker.jx = 0.0
+    marker.jy = 0.0
+    marker.tint = if pulse == 0i32 { 0x00ff64u32 } else { 0xffffffu32 }
+    gh3.draw.draw(mut g.fb, art, marker)
+    let pulse_wing = (now / 1000.0f32).to_i32() % 2i32
+    let _ = pulse_wing
+    // Children are at meter-local (13, 7), scale 0.5, left/right top.
+    let wr = gh3.draw.sprite(art, gh3.art.BATTLE_ALERT_DEATH_WING, 648.0f32 + 13.0f32 * 2.0f32,
+        500.0f32 + 7.0f32 * 2.0f32)
+    wr.w = 64.0f32 * 0.5f32 * 2.0f32
+    wr.h = 32.0f32 * 0.5f32 * 2.0f32
+    wr.rot = (15.0f32 - 20.0f32 * progress) * RAD
+    wr.jx = -1.0
+    wr.jy = -1.0
+    gh3.draw.draw(mut g.fb, art, wr)
+    let wl = gh3.draw.sprite(art, gh3.art.BATTLE_ALERT_DEATH_WING, 648.0f32 + 13.0f32 * 2.0f32,
+        500.0f32 + 7.0f32 * 2.0f32)
+    wl.w = 64.0f32 * 0.5f32 * 2.0f32
+    wl.h = 32.0f32 * 0.5f32 * 2.0f32
+    wl.rot = -(15.0f32 - 20.0f32 * progress) * RAD
+    wl.jx = 1.0
+    wl.jy = -1.0
+    wl.mirror = true
+    gh3.draw.draw(mut g.fb, art, wl)
+}
+
+/// Player 2's highway (called after the player 1 highway).
+pub fn draw_highway(mut g: gh3.Game, charts: [u8], art: [u8], now: f32) {
+    gh3.highway.draw_boss(mut g, charts, art, now)
+}
+
+/// The two battle rock meters, card hands, attack text/animations, status
+/// alerts and the death meter.
+pub fn draw(mut g: gh3.Game, art: [u8], now: f32) {
+    rock_meter(mut g, art, 280.0f32, 100.0f32, g.play.health)
+    rock_meter(mut g, art, 1180.0f32, 100.0f32, g.boss.p2_health)
+    cards(mut g, art, 0u32, now)
+    cards(mut g, art, 1u32, now)
+    steal_anim(mut g, art, now)
+    attack_bolt(mut g, art, now)
+    ready_text(mut g, art, now)
+    battle_alert(mut g, art, now)
+    whammy_bar(mut g, art, 0u32, now)
+    whammy_bar(mut g, art, 1u32, now)
+    broken_arrows(mut g, art, now)
+    death_icon(mut g, art, now)
+    death_meter(mut g, art, now)
+}

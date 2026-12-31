@@ -1,0 +1,138 @@
+namespace gh3.stagebandtests
+
+// Checks against the generated assets: stage.bin's GH3L lighting/crowd/song
+// section and band.bin's GH3R roles, plus the real band/crowd/light drawing
+// path. Run with `BLOOD_NO_VERDICT_CACHE=1 blood test` from port/ with
+// assets built (tools/build_stage.py, tools/build_band.py).
+
+fn sfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn snear(a: f32, b: f32) -> bool { a - b < 0.02f32 && b - a < 0.02f32 }
+
+test "stage.bin carries the lighting, snapshot, crowd and tint section" {
+    provide { std.sys.Host } {
+        let d = sfile("assets/stage.bin")?
+        assert gh3.stage.valid(d)
+        assert gh3.stage.has_extra(d)
+        // z_dive: 10 snapshots, 74 Crowd_Billboard markers, its tint settings.
+        let dive = gh3.stage_meta.DIVE
+        let ve = gh3.stage.venue_extra(d, dive)
+        assert ve.found && ve.snapshots_count == 10u32 && ve.markers_count == 74u32
+        assert snear(ve.ambient_default, 20.0f32) && snear(ve.ambient_factor, 0.5f32) && snear(ve.saturate, 0.8f32)
+        let snap = gh3.stage.snapshot(d, dive, 0u32)
+        assert snap.found && snap.lights_count > 10u32 && snap.housings_count > 10u32
+        assert gh3.stage.mapping(d, dive, gh3.stage_meta.MOOD_INTRO, 1u32).count > 0u32
+        let m = gh3.stage.marker(d, dive, 0u32)
+        assert m.found && std.f32.abs(m.yaw) < 4.0f32
+        // z_party: markers and snapshots too.
+        let party = gh3.stage.venue_extra(d, gh3.stage_meta.PARTY)
+        assert party.snapshots_count == 10u32 && party.markers_count == 102u32
+        // Song 59 (slowride) lightshow notes and singer (male).
+        let key = 0xfc3db2e8u32
+        let si = gh3.stage.find_song(d, key)
+        assert si != gh3.stage.NONE
+        let se = gh3.stage.song_extra(d, si)
+        assert se.found && se.notes_count > 100u32 && se.singer == 0u32
+        let ln = gh3.stage.light_note(d, si, 0u32)
+        assert ln.found
+        // Scene selection from those notes.
+        let sc = gh3.stage_draw.scene_at(d, 59u32, key, 10000i32, 1.0f32)
+        assert sc.found && sc.light_found
+        let s2 = gh3.stage.snapshot(d, sc.venue, sc.snapshot)
+        assert s2.found
+        // Truncation never traps or reports found extra.
+        let cut = d[0u64..d.len() / 2u64]
+        let _ = gh3.stage.has_extra(cut)
+        let _ = gh3.stage.venue_extra(cut, dive)
+    }
+}
+
+test "band.bin GH3R roles: band, crowd, microphones and instruments" {
+    provide { std.sys.Host } {
+        let band = sfile("assets/band.bin")?
+        assert gh3.band.valid(band)
+        assert gh3.bandroles.available(band)
+        assert gh3.bandroles.role_count(band) == 23u32
+        let roles: [u32; 10] = [
+            gh3.band.ROLE_BASSIST, gh3.band.ROLE_DRUMMER, gh3.band.ROLE_DRUM_SET001,
+            gh3.band.ROLE_SINGER_MALE, gh3.band.ROLE_SINGER_FEMALE, gh3.band.ROLE_SINGER_BRETT,
+            gh3.band.ROLE_CROWD_PED_01, gh3.band.ROLE_CROWD_PEDF_1,
+            gh3.band.ROLE_INSTRUMENT_EXPLORER_WHITE, gh3.band.ROLE_MIC_ATM610,
+        ]
+        for i in 0u64..10u64 {
+            let r = gh3.bandroles.role(band, roles[i])
+            assert r.found && r.len > 1000u64 && r.at > 0u64
+            let blob = band[r.at..r.at + r.len]
+            assert gh3.band.valid(blob)
+            if roles[i] == gh3.band.ROLE_INSTRUMENT_EXPLORER_WHITE {
+                assert r.clips == 0u32
+            } else {
+                assert r.clips > 0u32
+            }
+        }
+        // The bassist has its strum/chord difference clips and two IK chains.
+        let bass = gh3.bandroles.role(band, gh3.band.ROLE_BASSIST)
+        let bb = band[bass.at..bass.at + bass.len]
+        assert bass.clips == 6u32 && gh3.banddraw.chain_count(bb) == 2u32
+        assert gh3.banddraw.bone_count(bb) == 72u32
+        // The instrument skeleton has 80 bones.
+        let inst = gh3.bandroles.role(band, gh3.band.ROLE_INSTRUMENT_EXPLORER_WHITE)
+        let ib = band[inst.at..inst.at + inst.len]
+        assert gh3.banddraw.bone_count(ib) == 80u32
+        assert !gh3.bandroles.role(band, 999u32).found
+    }
+}
+
+test "band, instruments, crowd and beams draw into a real venue frame" {
+    provide { std.sys.Host } {
+        let stage = sfile("assets/stage.bin")?
+        let band = sfile("assets/band.bin")?
+        let fb = Vec.filled<u32>(518400u64, 0x11223344u32)
+        let z = Vec.filled<f32>(518400u64, 0.0f32)
+        let scratch = Vec.filled<gh3.raster.ClipVertex>(4096u64,
+            gh3.raster.ClipVertex { x: 0.0, y: 0.0, w: 0.0, u: 0.0, v: 0.0, rgba: 0u32 })
+        // z_dive long shot at 5 s: stage, band, instruments, crowd and crowd lights.
+        let key = 0xb2ba98adu32
+        let sc = gh3.bandgame.scene_for(stage, band, 37u32, key, 5000i32, 1.0f32, 0u32, -1000000i32)
+        assert sc.found && sc.light_found && !sc.crowd_off
+        assert sc.singer == 0u32
+        gh3.stage_draw.begin(mut fb, mut z)
+        let leaves = gh3.stage_draw.draw_pass_scene(mut fb, mut z, mut scratch, stage, sc, false)
+        assert leaves > 10u32
+        let tris = gh3.bandgame.draw_scene(mut fb, mut z, stage, band, sc, 5000i32, 0u32, -1000000i32)
+        assert tris > 1000u32
+        let _ = gh3.stage_draw.draw_pass_scene(mut fb, mut z, mut scratch, stage, sc, true)
+        let beams = gh3.stage_draw.draw_beams(mut fb, mut z, stage, sc)
+        assert beams > 0u32
+        let p = fb[300u64 * 960u64 + 700u64]
+        assert p != 0x11223344u32
+        // Close-up with CrowdOff and empty band does not draw the band.
+        let sc2 = gh3.bandgame.scene_for(stage, band, 59u32, 0xfc3db2e8u32, 5000i32, 1.0f32, 0u32, -1000000i32)
+        assert sc2.found && sc2.crowd_off
+        let none: Vec<u8> = Vec.new<u8>()
+        assert gh3.bandgame.draw_scene(mut fb, mut z, stage, none, sc2, 5000i32, 0u32, -1000000i32) == 0u32
+        // World-only scene lookup still works without bones.
+        assert gh3.stage_draw.scene_at(stage, 59u32, 0xfc3db2e8u32, 10000i32, 1.0f32).found
+    }
+}
+
+test "venue light groups get the engine's tint" {
+    provide { std.sys.Host } {
+        let d = sfile("assets/stage.bin")?
+        // z_dive, first snapshot; values worked out from the same bytes in Python.
+        let sc = gh3.stage_draw.scene_at(d, 59u32, 0xfc3db2e8u32, 10000i32, 1.0f32)
+        sc.venue = gh3.stage_meta.DIVE
+        sc.snapshot = 0u32
+        sc.over_on = false
+        let stage = gh3.stage_draw.group_tint(d, sc, 1u32)
+        assert snear(stage[0u64], 1.2344f32) && snear(stage[1u64], 1.3047f32) && snear(stage[2u64], 1.4375f32)
+        let crowd = gh3.stage_draw.group_tint(d, sc, 2u32)
+        assert snear(crowd[0u64], 1.1953f32) && snear(crowd[1u64], 1.1719f32) && snear(crowd[2u64], 1.1172f32)
+        // band's lights also reach alt_band (lightshow_groupremap).
+        let band_group = gh3.stage_draw.group_lights(d, sc, gh3.stage.ENV_BAND)
+        let lead = gh3.stage_draw.group_lights(d, sc, gh3.stage.ENV_ALT_BAND)
+        assert band_group.found && band_group.count > 0u32 && lead.count >= band_group.count
+        // The Guitarist_Spot01 weight of 10 is packed for z_party.
+        let party = gh3.stage.venue_extra(d, gh3.stage_meta.PARTY)
+        assert snear(party.weight0, 1.3f32) && snear(party.ambient_weight, 1.8f32)
+    }
+}

@@ -1,0 +1,359 @@
+namespace gh3.loadingtests
+
+// The loading screen scripts and presentation (loading.blood,
+// docs/MENUFLOW.md): elements the disc's create_loading_screen builds, the
+// tip strings and selection rules, the 5 gameframe wait, the 0.3 s fade and
+// the flow-transition reuse path.
+
+const DT: f32 = 1.0f32 / 60.0f32
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn load() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("assets/qb.bin")? }
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.01f32 && b - a < 0.01f32 }
+
+fn art_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn count_pixels(fb: [u32], want: u32) -> u32 {
+    let n = 0u32
+    for c in fb { if c == want { n += 1u32 } }
+    n
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn tip_is(vm: gh3.qb.Vm, blob: [u8], e: gh3.qb.Element, want: [u8]) -> bool {
+    if e.kind != gh3.qb.KIND_TEXTBLOCK { return false }
+    bytes_equal(gh3.qb.text_of(vm, blob, e), want)
+}
+
+fn global_string_bytes(vm: gh3.qb.Vm, blob: [u8], name: str) -> [u8] {
+    let v = gh3.qb.global_value(vm, key(name))
+    gh3.qb.string_bytes(vm, blob, v)
+}
+
+fn tip_is_global(vm: gh3.qb.Vm, blob: [u8], e: gh3.qb.Element, name: str) -> bool {
+    if e.kind != gh3.qb.KIND_TEXTBLOCK { return false }
+    let got = gh3.qb.text_of(vm, blob, e)
+    let v = gh3.qb.global_value(vm, key(name))
+    let want = gh3.qb.string_bytes(vm, blob, v)
+    bytes_equal(got, want)
+}
+
+fn rand_pick(serial: u32) -> u32 {
+    let r = gh3.qb.initial_rng(gh3.qb.FIRST_SEED ^ serial.wrapping_mul(0x9e3779b9u32))
+    gh3.qb.rnd_next(mut r, 40u32)
+}
+
+fn song_index(name: str) -> u32 {
+    for i in 0u32..gh3.songs.COUNT {
+        if gh3.songs.name(i) == name { return i }
+    }
+    0xffffffffu32
+}
+
+fn sprite_with(vm: gh3.qb.Vm, texture: u32) -> gh3.qb.Element {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_SPRITE && e.texture == texture { return e }
+    }
+    gh3.qb.Element {}
+}
+
+test "loading screen: original scripts build the frame, hold for audio and fade out" {
+    let blob = provide { std.sys.Host } { load()? }
+    let art = art_white()
+    let st = gh3.qb.MenuState {}
+    let ls = gh3.loading.State {}
+    gh3.loading.request(mut ls)
+    assert ls.active && !ls.initialized
+    assert ls.serial == 1u32
+    assert rand_pick(1u32) >= 0u32 && rand_pick(1u32) < 40u32
+    gh3.loading.ensure(mut ls, mut st, blob, art, 0u32, 3u32, false, false)
+    assert ls.mode == gh3.loading.MODE_SCRIPT && ls.initialized
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(st.sub_vm) == 5u32
+
+    // The container, LOADING title art at (241, 80) drawn 412x206 and the
+    // full-screen background drawn 1280x720.
+    let container = gh3.qb.element(st.sub_vm, key("loading_screen_container"))
+    assert container.kind == gh3.qb.KIND_CONTAINER && container.id == key("loading_screen_container")
+    let bg = sprite_with(st.sub_vm, key("loading_background"))
+    assert bg.id != 0u32 && near(bg.x, 640.0) && near(bg.y, 360.0)
+    assert near(bg.z_priority, 4000.0)
+    let bgp = gh3.qb.placed(st.sub_vm, bg.id)
+    assert near(bgp.x, 640.0) && near(bgp.y, 360.0)
+    assert near(bgp.sx * bg.dims_x, 1280.0) && near(bgp.sy * bg.dims_y, 720.0)
+    let title = sprite_with(st.sub_vm, key("loading_text"))
+    assert title.id != 0u32 && near(title.x, 241.0) && near(title.y, 80.0)
+    assert near(title.just_x, -1.0) && near(title.just_y, -1.0)
+    assert near(title.z_priority, 4500.0)
+    let tp = gh3.qb.placed(st.sub_vm, title.id)
+    assert near(tp.x, 241.0) && near(tp.y, 80.0)
+    assert near(tp.sx * title.dims_x, 412.0) && near(tp.sy * title.dims_y, 206.0)
+
+    // The tip text block: text_a4, scale 1.1, center at (910, 250), dims
+    // 350x500 wrapping to its text height, white with a (5, 5) black shadow
+    // and z 4999. Its text is the entry $loading_screen_tips picked by the
+    // VM's first GetRandomValue (computed here).
+    let tip = gh3.qb.element(st.sub_vm, key("loading_tip_text"))
+    assert tip.kind == gh3.qb.KIND_TEXTBLOCK && tip.font == key("text_a4")
+    assert near(tip.x, 910.0) && near(tip.y, 250.0)
+    assert near(tip.scale_x, 1.1) && near(tip.scale_y, 1.1)
+    assert near(tip.scale_x * tip.dims_x, 385.0)
+    assert near(tip.dims_y, 160.0)
+    assert tip.z_priority == 4999.0
+    assert tip.rgba == 0x7f7f7f7fu32
+    assert tip.shadow && near(tip.shadow_x, 5.0) && near(tip.shadow_y, 5.0)
+    assert tip.shadow_rgba == 0x7f000000u32
+    let tp2 = gh3.qb.placed(st.sub_vm, tip.id)
+    assert near(tp2.ul_x, 717.5) && near(tp2.ul_y, 162.0)
+    assert near(tp2.x, 910.0) && near(tp2.y, 250.0)
+    let arr = gh3.qb.global_value(st.sub_vm, key("loading_screen_tips"))
+    assert arr.kind == gh3.qb.ARRAY && arr.b == 40u32
+    let picked = gh3.qb.array_item(st.sub_vm, blob, arr, rand_pick(1u32))
+    assert tip_is(st.sub_vm, blob, tip, gh3.qb.string_bytes(st.sub_vm, blob, picked))
+
+    // create_loading_screen ran Menu_Music_Off, set is_changing_levels and
+    // stopped at wait {5 gameframes}.
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("is_changing_levels"))) == 1.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("isMenuMusicOn"))) == 0.0
+    assert st.sub_vm.loading_display == 0u32 && st.sub_vm.loading_hide == 0u32
+    assert gh3.qb.running(st.sub_vm) == 1u32
+
+    // Textured drawing: two sprites (background, LOADING title) and the tip.
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let drawn = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert drawn.sprites == 2u32 && drawn.texts == 1u32
+    assert drawn.unseen == 0u32 && drawn.no_texture == 0u32 && drawn.no_font == 0u32
+    assert count_pixels(fb, 0u32) < 518400u32
+    assert gh3.loading.draw_full(mut fb, ls, st, blob, art)
+
+    // The 5-gameframe wait: 6 updates, then DisplayLoadingScreen is called.
+    let updates = 0u32
+    let ready = false
+    while updates < 20u32 && !ready {
+        ready = gh3.loading.wait_tick(mut ls, mut st, blob, art, DT, 0u32, 3u32, false, false)
+        updates += 1u32
+        if st.sub_vm.loading_display > 0u32 { break }
+    }
+    assert updates == 6u32 && st.sub_vm.loading_display == 1u32
+    assert !ready && ls.active && !ls.audio_ready
+    // While the host is still loading audio the full screen stays up.
+    for _ in 0u32..10u32 {
+        assert !gh3.loading.wait_tick(mut ls, mut st, blob, art, DT, 0u32, 3u32, false, false)
+    }
+    assert gh3.qb.element_exists(st.sub_vm, key("loading_screen_container"))
+    assert gh3.qb.element_exists(st.sub_vm, key("loading_tip_text"))
+    assert st.sub_vm.loading_hide == 0u32
+    assert near(gh3.qb.placed(st.sub_vm, key("loading_screen_container")).alpha, 1.0)
+
+    // Audio ready: destroy_loading_screen runs, removes the tip, sets
+    // is_changing_levels back to 0 and starts the 0.3 s fade.
+    gh3.loading.mark_audio_ready(mut ls)
+    assert gh3.loading.wait_tick(mut ls, mut st, blob, art, DT, 0u32, 3u32, false, false)
+    assert ls.fade_ms == gh3.loading.FADE_MS && st.sub_vm.loading_hide == 1u32
+    assert !gh3.qb.element_exists(st.sub_vm, key("loading_tip_text"))
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, key("is_changing_levels"))) == 0.0
+    assert near(gh3.qb.placed(st.sub_vm, key("loading_screen_container")).alpha, 1.0)
+    assert gh3.loading.draw_overlay(mut fb, ls, st, blob, art)
+
+    // The morph fades the container; after 0.3 s (18 updates at 60 Hz) the
+    // destroy_loading_screen_spawned wait ends, its deferred OnExitRun
+    // callback destroys the container and the overlay is gone.
+    let alpha_seen = false
+    for _ in 0u32..18u32 {
+        gh3.loading.play_tick(mut ls, mut st, blob, DT)
+        if gh3.qb.element_exists(st.sub_vm, key("loading_screen_container")) {
+            let a = gh3.qb.placed(st.sub_vm, key("loading_screen_container")).alpha
+            if a > 0.0 && a < 0.99 { alpha_seen = true }
+        }
+    }
+    assert alpha_seen
+    assert !ls.active && ls.fade_ms == 0.0
+    assert !gh3.qb.element_exists(st.sub_vm, key("loading_screen_container"))
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !gh3.loading.draw_overlay(mut fb, ls, st, blob, art)
+}
+
+test "loading screen: tip list and quickplay, co-op, expert Fire and Flames, career rules" {
+    let blob = provide { std.sys.Host } { load()? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+
+    // A fresh VM's loading_screen_tips array: 40 entries; tips 01..04 twice
+    // each, then 05..33, 35, 36, 37 (no 34), exactly loading_screen.qb.q.
+    let ls0 = gh3.loading.State {}
+    gh3.loading.request(mut ls0)
+    gh3.loading.ensure(mut ls0, mut st, blob, art, 0u32, 3u32, false, false)
+    let arr = gh3.qb.global_value(st.sub_vm, key("loading_screen_tips"))
+    assert arr.kind == gh3.qb.ARRAY && arr.b == 40u32
+    let e0 = gh3.qb.array_item(st.sub_vm, blob, arr, 0u32)
+    let e1 = gh3.qb.array_item(st.sub_vm, blob, arr, 1u32)
+    let e2 = gh3.qb.array_item(st.sub_vm, blob, arr, 2u32)
+    let e3 = gh3.qb.array_item(st.sub_vm, blob, arr, 3u32)
+    let e4 = gh3.qb.array_item(st.sub_vm, blob, arr, 4u32)
+    let e5 = gh3.qb.array_item(st.sub_vm, blob, arr, 5u32)
+    let e6 = gh3.qb.array_item(st.sub_vm, blob, arr, 6u32)
+    let e7 = gh3.qb.array_item(st.sub_vm, blob, arr, 7u32)
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e0), gh3.qb.string_bytes(st.sub_vm, blob, e1))
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e2), gh3.qb.string_bytes(st.sub_vm, blob, e3))
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e4), gh3.qb.string_bytes(st.sub_vm, blob, e5))
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e6), gh3.qb.string_bytes(st.sub_vm, blob, e7))
+    assert !bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e0), gh3.qb.string_bytes(st.sub_vm, blob, e2))
+    let e8 = gh3.qb.array_item(st.sub_vm, blob, arr, 8u32)
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e8),
+        global_string_bytes(st.sub_vm, blob, "string_ps2_loading_screen_tip_05"))
+    let e37 = gh3.qb.array_item(st.sub_vm, blob, arr, 37u32)
+    let e38 = gh3.qb.array_item(st.sub_vm, blob, arr, 38u32)
+    let e39 = gh3.qb.array_item(st.sub_vm, blob, arr, 39u32)
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e37),
+        global_string_bytes(st.sub_vm, blob, "string_ps2_loading_screen_tip_35"))
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e38),
+        global_string_bytes(st.sub_vm, blob, "string_ps2_loading_screen_tip_36"))
+    assert bytes_equal(gh3.qb.string_bytes(st.sub_vm, blob, e39),
+        global_string_bytes(st.sub_vm, blob, "string_ps2_loading_screen_tip_37"))
+    assert global_string_bytes(st.sub_vm, blob, "string_ps2_loading_screen_tip_38").len() > 0u64
+    assert global_string_bytes(st.sub_vm, blob, "string_ps2_loading_screen_tip_39").len() > 0u64
+
+    // Find a serial whose first GetRandomValue(0..39) picks index 4 (tip_03),
+    // so the p2_career replacement rule is exercised.
+    let serial = 0u32
+    for c in 1u32..2000u32 {
+        if rand_pick(c) == 4u32 { serial = c; break }
+    }
+    assert serial != 0u32
+
+    // Quickplay: random tip_03 as-is; globals seeded from the song.
+    let lsq = gh3.loading.State {}
+    lsq.serial = serial - 1u32
+    gh3.loading.request(mut lsq)
+    gh3.loading.ensure(mut lsq, mut st, blob, art, 0u32, 3u32, false, false)
+    assert tip_is_global(st.sub_vm, blob, gh3.qb.element(st.sub_vm, key("loading_tip_text")),
+        "string_ps2_loading_screen_tip_03")
+    let gm = gh3.qb.global_value(st.sub_vm, key("game_mode"))
+    assert gm.kind == gh3.qb.NAME && gm.a == key("p1_quickplay")
+    let cs = gh3.qb.global_value(st.sub_vm, key("current_song"))
+    assert cs.kind == gh3.qb.NAME && cs.a == key(gh3.songs.name(0u32))
+    let cd = gh3.qb.global_value(st.sub_vm, key("current_difficulty"))
+    assert cd.kind == gh3.qb.NAME && cd.a == key("expert")
+
+    // Career (and a boss battle's fresh loading screen): p1_career, tip_03 stays.
+    let lsc = gh3.loading.State {}
+    lsc.serial = serial - 1u32
+    gh3.loading.request(mut lsc)
+    gh3.loading.ensure(mut lsc, mut st, blob, art, 0u32, 3u32, false, true)
+    assert tip_is_global(st.sub_vm, blob, gh3.qb.element(st.sub_vm, key("loading_tip_text")),
+        "string_ps2_loading_screen_tip_03")
+    let gm2 = gh3.qb.global_value(st.sub_vm, key("game_mode"))
+    assert gm2.kind == gh3.qb.NAME && gm2.a == key("p1_career")
+
+    // Co-op career: $game_mode = p2_career replaces tip_03 with tip_38.
+    let lscoop = gh3.loading.State {}
+    lscoop.serial = serial - 1u32
+    gh3.loading.request(mut lscoop)
+    gh3.loading.ensure(mut lscoop, mut st, blob, art, 0u32, 3u32, true, true)
+    assert tip_is_global(st.sub_vm, blob, gh3.qb.element(st.sub_vm, key("loading_tip_text")),
+        "string_ps2_loading_screen_tip_38")
+    let gm3 = gh3.qb.global_value(st.sub_vm, key("game_mode"))
+    assert gm3.kind == gh3.qb.NAME && gm3.a == key("p2_career")
+
+    // Fire and Flames on Expert always shows tip_39, whatever was picked.
+    let ff = song_index("thrufireandflames")
+    assert ff != 0xffffffffu32
+    let lsf = gh3.loading.State {}
+    gh3.loading.request(mut lsf)
+    gh3.loading.ensure(mut lsf, mut st, blob, art, ff, 3u32, false, true)
+    assert tip_is_global(st.sub_vm, blob, gh3.qb.element(st.sub_vm, key("loading_tip_text")),
+        "string_ps2_loading_screen_tip_39")
+    // On a lower difficulty it is not forced.
+    let lsf2 = gh3.loading.State {}
+    lsf2.serial = serial - 1u32
+    gh3.loading.request(mut lsf2)
+    gh3.loading.ensure(mut lsf2, mut st, blob, art, ff, 1u32, false, true)
+    let tipe = gh3.qb.element(st.sub_vm, key("loading_tip_text"))
+    assert !tip_is_global(st.sub_vm, blob, tipe, "string_ps2_loading_screen_tip_39")
+    assert tip_is_global(st.sub_vm, blob, tipe, "string_ps2_loading_screen_tip_03")
+    assert st.sub_vm.error == gh3.qb.OK
+}
+
+test "loading screen: a flow transition's screen in sub_vm is reused and held frozen" {
+    let blob = provide { std.sys.Host } { load()? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    let ls = gh3.loading.State {}
+    gh3.loading.request(mut ls)
+
+    // Mimic a career/co-op flow transition that has created the loading
+    // screen in sub_vm and stopped in create_loading_screen's 5-gameframe
+    // wait before WAIT begins.
+    gh3.qb.init(mut st.sub_vm, blob)
+    gh3.menuscript.add_textures(mut st.sub_vm, art)
+    gh3.qb.add_element(mut st.sub_vm, key("root_window"))
+    let _ = gh3.qb.set_global(mut st.sub_vm, key("isMenuMusicOn"), gh3.qb.int(1i32))
+    let _ = gh3.qb.set_global(mut st.sub_vm, key("is_changing_levels"), gh3.qb.int(0i32))
+    let _ = gh3.qb.set_global(mut st.sub_vm, key("playing_song"), gh3.qb.int(0i32))
+    let _ = gh3.qb.set_global(mut st.sub_vm, key("game_mode"), gh3.qb.name(key("p2_career")))
+    let _ = gh3.qb.set_global(mut st.sub_vm, key("current_song"), gh3.qb.name(key(gh3.songs.name(0u32))))
+    let _ = gh3.qb.set_global(mut st.sub_vm, key("current_difficulty"), gh3.qb.name(key("expert")))
+    gh3.qb.spawn(mut st.sub_vm, blob, key("create_loading_screen"))
+    assert st.sub_vm.error == gh3.qb.OK
+    st.sub_built = true
+    st.sub_kind = gh3.qb.SUB_COOP_CAREER
+
+    gh3.loading.ensure(mut ls, mut st, blob, art, 0u32, 3u32, true, true)
+    assert ls.mode == gh3.loading.MODE_FLOW && ls.initialized
+    assert ls.hide_start == 0u32 && ls.display_start == 0u32
+    assert gh3.qb.running(st.sub_vm) == 1u32
+
+    // While audio loads the flow VM is frozen: the create wait does not run.
+    for _ in 0u32..10u32 {
+        assert !gh3.loading.wait_tick(mut ls, mut st, blob, art, DT, 0u32, 3u32, true, true)
+        assert !ls.audio_ready
+    }
+    assert st.sub_vm.loading_display == 0u32 && st.sub_vm.loading_hide == 0u32
+    assert gh3.qb.running(st.sub_vm) == 1u32
+    assert gh3.qb.element_exists(st.sub_vm, key("loading_screen_container"))
+    assert gh3.qb.element_exists(st.sub_vm, key("loading_tip_text"))
+
+    // Audio ready: the create script completes its wait and calls
+    // DisplayLoadingScreen; a following destroy (as the flow manager's
+    // transition destroy does) is seen and starts the fade overlay.
+    gh3.loading.mark_audio_ready(mut ls)
+    let updates = 0u32
+    while updates < 20u32 && st.sub_vm.loading_display == 0u32 {
+        let _ = gh3.loading.wait_tick(mut ls, mut st, blob, art, DT, 0u32, 3u32, true, true)
+        updates += 1u32
+    }
+    assert updates == 6u32 && st.sub_vm.loading_display == 1u32
+    gh3.qb.spawn(mut st.sub_vm, blob, key("destroy_loading_screen"))
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.loading.wait_tick(mut ls, mut st, blob, art, DT, 0u32, 3u32, true, true)
+    assert ls.fade_ms == gh3.loading.FADE_MS && ls.active
+    assert !gh3.qb.element_exists(st.sub_vm, key("loading_tip_text"))
+    for _ in 0u32..18u32 { gh3.loading.play_tick(mut ls, mut st, blob, DT) }
+    assert !ls.active && !gh3.qb.element_exists(st.sub_vm, key("loading_screen_container"))
+    assert st.sub_vm.error == gh3.qb.OK
+}

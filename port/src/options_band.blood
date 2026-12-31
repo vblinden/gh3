@@ -1,0 +1,259 @@
+namespace gh3.qb
+
+// MANAGE BAND behind the options menu and the band picker in front of THE
+// STORE: the disc's create_choose_band_menu, create_manage_band_menu,
+// create_enter_band_name_menu, create_confirm_band_delete_menu and
+// create_alert_popup (cripts/guitar/menu/menu_choose_band.qb.q,
+// menu_manage_band.qb.q, menu_enter_band_name.qb.q,
+// menu_confirm_band_delete.qb.q, menu_alert_popup.qb.q), their band name tags
+// and the option flow states in options_menu_flow.qb.q. docs/OPTIONS.md and
+// docs/MENUFLOW.md describe what runs and the deviations.
+
+const BAND_HINT_MS: f32 = 1500.0f32
+
+/// QbKey of the band info tag section, as the scripts format it:
+/// `band%i_info_%g` with the p1_career or p2_career game mode name.
+fn band_info_key(index: u32, mode: [u8]) -> u32 {
+    let prefix: [u8] = "band"
+    let middle: [u8] = "_info_"
+    let digits: [u8; 10] = [0u8; 10]
+    let n = 0u64
+    let r = index
+    loop {
+        digits[9u64 - n] = '0' + (r % 10u32).to_u8()
+        n += 1u64
+        r = r / 10u32
+        if r == 0u32 { break }
+    }
+    let c = extend_crc(0xffffffffu32, prefix)
+    c = extend_crc(c, digits[10u64 - n..10u64])
+    c = extend_crc(c, middle)
+    extend_crc(c, mode)
+}
+
+pub fn band_name_key(index: u32) -> u32 { band_info_key(index, "p1_career") }
+
+/// The first band info section the choose band menu lists (band1_info_...).
+pub fn band_info_section(index: u32) -> u32 { band_name_key(index) }
+
+fn seed_tag(mut vm: Vm, section: u32, key: u32, v: Value) {
+    if global_tag(vm, section, key).kind == NONE {
+        set_global_tag(mut vm, section, key, v)
+    }
+}
+
+/// setup_bandtags (guitar_globaltags.qb.q) seeds band1..band(CAREER_BANDS+1)
+/// info sections for both careers with default_bandtags, sets the Progression
+/// tags, and setup_bandtags' push_bandtags writes the default
+/// player1/2_character_params. The port seeds the tags directly (it does not
+/// run the song/setlist part of setup_bandtags); fields already present
+/// (for example from a loaded save) are kept.
+pub fn seed_band_tags(mut vm: Vm, blob: [u8]) {
+    let empty = string_const(vm, blob, "")
+    if empty.kind != STRING { return }
+    let p1: [u8] = "p1_career"
+    let p2: [u8] = "p2_career"
+    let name_key = qbkey("name")
+    let count = gh3.campaign.CAREER_BANDS + 1u32
+    // setup_bandtags writes all of default_bandtags (ten fields per band for
+    // both careers); the menus read `name`, the store `cash`, and the delete
+    // confirm writes the whole default_bandtags back for the deleted band.
+    // Seeding just the names keeps the 512-field tag store within bounds.
+    for i in 1u32..=count {
+        seed_tag(mut vm, band_info_key(i, p1), name_key, empty)
+        seed_tag(mut vm, band_info_key(i, p2), name_key, empty)
+    }
+    let progression = qbkey("Progression")
+    seed_tag(mut vm, progression, qbkey("current_band"), int(1i32))
+    seed_tag(mut vm, progression, qbkey("current_difficulty"), name(qbkey("easy")))
+    seed_tag(mut vm, progression, qbkey("current_gamemode"), name(qbkey("p1_career")))
+    let default_guitar = qbkey(gh3.campaign.ITEM_ID[gh3.campaign.DEFAULT_GUITAR])
+    for p in 0u32..2u32 {
+        let section = if p == 0u32 { qbkey("player1_character_params") } else { qbkey("player2_character_params") }
+        seed_tag(mut vm, section, qbkey("character_id"), name(qbkey("axel")))
+        seed_tag(mut vm, section, qbkey("instrument_id"), name(default_guitar))
+        seed_tag(mut vm, section, qbkey("style"), int(1i32))
+        seed_tag(mut vm, section, qbkey("outfit"), int(1i32))
+    }
+}
+
+/// Whether the band slot's name tag is missing or empty, the check
+/// menu_choose_band_make_selection makes with `if (<name> = '')`.
+pub fn band_name_is_empty(vm: Vm, index: u32) -> bool {
+    let v = global_tag(vm, band_info_key(index, "p1_career"), qbkey("name"))
+    if v.kind == NONE { return true }
+    if v.kind == STRING || v.kind == WSTRING || v.kind == RSTRING { return v.b == 0u32 }
+    false
+}
+
+fn set_current_band(mut s: MenuState, index: u32) {
+    s.band = index
+    let key = qbkey("current_band")
+    let _ = set_global(mut s.sub_vm, key, int(index.to_i32()))
+    let _ = set_global(mut s.vm, key, int(index.to_i32()))
+}
+
+/// Enter on a row of the choose band screen. menu_choose_band_make_selection
+/// changes current_band, reads the name tag and responds select_new_band
+/// (empty name -> options_enter_band_name_fs) or select_existing_band
+/// (options_manage_band_fs, or store_fs via set_store_came_from_options when
+/// the picker is in front of THE STORE). The flow manager is mapped to step
+/// codes here.
+pub fn band_choose_accept(mut s: MenuState) -> u32 {
+    let index = s.sub_focus + 1u32
+    if index == 0u32 || index > gh3.campaign.CAREER_BANDS { return SUB_STEP_NONE }
+    set_current_band(mut s, index)
+    if band_name_is_empty(s.sub_vm, index) {
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        return SUB_STEP_OPEN_ENTER
+    }
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    if s.band_mode == BAND_MODE_STORE { SUB_STEP_OPEN_STORE } else { SUB_STEP_OPEN_MANAGE }
+}
+
+/// Enter on RENAME BAND or DELETE BAND of the manage band screen. The
+/// scripts respond select_rename_band (options_enter_band_name_for_manage_band_fs)
+/// and select_delete_band (options_confirm_band_delete_fs).
+pub fn band_manage_accept(mut s: MenuState) -> u32 {
+    if s.sub_focus == 0u32 {
+        s.band_mode = BAND_MODE_RENAME
+        SUB_STEP_OPEN_ENTER
+    } else {
+        s.band_mode = BAND_MODE_MANAGE
+        SUB_STEP_OPEN_DELETE
+    }
+}
+
+/// OPTIONS -> MANAGE BAND (options_select_manage_band): options_for_manage_band
+/// is 1 and the choose band screen is shown.
+pub fn manage_band_enter(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    s.band_mode = BAND_MODE_MANAGE
+    menu_enter_sub(mut s, blob, art, SUB_CHOOSE_BAND)
+}
+
+/// OPTIONS -> THE STORE: options_choose_band_for_store_fs shows the same
+/// choose band menu first, with options_for_manage_band 0.
+pub fn store_picker_enter(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    s.band_mode = BAND_MODE_STORE
+    menu_enter_sub(mut s, blob, art, SUB_CHOOSE_BAND)
+}
+
+fn accept_bit(press: u32) -> bool {
+    let back = (press & INPUT_BACK) != 0u32
+    (press & INPUT_ACCEPT) != 0u32 || ((press & INPUT_START) != 0u32 && !back)
+}
+
+/// Input on create_enter_band_name_menu.
+///
+/// The script binds ebn_marker's event handlers: pad_up/pad_down run
+/// enter_band_name_change_character (which needs the pad event's device_num;
+/// device 0 is not a guitar controller, so up/down are not swapped),
+/// pad_choose runs band_advance_pointer (NEXT), pad_back runs
+/// band_retreat_pointer and pad_start runs confirm_band_name (ACCEPT).
+///
+/// The original's green/pad_choose is NEXT and Start/pad_start is ACCEPT.
+/// Keyboard hosts send accept (bit 13) for Enter and Space and have no key
+/// that sends start (bit 8) alone, so here ACCEPT confirms (pad_start, as the
+/// Start button's ACCEPT action) and Right adds the flashing character
+/// (pad_choose, NEXT). Start (bit 8) also confirms. See docs/OPTIONS.md.
+pub fn band_enter_name_step(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    let marker = qbkey("ebn_marker")
+    if !element_exists(s.sub_vm, marker) { return SUB_STEP_NONE }
+    // create_alert_popup covers the name screen until CONTINUE (pad_choose
+    // on ap_popup_scroll runs destroy_alert_popup).
+    if element_exists(s.sub_vm, qbkey("ap_popup_container")) {
+        if accept_bit(press) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", qbkey("ap_popup_vmenu"))
+            return if s.sub_vm.error == OK { SUB_STEP_ACCEPT } else { SUB_STEP_NONE }
+        }
+        return SUB_STEP_NONE
+    }
+    if (press & INPUT_UP) != 0u32 {
+        let data = device_data(mut s.sub_vm, 0i32)
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_up", marker, data)
+        return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        let data = device_data(mut s.sub_vm, 0i32)
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_down", marker, data)
+        return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+    }
+    if (press & INPUT_RIGHT) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", marker)
+        return if s.sub_vm.error == OK { SUB_STEP_ACCEPT } else { SUB_STEP_NONE }
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", marker)
+        if s.sub_vm.error != OK { return SUB_STEP_NONE }
+        let back = number(global_value(s.sub_vm, qbkey("ebn_transitioning_back"))) != 0.0
+        if back {
+            // band_retreat_pointer at index 0 responds go_back
+            // (use_last_flow_state: choose band or manage band).
+            if s.band_mode == BAND_MODE_RENAME {
+                s.band_mode = BAND_MODE_MANAGE
+                SUB_STEP_BACK_TO_MANAGE
+            } else {
+                SUB_STEP_BACK_TO_CHOOSE
+            }
+        } else {
+            SUB_STEP_MOVE
+        }
+    } else if accept_bit(press) {
+        // confirm_band_name: valid names write the tag and respond with
+        // enter_band_name_for_manage_band (options_for_manage_band 1:
+        // options_choose_band_fs, or options_manage_band_fs for rename) or
+        // enter_band_name (STORE: set_store_came_from_options -> store_fs).
+        // Invalid or duplicate names show create_alert_popup instead.
+        menu_launch_event(mut s.sub_vm, blob, "pad_start", marker)
+        if s.sub_vm.error != OK { return SUB_STEP_NONE }
+        if element_exists(s.sub_vm, qbkey("ap_popup_container")) {
+            return SUB_STEP_ACCEPT
+        }
+        if s.band_mode == BAND_MODE_RENAME {
+            s.band_mode = BAND_MODE_MANAGE
+            SUB_STEP_ENTER_TO_MANAGE
+        } else if s.band_mode == BAND_MODE_STORE {
+            SUB_STEP_ENTER_TO_STORE
+        } else {
+            SUB_STEP_ENTER_TO_CHOOSE
+        }
+    } else {
+        SUB_STEP_NONE
+    }
+}
+
+/// Input on create_confirm_band_delete_menu (NO = row 0, YES = row 1).
+/// menu_confirm_band_delete_select_yes runs the disc's own delete: it resets
+/// band<current_band>_info_p1_career and _p2_career to $default_bandtags (and
+/// does the band tag push/pop the port does not model progress for) before
+/// its flow-manager call, which menu_flow_locked stops.
+pub fn band_delete_step(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        // options_confirm_band_delete_fs action go_back -> options_manage_band_fs
+        return SUB_STEP_BACK_TO_MANAGE
+    }
+    if (press & INPUT_UP) != 0u32 { return sub_move_focus(mut s, blob, true) }
+    if (press & INPUT_DOWN) != 0u32 { return sub_move_focus(mut s, blob, false) }
+    if !accept_bit(press) { return SUB_STEP_NONE }
+    let id = sub_focus_id(s)
+    if id == 0u32 { return SUB_STEP_NONE }
+    let yes = s.sub_focus == 1u32
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    if yes {
+        s.band_mode = BAND_MODE_MANAGE
+        SUB_STEP_DELETE_TO_CHOOSE
+    } else {
+        SUB_STEP_BACK_TO_MANAGE
+    }
+}
+
+/// Hint helper kept for callers that still set the 1.5 s overlay.
+pub fn band_hint(mut s: MenuState, item: u32) {
+    s.hint_item = item
+    s.hint_ms = BAND_HINT_MS
+}

@@ -1,0 +1,1260 @@
+namespace gh3.coopcareertests
+
+// Co-op career rules, tags, progression and original flow scripts
+// (docs/CAREER.md).
+
+const CTUP: u32 = 1u32 << 9u32
+const CTDOWN: u32 = 1u32 << 10u32
+const CTACCEPT: u32 = 1u32 << 13u32
+const CTBACK: u32 = 1u32 << 14u32
+const CTDT: f32 = 1.0f32 / 60.0f32
+
+fn ckey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn cfile(path: str) -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn ctag(vm: gh3.qb.Vm, section: str, key: str) -> u32 {
+    let v = gh3.qb.global_tag(vm, ckey(section), ckey(key))
+    if v.kind == gh3.qb.INT { v.a } else if v.kind == gh3.qb.FLOAT { gh3.qb.number(v).to_i32().cast_unsigned() } else { 0u32 }
+}
+
+fn ctag_is(vm: gh3.qb.Vm, section: str, key: str, want: u32) -> bool {
+    ctag(vm, section, key) == want
+}
+
+fn ctag_name(vm: gh3.qb.Vm, section: str, key: str) -> u32 {
+    let v = gh3.qb.global_tag(vm, ckey(section), ckey(key))
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn cart_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G'); out.push('H'); out.push('3'); out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn cdraw_ok(vm: gh3.qb.Vm, blob: [u8]) -> bool {
+    let white = cart_white()
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = gh3.menuscript.draw(mut fb, vm, blob, white, false)
+    done.no_texture == 0u32 && done.no_font == 0u32
+}
+
+fn cfresh() -> gh3.qb.Vm {
+    let vm = gh3.qb.Vm {}
+    gh3.coopcareer.ensure_tags(mut vm)
+    vm
+}
+
+fn cwin(mut vm: gh3.qb.Vm, d1: u32, d2: u32, tier: u32, slot: u32, p1: i32, base1: i32,
+        p2: i32, base2: i32) -> gh3.career.WinResult {
+    gh3.coopcareer.song_won(mut vm, 1u32, d1, d2, tier, slot, p1, base1, 100u32, 100u32,
+        gh3.coopcareer.PART_GUITAR, p2, base2)
+}
+
+/// Win every unlocked song of a tier (in setlist order) until the tier is
+/// complete (regular songs then encore).
+fn cwin_tier(mut vm: gh3.qb.Vm, d: u32, tier: u32, p1: i32, base1: i32, p2: i32, base2: i32) {
+    for k in 0u32..gh3.coopcareer.tier_size(tier) {
+        if gh3.coopcareer.song_unlocked(vm, tier, k) {
+            let _ = gh3.coopcareer.song_won(mut vm, 1u32, d, d, tier, k, p1, base1, 100u32, 100u32,
+                gh3.coopcareer.PART_GUITAR, p2, base2)
+        }
+    }
+}
+
+fn cflow_state(st: gh3.qb.MenuState, blob: [u8]) -> u32 {
+    let arr = gh3.qb.global_value(st.sub_vm, ckey("ui_flow_manager_state"))
+    let v = gh3.qb.array_item(st.sub_vm, blob, arr, 0u32)
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn cgint(vm: gh3.qb.Vm, name: str) -> i32 {
+    let v = gh3.qb.global_value(vm, ckey(name))
+    if v.kind == gh3.qb.INT { v.a.cast_signed() } else { 0i32 }
+}
+
+fn cgname(vm: gh3.qb.Vm, name: str) -> u32 {
+    let v = gh3.qb.global_value(vm, ckey(name))
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+fn chas(vm: gh3.qb.Vm, name: str) -> bool {
+    gh3.qb.element_exists(vm, ckey(name))
+}
+
+fn cupdate(mut st: gh3.qb.MenuState, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut st.sub_vm, blob, 0.0, CTDT) }
+}
+
+test "co-op career: new-save tags use the coopcareer prefix and p2 band tags" {
+    let vm = cfresh()
+    assert ctag_is(vm, "coopcareertier1", "unlocked", 1u32)
+    assert ctag_is(vm, "coopcareertier1", "complete", 0u32)
+    assert ctag_is(vm, "coopcareertier1", "encore_unlocked", 0u32)
+    assert ctag_is(vm, "coopcareertier1", "num_songs_to_progress", 4u32)
+    assert ctag_is(vm, "coopcareertier2", "unlocked", 0u32)
+    assert ctag_is(vm, "coopcareertier7", "unlocked", 0u32)
+    assert ctag_is(vm, "coopcareer_song1_tier1", "unlocked", 1u32)
+    assert ctag_is(vm, "coopcareer_song4_tier1", "unlocked", 1u32)
+    assert ctag_is(vm, "coopcareer_song5_tier1", "unlocked", 0u32)
+    assert ctag_is(vm, "coopcareer_easy", "complete", 0u32)
+    assert ctag_is(vm, "coopcareer_expert", "complete", 0u32)
+    assert ctag_is(vm, "band1_info_p2_career", "cash", 0u32)
+    assert ctag_is(vm, "band1_info_p2_career", "first_play", 1u32)
+    assert ctag_is(vm, "venue_z_dive", "unlocked", 1u32)
+    assert ctag_is(vm, "p2_career_band1_easyz_dive", "unlocked", 1u32)
+    assert ctag_is(vm, "p1_career_band1_easyz_party", "unlocked", 1u32)
+}
+
+test "co-op career: stars are player 1's, cash uses the minimum difficulty and p1 band" {
+    let vm = cfresh()
+    // p1: 4 stars, p2: 5 stars; stored stars = (p1+p1)/2 = 4.
+    let r1 = cwin(mut vm, 0u32, 3u32, 0u32, 0u32, 2000i32, 1000i32, 5000i32, 1000i32)
+    assert r1.stars == 4u32 && r1.old_stars == 0u32
+    assert r1.cash == 175u32 && r1.cash_total == 175u32 // easy row (min of easy/expert)
+    assert ctag_is(vm, "coopcareer_song1_tier1", "stars", 4u32)
+    assert ctag_is(vm, "coopcareer_song1_tier1", "score", 7000u32)
+    assert ctag_is(vm, "band1_info_p1_career", "cash", 175u32)
+    assert ctag_is(vm, "band1_info_p2_career", "cash", 0u32)
+    assert t_name(vm, "barracuda", "beaten_coop_as_lead") == 1u32
+    // p2's 5 stars do not raise the stored stars; p1's 5 does (easy 4->5 +125).
+    let r2 = cwin(mut vm, 0u32, 3u32, 0u32, 0u32, 2800i32, 1000i32, 5000i32, 1000i32)
+    assert r2.stars == 5u32 && r2.cash == 125u32 && r2.cash_total == 300u32
+    assert ctag_is(vm, "band1_info_p1_career", "cash", 300u32)
+    // Lower p1 score keeps 5 stars, best score and pays nothing.
+    let r3 = cwin(mut vm, 0u32, 3u32, 0u32, 0u32, 1500i32, 1000i32, 100i32, 1000i32)
+    assert r3.stars == 3u32 && r3.cash == 0u32 && !r3.score_improved
+    assert ctag_is(vm, "coopcareer_song1_tier1", "stars", 5u32)
+    assert ctag_is(vm, "coopcareer_song1_tier1", "score", 7800u32)
+    // medium+hard is medium; row 0->4 = 350.
+    let r4 = cwin(mut vm, 1u32, 2u32, 0u32, 1u32, 2000i32, 1000i32, 2000i32, 1000i32)
+    assert r4.stars == 4u32 && r4.cash == 350u32
+    assert ctag_is(vm, "band1_info_p1_career", "cash", 650u32)
+}
+
+test "co-op career: effective difficulty requires 3/3/4/4 songs and shares snapshots" {
+    let vm = cfresh()
+    let c = gh3.coopcareer.CoopState {}
+    gh3.coopcareer.init(mut c)
+    gh3.coopcareer.open(mut c, vm)
+    assert c.active && c.difficulty == 0u32 && c.difficulty2 == 0u32
+    // p1 easy, p2 expert -> effective easy requires 3.
+    gh3.coopcareer.set_difficulties(mut vm, mut c, 0u32, 3u32)
+    assert gh3.coopcareer.effective(c) == 0u32
+    let _ = cwin(mut vm, 0u32, 3u32, 0u32, 0u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    let _ = cwin(mut vm, 0u32, 3u32, 0u32, 1u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    assert ctag_is(vm, "coopcareertier1", "num_songs_to_progress", 1u32)
+    let r3 = cwin(mut vm, 0u32, 3u32, 0u32, 2u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    assert r3.encore_unlocked && r3.focus_slot == 4u32
+    assert ctag_is(vm, "coopcareertier1", "encore_unlocked", 1u32)
+    assert ctag_is(vm, "coopcareer_song5_tier1", "unlocked", 1u32)
+    // Switching to another pair with effective expert loads a fresh snapshot.
+    gh3.coopcareer.set_difficulties(mut vm, mut c, 3u32, 2u32)
+    assert c.difficulty == 3u32 && c.difficulty2 == 2u32 && gh3.coopcareer.effective(c) == 2u32
+    assert ctag_is(vm, "coopcareer_song1_tier1", "stars", 0u32)
+    assert ctag_is(vm, "coopcareer_song1_tier1", "unlocked", 1u32)
+    assert ctag_is(vm, "coopcareer_song5_tier1", "unlocked", 0u32)
+    // Two passed songs are not enough on hard (needs 4).
+    let _ = cwin(mut vm, 3u32, 2u32, 0u32, 0u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    let _ = cwin(mut vm, 3u32, 2u32, 0u32, 1u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    assert ctag_is(vm, "coopcareertier1", "encore_unlocked", 0u32)
+    assert ctag_is(vm, "coopcareertier1", "num_songs_to_progress", 2u32)
+    // Back to easy+expert restores the easy snapshot.
+    gh3.coopcareer.set_difficulties(mut vm, mut c, 0u32, 3u32)
+    assert ctag_is(vm, "coopcareer_song1_tier1", "stars", 3u32)
+    assert ctag_is(vm, "coopcareer_song2_tier1", "stars", 3u32)
+    assert ctag_is(vm, "coopcareertier1", "encore_unlocked", 1u32)
+}
+
+fn t_name(vm: gh3.qb.Vm, section: str, key: str) -> u32 { ctag(vm, section, key) }
+
+test "co-op career: tier 1 encore completes the tier and opens tier 2, movie and venue" {
+    let vm = cfresh()
+    let r1 = cwin(mut vm, 0u32, 0u32, 0u32, 0u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    assert !r1.encore_unlocked && r1.tier_complete == 0u32
+    let _ = cwin(mut vm, 0u32, 0u32, 0u32, 1u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    let r3 = cwin(mut vm, 0u32, 0u32, 0u32, 2u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    assert r3.encore_unlocked && r3.focus_slot == 4u32
+    let r4 = cwin(mut vm, 0u32, 0u32, 0u32, 4u32, 1500i32, 1000i32, 1500i32, 1000i32)
+    assert !r4.encore_unlocked && r4.tier_complete == 1u32
+    assert ctag_is(vm, "coopcareertier1", "complete", 1u32)
+    assert ctag_is(vm, "coopcareertier2", "unlocked", 1u32)
+    assert ctag_is(vm, "coopcareer_song1_tier2", "unlocked", 1u32)
+    assert ctag_is(vm, "coopcareer_song5_tier2", "unlocked", 0u32)
+    assert ctag_is(vm, "venue_z_video", "unlocked", 1u32)
+    assert r4.movie_unlocked && r4.sponsored
+    // Progression_TierEncoreComplete only requests the movie; create_setlist_menu
+    // writes the movie tag after PlayMovieAndWait (tested in the flow below).
+    assert ctag_is(vm, "coop_02", "unlocked", 0u32)
+}
+
+test "co-op career: tier 6 completion opens list 7, completes the career and rewards basses" {
+    let vm = cfresh()
+    for t in 0u32..6u32 {
+        cwin_tier(mut vm, 0u32, t, 1500i32, 1000i32, 1500i32, 1000i32)
+    }
+    assert ctag_is(vm, "coopcareer_easy", "complete", 1u32)
+    assert ctag_is(vm, "coopcareertier6", "complete", 1u32)
+    assert ctag_is(vm, "coopcareertier7", "unlocked", 1u32)
+    assert ctag_is(vm, "coopcareertier7", "complete", 1u32)
+    for k in 0u32..gh3.coopcareer.tier_size(6u32) {
+        assert ctag_is(vm, format_tier7(k), "unlocked", 1u32)
+    }
+    // Co-op does not unlock the single-player bonus song 25 or hendrix.
+    assert ctag_is(vm, "bonus_song25_tier1", "unlocked", 0u32)
+    assert ctag_is(vm, "thrufireandflames", "unlocked", 0u32)
+    assert ctag_is(vm, "achievement_info", "hendrix_achievement_lefty_off", 0u32)
+    // Reward rows: easy for_difficulty = item 128, five stars = item 129.
+    let easy_finish = gh3.campaign.REWARD_ITEM[8u64]
+    assert easy_finish == 128u32
+    assert gh3.coopcareer.item_unlocked_for_purchase(vm, easy_finish)
+    // Five-star reward needs every co-op song including list 7 at 5 stars.
+    let five = gh3.campaign.REWARD_ITEM[9u64]
+    assert !gh3.coopcareer.item_unlocked_for_purchase(vm, five)
+    for t in 0u32..gh3.coopcareer.tier_count() {
+        for k in 0u32..gh3.coopcareer.tier_size(t) {
+            let _ = gh3.coopcareer.song_won(mut vm, 1u32, 0u32, 0u32, t, k, 2800i32, 1000i32, 100u32, 100u32,
+                gh3.coopcareer.PART_GUITAR, 2800i32, 1000i32)
+        }
+    }
+    assert gh3.coopcareer.item_unlocked_for_purchase(vm, five)
+    // A second reward row can be recorded for the same win.
+    assert gh3.coopcareer.item_unlocked_for_purchase(vm, gh3.campaign.REWARD_ITEM[10u64]) == false
+}
+
+fn format_tier7(k: u32) -> str {
+    // coopcareer_song<k+1>_tier7; co-op tier_regular_count(6)=14.
+    if k == 0u32 { "coopcareer_song1_tier7" } else if k == 1u32 { "coopcareer_song2_tier7" }
+    else if k == 2u32 { "coopcareer_song3_tier7" } else if k == 3u32 { "coopcareer_song4_tier7" }
+    else if k == 4u32 { "coopcareer_song5_tier7" } else if k == 5u32 { "coopcareer_song6_tier7" }
+    else if k == 6u32 { "coopcareer_song7_tier7" } else if k == 7u32 { "coopcareer_song8_tier7" }
+    else if k == 8u32 { "coopcareer_song9_tier7" } else if k == 9u32 { "coopcareer_song10_tier7" }
+    else if k == 10u32 { "coopcareer_song11_tier7" } else if k == 11u32 { "coopcareer_song12_tier7" }
+    else if k == 12u32 { "coopcareer_song13_tier7" } else { "coopcareer_song14_tier7" }
+}
+
+test "co-op career: CO-OP CAREER menu opens the script flow with two difficulty menus" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_action(1u32) == gh3.qb.ACT_COOP_CAREER
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    assert st.sub == gh3.qb.MENU_CAREER_DIFF && st.coop.active
+    assert st.sub_kind == gh3.qb.SUB_COOP_CAREER && st.sub_built
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_difficulty_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "vmenu_select_difficulty") && chas(st.sub_vm, "vmenu_select_difficulty2")
+    assert chas(st.sub_vm, "sd_white_p1") && chas(st.sub_vm, "sd_white_p2")
+    assert st.sub_vm.error == gh3.qb.OK
+}
+
+test "co-op flow: two players pick difficulties and enter character select" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert cgint(st.sub_vm, "menu_select_difficulty_p1_difficulty_index") == 0i32
+    assert cgint(st.sub_vm, "menu_select_difficulty_p2_difficulty_index") == 0i32
+    // P1 Down -> MEDIUM; P1 focus handler moves the script index.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgint(st.sub_vm, "menu_select_difficulty_p1_difficulty_index") == 1i32
+    // P2 accepts EASY (index 0), then P1 accepts MEDIUM (index 1).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgint(st.sub_vm, "g_sd_p2_ready") == 1i32
+    assert cgname(st.sub_vm, "current_difficulty2") == ckey("easy")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgint(st.sub_vm, "g_sd_p1_ready") == 1i32
+    // The script's half-second wait then calls the flow manager's continue:
+    // difficulty -> split-off -> character select for both players.
+    cupdate(mut st, blob, 45u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.coop.difficulty == 1u32 && st.coop.difficulty2 == 0u32
+    assert cflow_state(st, blob) == ckey("coop_career_character_select_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_select_fs")
+    assert cgname(st.sub_vm, "game_mode") == ckey("p2_career")
+    assert chas(st.sub_vm, "vmenu_character_select_p1") && chas(st.sub_vm, "vmenu_character_select_p2")
+    assert st.vm.error == gh3.qb.OK
+}
+
+test "co-op flow: newspaper and cash screens run the original scripts" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 0u32
+    // A won first song: p1 4 stars (2000/1000), p2 3 stars, cash 175.
+    let r = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 0u32,
+        2000i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 2500i32, 1000i32)
+    st.coop.result = r
+    st.coop.won = true
+    st.coop.last_score = 2000i32
+    st.coop.last_base_score = 1000i32
+    st.coop.last_notes_hit = 100u32
+    st.coop.last_notes_total = 100u32
+    st.coop.last_best_run = 50u32
+    st.coop.last_health = 1.0f32
+    st.coop.p2_score = 2500i32
+    st.coop.p2_base_score = 1000i32
+    st.coop.p2_notes_hit = 80u32
+    st.coop.p2_notes_total = 100u32
+    st.coop.p2_best_run = 40u32
+    st.coop.p2_health = 1.0f32
+    st.coop.p1_stars = 4u32
+    st.coop.p2_stars = 4u32
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_kind == gh3.qb.SUB_COOP_CAREER
+    assert cflow_state(st, blob) == ckey("coop_career_newspaper_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "np_option_0") && chas(st.sub_vm, "newspaper_container")
+    assert st.sub_vm.error == gh3.qb.OK
+    // CONTINUE: cash was earned, so the original successor opens the cash desk.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_cash_reward_fs")
+    cupdate(mut st, blob, 2u32)
+    assert chas(st.sub_vm, "continue_button")
+    assert st.sub_vm.error == gh3.qb.OK
+    // Cash CONTINUE -> autosave shell (default autosave=1) -> setlist.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_autosave_fs")
+    cupdate(mut st, blob, 6u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_setlist_fs")
+    assert chas(st.sub_vm, "setlist_menu")
+    assert ctag_is(st.vm, "band1_info_p1_career", "cash", 175u32)
+}
+
+
+fn cset_result(mut st: gh3.qb.MenuState, r: gh3.career.WinResult) {
+    st.coop.result = r
+    st.coop.won = true
+    st.coop.last_score = 2000i32
+    st.coop.last_base_score = 1000i32
+    st.coop.last_notes_hit = 100u32
+    st.coop.last_notes_total = 100u32
+    st.coop.last_best_run = 50u32
+    st.coop.last_health = 1.0f32
+    st.coop.p2_score = 2500i32
+    st.coop.p2_base_score = 1000i32
+    st.coop.p2_notes_hit = 80u32
+    st.coop.p2_notes_total = 100u32
+    st.coop.p2_best_run = 40u32
+    st.coop.p2_health = 1.0f32
+    st.coop.p1_stars = 4u32
+    st.coop.p2_stars = 4u32
+}
+
+fn cframe(mut st: gh3.qb.MenuState, blob: [u8], n: u32, input: u32) {
+    for _ in 0u32..n {
+        st.sub_vm.input_bits = input
+        gh3.qb.coop_flow_tick(mut st, blob, 0.0, CTDT)
+        if st.sub_vm.error != gh3.qb.OK { return }
+    }
+}
+
+test "co-op flow: encore confirmation starts the encore slot or goes to the newspaper" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 0u32
+    let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 0u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 1u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    let r = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 2u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    assert r.encore_unlocked
+    cset_result(mut st, r)
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_encore_confirmation_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "ec_vmenu") && chas(st.sub_vm, "ec_container")
+    // The script's intro (stars, cash, crowd) waits about 8 seconds before
+    // setting g_encore_ready and accepting input.
+    cupdate(mut st, blob, 600u32)
+    assert cgint(st.sub_vm, "g_encore_ready") == 1i32
+    let code = gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert st.sub_vm.error_key == 0u32
+    assert code == gh3.qb.CF_START_SONG
+    assert st.coop.in_song && st.coop.tier == 0u32 && st.coop.slot == 4u32
+    assert st.vm.error == gh3.qb.OK
+    assert ctag_is(st.vm, "Progression", "current_tier", 1u32)
+    assert ctag_is(st.vm, "Progression", "current_song_count", 4u32)
+}
+
+test "co-op flow: leaving the encore confirmation opens the newspaper for the last win" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 0u32
+    let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 0u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 1u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    let r = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 2u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    cset_result(mut st, r)
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 605u32)
+    assert cgint(st.sub_vm, "g_encore_ready") == 1i32
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_newspaper_fs")
+    assert st.sub_vm.error == gh3.qb.OK
+}
+
+test "co-op flow: newspaper Retry Song starts the loading transition" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 1u32
+    let r = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 1u32,
+        2000i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 2500i32, 1000i32)
+    cset_result(mut st, r)
+    st.coop.result = r
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "g_np_options_index") == 1i32
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 10u32)
+    let code = gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32)
+    assert code == gh3.qb.CF_RETRY_SONG
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+    assert st.coop.in_song && st.coop.tier == 0u32 && st.coop.slot == 1u32
+}
+
+test "co-op flow: beating tier 6 plays singleplayer_end, beat-game, newspaper, unlock, sponsor, autosave and list 7" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    // Venue 1's first-visit movie was already played earlier.
+    gh3.qb.set_global_tag(mut st.vm, ckey("band1_info_p2_career"),
+        ckey("first_venue_movie_played"), gh3.qb.int(1i32))
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 0u32
+    for t in 0u32..5u32 {
+        cwin_tier(mut st.vm, 0u32, t, 1500i32, 1000i32, 1500i32, 1000i32)
+    }
+    // Tier 6 regulars then its encore (slot 4).
+    for k in 0u32..4u32 {
+        let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 5u32, k,
+            1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    }
+    let r = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 5u32, 4u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    assert r.career_complete && r.tier_complete == 6u32 && r.tier_unlocked == 7u32
+    assert !r.movie_unlocked && r.sponsored
+    assert r.item1 == 128u32
+    let bnb: [u8] = "Test Band"
+    let bn = gh3.qb.alloc_rstring(mut st.vm, bnb, bnb.len().to_u32())
+    gh3.qb.set_global_tag(mut st.vm, ckey("band1_info_p1_career"), ckey("name"), bn)
+    cset_result(mut st, r)
+    st.coop.tier = 5u32
+    st.coop.slot = 4u32
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_beat_game_fs")
+    assert st.sub_vm.movie.active && st.sub_vm.movie.index == 13i32
+    assert st.sub_vm.movie.key == ckey("singleplayer_end")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    cupdate(mut st, blob, 20u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "beat_game_container") && chas(st.sub_vm, "continue_text")
+    assert cgint(st.sub_vm, "progression_play_completion_movie") == 0i32
+    // CONTINUE -> newspaper.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_newspaper_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "newspaper_container")
+    // Newspaper CONTINUE -> reward bass unlock screen (item 128).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_unlock_1_fs")
+    cupdate(mut st, blob, 130u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "unlock_container") && chas(st.sub_vm, "unlock_item")
+    assert gh3.qb.element(st.sub_vm, ckey("unlock_item")).texture != 0u32
+    assert cdraw_ok(st.sub_vm, blob)
+    // CONTINUE -> sponsored (no second unlock item; final tier win).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_sponsored_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "sponsored_container")
+    // Sponsor CONTINUE -> movie state (no completion movie for final tier,
+    // so the immediate SpawnScriptLater continues straight on) -> autosave
+    // shell -> venue select.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    let saw_autosave = cflow_state(st, blob) == ckey("coop_career_autosave_fs")
+    for _ in 0u32..80u32 {
+        cupdate(mut st, blob, 1u32)
+        let _ = gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32)
+        if st.sub_vm.error != gh3.qb.OK { break }
+        if cflow_state(st, blob) == ckey("coop_career_autosave_fs") { saw_autosave = true }
+        if cflow_state(st, blob) == ckey("coop_career_select_venue_fs") { break }
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert saw_autosave
+    assert cflow_state(st, blob) == ckey("coop_career_select_venue_fs")
+    cupdate(mut st, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "venue_container")
+    // Accept venue -> setlist on tier 7 slot 0 (list 7).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_setlist_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "setlist_menu")
+    assert cgint(st.sub_vm, "setlist_selection_tier") == 7i32
+    assert cgint(st.sub_vm, "setlist_selection_song") == 0i32
+    assert st.coop.tier == 6u32 && st.coop.slot == 0u32
+}
+
+test "co-op flow: fail song screen maps Retry" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 1u32
+    st.coop.last_failed_ms = 42000i32
+    gh3.qb.coop_flow_on_failed(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_fail_song_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "fail_song_vmenu_id")
+    assert chas(st.sub_vm, "song_failed_retry")
+    // First option is RETRY SONG.
+    let code = gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert code == gh3.qb.CF_RETRY_SONG
+    assert st.coop.in_song && st.coop.tier == 0u32 && st.coop.slot == 1u32
+}
+
+test "co-op flow: song-ended screen maps Retry and New Song" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 2u32
+    gh3.qb.coop_flow_on_song_ended(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_song_ended_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "song_ended_vmenu") && chas(st.sub_vm, "song_ended_retry_text")
+    // Retry SONG is focus 0: maps to CF_RETRY_SONG.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_RETRY_SONG
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+    st.coop.in_song = false
+    gh3.qb.coop_flow_on_song_ended(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    // Down to NEW SONG: autosave shell, then setlist.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_autosave_fs")
+    cupdate(mut st, blob, 6u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_setlist_fs")
+    assert chas(st.sub_vm, "setlist_menu")
+    assert st.coop.in_song == false
+}
+
+fn cflow_state2(st: gh3.qb.MenuState, blob: [u8]) -> u32 {
+    let arr = gh3.qb.global_value(st.sub_vm, ckey("ui_flow_manager_state"))
+    let v = gh3.qb.array_item(st.sub_vm, blob, arr, 1u32)
+    if v.kind == gh3.qb.NAME { v.a } else { 0u32 }
+}
+
+test "co-op flow: difficulties open character select for both players and hub to venue and setlist" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "g_sd_p2_ready") == 1i32
+    cupdate(mut st, blob, 45u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_select_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_select_fs")
+    assert chas(st.sub_vm, "vmenu_character_select_p1") && chas(st.sub_vm, "vmenu_character_select_p2")
+    // P2 picks a different character; both then accept into their own hubs.
+    let p2_before = ctag_name(st.vm, "player2_character_params", "character_id")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTDOWN) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 20u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_select_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    assert chas(st.sub_vm, "vmenu_character_select_p1") && chas(st.sub_vm, "vmenu_character_hub_p2")
+    let p2_after = ctag_name(st.vm, "player2_character_params", "character_id")
+    assert p2_after != 0u32 && p2_after != p2_before
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_hub_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    assert chas(st.sub_vm, "vmenu_character_hub_p1") && chas(st.sub_vm, "vmenu_character_hub_p2")
+    let p1_char = ctag_name(st.vm, "player1_character_params", "character_id")
+    assert p1_char != 0u32
+    let outfit2_tag = ckey("Guitarist_axel_Outfit2_Style1")
+    gh3.qb.set_global_tag(mut st.vm, outfit2_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    gh3.qb.set_global_tag(mut st.sub_vm, outfit2_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    // P1: PLAY SHOW -> CHANGE CHARACTER -> CHANGE OUTFIT.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_outfit_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    assert chas(st.sub_vm, "vmenu_select_outfit_p1") && chas(st.sub_vm, "vmenu_character_hub_p2")
+    let p1_cid = ctag_name(st.vm, "player1_character_params", "character_id")
+    assert p1_cid != 0u32
+    // First accept in outfit opens the style submenu (rows are created hidden
+    // by the disc's 2-player branch; the bridge shows them).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_outfit_fs")
+    assert chas(st.sub_vm, "vmenu_outfit_style_menu_p1")
+    assert cgint(st.sub_vm, "os_made_first_selection_bool_p1") == 1i32
+    // Down selects style 2, accept saves it and returns P1 to the hub.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_hub_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    assert ctag_is(st.vm, "player1_character_params", "style", 2u32)
+    assert chas(st.sub_vm, "vmenu_character_hub_p1") && chas(st.sub_vm, "vmenu_character_hub_p2")
+    // Unlock a second X-Plorer finish so the 2-player finish submenu stays
+    // open for a choice (each free brand has one finish).
+    let finish_tag = ckey("Instrument_Explorer_Black")
+    gh3.qb.set_global_tag(mut st.vm, finish_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    gh3.qb.set_global_tag(mut st.sub_vm, finish_tag, ckey("unlocked"), gh3.qb.int(1i32))
+    // P1: CHANGE GUITAR -> finish submenu -> choose finish -> hub.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_guitar_fs")
+    assert chas(st.sub_vm, "vmenu_select_guitar_p1")
+    // First accept selects the current brand and opens the finish submenu.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_guitar_fs")
+    assert chas(st.sub_vm, "vmenu_guitar_finish_menu_p1")
+    // Accept a finish -> select_guitar_choose -> hub.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_hub_fs")
+    assert ctag_name(st.vm, "player1_character_params", "instrument_id") != 0u32
+    // Both players press PLAY SHOW; the script waits one second then the
+    // flow manager enters venue select. The first venue visit plays coop_01.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "p1_ready") == 1i32
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "p2_ready") == 1i32
+    cupdate(mut st, blob, 200u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_venue_fs")
+    assert st.sub_vm.movie.active && st.sub_vm.movie.index == 14i32
+    assert st.sub_vm.movie.key == ckey("coop_01")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    cupdate(mut st, blob, 20u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_venue_fs")
+    assert chas(st.sub_vm, "venue_container") && chas(st.sub_vm, "venue_0")
+    assert ctag_is(st.vm, "band1_info_p2_career", "first_venue_movie_played", 1u32)
+    assert ctag_is(st.vm, "coop_01", "unlocked", 1u32)
+    // Venue accept -> setlist (tier 1, song 1 selected).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_setlist_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "setlist_menu")
+    assert cgint(st.sub_vm, "setlist_selection_tier") == 1i32
+    assert cgint(st.sub_vm, "setlist_selection_song") == 0i32
+    // Co-op tier 1 is z_dive; the game reads it from MenuState/sub_vm and
+    // the main VM keeps the last selected venue for quickplay.
+    assert st.coop.level == ckey("load_z_dive")
+    assert st.level == ckey("load_z_dive")
+    assert gh3.venue.menu_level(st) == ckey("load_z_dive")
+    assert gh3.venue.venue_of_level(gh3.venue.menu_level(st)) == gh3.stage_meta.DIVE
+    assert cgname(st.vm, "g_last_venue_selected") == ckey("load_z_dive")
+    // Setlist accept opens the real choose-part screen.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_choose_part_fs")
+    assert chas(st.sub_vm, "si_vmenu_p1") && chas(st.sub_vm, "si_vmenu_p2")
+    assert chas(st.sub_vm, "si_hilite_p1") && chas(st.sub_vm, "si_hilite_p2")
+    // P1 accepts guitar (index 0); the script moves P2 to rhythm (index 1)
+    // and locks P2's cursor.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "g_si_player1_index") == 0i32
+    assert cgint(st.sub_vm, "g_si_player2_index") == 1i32
+    assert cgint(st.sub_vm, "g_si_player2_locked") == 1i32
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    cupdate(mut st, blob, 45u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+    let code = gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32)
+    assert code == gh3.qb.CF_START_SONG
+    assert st.coop.in_song && st.coop.p1_part == 0u32 && st.coop.p2_part == 1u32
+    assert st.coop.tier == 0u32 && st.coop.slot == 0u32
+    assert ctag_is(st.vm, "Progression", "current_tier", 1u32)
+    assert ctag_is(st.vm, "Progression", "current_song_count", 0u32)
+    let cd = gh3.qb.global_tag(st.vm, ckey("Progression"), ckey("current_difficulty"))
+    assert cd.kind == gh3.qb.NAME && cd.a == ckey("medium")
+
+    // --- original co-op pause screen, options, warnings and song ended ---
+    assert gh3.qb.coop_flow_pause(mut st, blob, art, 0i32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_pause_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "vmenu_pause") && chas(st.sub_vm, "pause_resume")
+    assert chas(st.sub_vm, "pause_restart") && chas(st.sub_vm, "pause_options") &&
+        chas(st.sub_vm, "pause_quit")
+    // Resume row maps to the flow's select_resume (CF_RESUME).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_RESUME
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+    assert st.coop.in_song
+    // Pause -> Restart warning -> cancel returns to pause.
+    assert gh3.qb.coop_flow_pause(mut st, blob, art, 0i32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_restart_warning_fs")
+    assert chas(st.sub_vm, "pu_warning_vmenu")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_pause_fs")
+    assert chas(st.sub_vm, "vmenu_pause")
+    // Restart warning confirm -> play_song_fs -> CF_RETRY_SONG.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_restart_warning_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    // The flow manager runs transition_screen default_loading_screen, which
+    // waits 5 game frames, before entering play_song_fs.
+    cupdate(mut st, blob, 10u32)
+    let rc = gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32)
+    assert rc == gh3.qb.CF_RETRY_SONG
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+    assert st.coop.in_song
+
+    // Pause -> Options -> audio settings; volume change, unlock and Back to
+    // pause options.
+    assert gh3.qb.coop_flow_pause(mut st, blob, art, 0i32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_pause_options_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "vmenu_pause") && chas(st.sub_vm, "options_audio")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_audio_settings_fs")
+    assert chas(st.sub_vm, "as_vmenu") && chas(st.sub_vm, "as_band")
+    cupdate(mut st, blob, 5u32)
+    // Accept locks the BAND row, Down lowers it 11 -> 10.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 3u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgint(st.sub_vm, "audio_settings_locked") == 1i32
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert ctag_is(st.vm, "user_options", "band_volume", 10u32)
+    // Back unlocks, Back again returns to pause options.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 3u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cgint(st.sub_vm, "audio_settings_locked") == 0i32
+    assert cflow_state(st, blob) == ckey("coop_career_audio_settings_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_pause_options_fs")
+    // Options Back -> pause.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_pause_fs")
+    assert chas(st.sub_vm, "vmenu_pause")
+
+    // Pause -> Options -> calibrate lag warning cancel, then open the lag
+    // calibration screen and Back (restarts song per the flow action).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_pause_options_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_calibrate_lag_warning")
+    assert chas(st.sub_vm, "pu_warning_vmenu")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_pause_options_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_calibrate_lag_warning")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_calibrate_lag_fs")
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "cl_vmenu")
+    let lb = gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32)
+    assert lb == gh3.qb.CF_RETRY_SONG
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+
+    // Pause -> Options -> lefty flip warning confirm toggles p1 lefty and
+    // restarts into play_song_fs (CF_RETRY_SONG).
+    assert gh3.qb.coop_flow_pause(mut st, blob, art, 0i32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_pause_options_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_lefty_flip_warning")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    let lf = gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32)
+    assert lf == gh3.qb.CF_RETRY_SONG
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+    assert ctag_is(st.vm, "user_options", "lefty_flip_p1", 1u32)
+
+    // Pause -> Quit warning: cancel returns to pause; confirm enters the
+    // original song-ended screen; Back returns to pause; Retry restarts.
+    assert gh3.qb.coop_flow_pause(mut st, blob, art, 0i32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_quit_warning_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_pause_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_quit_warning_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_song_ended_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "song_ended_vmenu") && chas(st.sub_vm, "song_ended_retry_text")
+    // Back from song ended returns to the co-op pause screen.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_pause_fs")
+    assert chas(st.sub_vm, "vmenu_pause")
+    // Quit again and Retry from the song-ended screen.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_song_ended_fs")
+    let sr = gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32)
+    assert sr == gh3.qb.CF_RETRY_SONG
+    assert cflow_state(st, blob) == ckey("coop_career_play_song_fs")
+    // Song ended New Song -> autosave shell -> setlist.
+    assert gh3.qb.coop_flow_pause(mut st, blob, art, 0i32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_song_ended_fs")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    let ns = gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32)
+    assert ns == gh3.qb.CF_NONE
+    // The action goes to coop_career_autosave_or_setlist -> autosave_fs.
+    assert cflow_state(st, blob) == ckey("coop_career_autosave_fs")
+    cupdate(mut st, blob, 6u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_setlist_fs")
+    assert chas(st.sub_vm, "setlist_menu")
+}
+
+test "co-op flow: newspaper MORE STATS runs detailed stats for both players, then cash and autosave" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 0u32
+    st.coop.last_score = 2000i32
+    st.coop.last_base_score = 1000i32
+    st.coop.last_notes_hit = 100u32
+    st.coop.last_notes_total = 100u32
+    st.coop.last_best_run = 50u32
+    st.coop.last_health = 1.0f32
+    st.coop.p2_score = 2500i32
+    st.coop.p2_base_score = 1000i32
+    st.coop.p2_notes_hit = 80u32
+    st.coop.p2_notes_total = 100u32
+    st.coop.p2_best_run = 40u32
+    st.coop.p2_health = 1.0f32
+    st.coop.p1_stars = 4u32
+    st.coop.p2_stars = 4u32
+    st.coop.last_sp_phrases_hit = 3u32
+    st.coop.last_sp_phrases_total = 5u32
+    st.coop.p2_sp_phrases_hit = 2u32
+    st.coop.p2_sp_phrases_total = 4u32
+    st.coop.last_section_count = 3u32
+    st.coop.p2_section_count = 3u32
+    st.coop.last_section_hits[0] = 2u32
+    st.coop.last_section_hits[1] = 4u32
+    st.coop.last_section_hits[2] = 1u32
+    st.coop.last_section_max[0] = 4u32
+    st.coop.last_section_max[1] = 4u32
+    st.coop.last_section_max[2] = 2u32
+    st.coop.p2_section_hits[0] = 1u32
+    st.coop.p2_section_hits[1] = 3u32
+    st.coop.p2_section_hits[2] = 2u32
+    st.coop.p2_section_max[0] = 4u32
+    st.coop.p2_section_max[1] = 4u32
+    st.coop.p2_section_max[2] = 2u32
+    let r = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 0u32,
+        2000i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 2500i32, 1000i32)
+    assert r.stars == 4u32 && r.cash == 175u32
+    st.coop.result = r
+    st.coop.won = true
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_newspaper_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "newspaper_container")
+    // Down to MORE STATS (index 2) and accept.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert cgint(st.sub_vm, "g_np_options_index") == 2i32
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_detailed_stats_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "ds_container") && chas(st.sub_vm, "continue_text")
+    // Both players' marker arrays reached the detailed stats script VM.
+    for nm in ["p1_last_song_detailed_stats", "p1_last_song_detailed_stats_max",
+               "p2_last_song_detailed_stats", "p2_last_song_detailed_stats_max"] {
+        let a = gh3.qb.global_value(st.sub_vm, ckey(nm))
+        assert a.kind == gh3.qb.ARRAY && a.b >= 3u32
+    }
+    let h2 = gh3.qb.global_value(st.sub_vm, ckey("p2_last_song_detailed_stats"))
+    let i1 = gh3.qb.array_item(st.sub_vm, blob, h2, 1u32)
+    assert i1.kind == gh3.qb.INT && i1.a == 3u32
+    // Player status star-power phrases came through for detailed stats.
+    let sp1 = gh3.qb.global_field(st.sub_vm, blob, ckey("player1_status"), ckey("sp_phrases_hit"))
+    let sp2 = gh3.qb.global_field(st.sub_vm, blob, ckey("player2_status"), ckey("sp_phrases_hit"))
+    let sp2max = gh3.qb.global_field(st.sub_vm, blob, ckey("player2_status"), ckey("sp_phrases_total"))
+    assert sp1.kind == gh3.qb.INT && sp1.a == 3u32
+    assert sp2.kind == gh3.qb.INT && sp2.a == 2u32
+    assert sp2max.kind == gh3.qb.INT && sp2max.a == 4u32
+    // Back returns to the newspaper through the flow manager.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTBACK, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_newspaper_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "newspaper_container")
+    // MORE STATS -> Continue on detailed stats goes to cash (new_cash != 0).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_detailed_stats_fs")
+    cupdate(mut st, blob, 5u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_cash_reward_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "cash_reward_container")
+    // Cash CONTINUE -> autosave shell -> setlist (autosave = 1).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_autosave_fs")
+    cupdate(mut st, blob, 6u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_setlist_fs")
+    assert chas(st.sub_vm, "setlist_menu")
+}
+
+test "co-op flow: tier completion runs sponsor, movie, autosave shell, venue select and next setlist tier" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    // Mark the first-venue movie as already seen (the full play flow plays it
+    // before tier 1; see the earlier test).
+    gh3.qb.set_global_tag(mut st.vm, ckey("band1_info_p2_career"),
+        ckey("first_venue_movie_played"), gh3.qb.int(1i32))
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 0u32
+    st.coop.slot = 4u32
+    // Complete tier 1: three regular passes + encore.
+    let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 0u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 1u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    let _ = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 2u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    let r = gh3.coopcareer.song_won(mut st.vm, 1u32, 0u32, 0u32, 0u32, 4u32,
+        1500i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 1500i32, 1000i32)
+    assert r.tier_complete == 1u32 && r.tier_unlocked == 2u32 && r.sponsored && r.movie_unlocked
+    st.coop.result = r
+    st.coop.won = true
+    st.coop.last_score = 1500i32
+    st.coop.last_base_score = 1000i32
+    st.coop.last_notes_hit = 100u32
+    st.coop.last_notes_total = 100u32
+    st.coop.p1_stars = r.stars
+    st.coop.p2_stars = r.stars
+    let cash_before = ctag(st.vm, "band1_info_p1_career", "cash")
+    assert ctag_is(st.vm, "coop_02", "unlocked", 0u32)
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_newspaper_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "newspaper_container")
+    // CONTINUE -> sponsored (not cash).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_sponsored_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "sponsored_container") && chas(st.sub_vm, "continue_text")
+    assert ctag_is(st.vm, "band1_info_p1_career", "cash", cash_before + 1440u32)
+    // Sponsor CONTINUE -> movie state -> delayed continue -> completion movie
+    // in the real player.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_movie_fs")
+    cupdate(mut st, blob, 3u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.movie.active
+    assert st.sub_vm.movie.key == ckey("coop_02") && st.sub_vm.movie.index == 15i32
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    let saw_autosave = false
+    for _ in 0u32..80u32 {
+        cupdate(mut st, blob, 1u32)
+        let _ = gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32)
+        if st.sub_vm.error != gh3.qb.OK { break }
+        if cflow_state(st, blob) == ckey("coop_career_autosave_fs") { saw_autosave = true }
+        if cflow_state(st, blob) == ckey("coop_career_select_venue_fs") { break }
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert saw_autosave
+    assert cflow_state(st, blob) == ckey("coop_career_select_venue_fs")
+    assert ctag_is(st.vm, "coop_02", "unlocked", 1u32)
+    // The new venue (z_video) is unlocked and listed.
+    cupdate(mut st, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert chas(st.sub_vm, "venue_container") && chas(st.sub_vm, "venue_0") && chas(st.sub_vm, "venue_1")
+    // Accept the venue -> setlist on tier 2 slot 0.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_setlist_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "setlist_menu")
+    assert cgint(st.sub_vm, "setlist_selection_tier") == 2i32
+    assert cgint(st.sub_vm, "setlist_selection_song") == 0i32
+    assert st.coop.tier == 1u32 && st.coop.slot == 0u32
+}
+
+
+test "co-op flow: hub CHANGE BASS opens the original bass select for both players" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    cupdate(mut st, blob, 5u32)
+    // Both players accept EASY; difficulty -> character select for both.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    cupdate(mut st, blob, 45u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_select_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_select_fs")
+    // Both accept their defaults and enter their own hubs.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_hub_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    assert chas(st.sub_vm, "vmenu_character_hub_p1") && chas(st.sub_vm, "vmenu_character_hub_p2")
+    // P1: Down x4 -> CHANGE BASS -> bass select.
+    for _ in 0u32..4u32 {
+        assert gh3.qb.coop_flow_step(mut st, blob, art, CTDOWN, 0u32) == gh3.qb.CF_NONE
+    }
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_select_bass_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    assert chas(st.sub_vm, "vmenu_select_guitar_p1") && chas(st.sub_vm, "vmenu_character_hub_p2")
+    let bass_before = ctag_name(st.vm, "player1_character_params", "instrument_id")
+    // Accept the free bass; if several finishes stay open, accept the finish
+    // too, then return to the hub with the bass saved.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    if cflow_state(st, blob) == ckey("coop_career_select_bass_fs") &&
+        chas(st.sub_vm, "vmenu_guitar_finish_menu_p1") {
+        assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_hub_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    let p1_bass = ctag_name(st.vm, "player1_character_params", "instrument_id")
+    assert p1_bass == ckey("Instrument_LP_VBRST") && p1_bass != bass_before
+    assert chas(st.sub_vm, "vmenu_character_hub_p1")
+    // P2: Down x4 with pad 2 -> CHANGE BASS on the P2 hub -> bass select.
+    for _ in 0u32..4u32 {
+        assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTDOWN) == gh3.qb.CF_NONE
+    }
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_hub_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_select_bass_fs")
+    assert chas(st.sub_vm, "vmenu_character_hub_p1") && chas(st.sub_vm, "vmenu_select_guitar_p2")
+    let p2_before = ctag_name(st.vm, "player2_character_params", "instrument_id")
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    if cflow_state2(st, blob) == ckey("coop_career_select_bass_fs") &&
+        chas(st.sub_vm, "vmenu_guitar_finish_menu_p2") {
+        assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, CTACCEPT) == gh3.qb.CF_NONE
+    }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_character_hub_fs")
+    assert cflow_state2(st, blob) == ckey("coop_career_character_hub_fs")
+    let p2_bass = ctag_name(st.vm, "player2_character_params", "instrument_id")
+    assert p2_bass == ckey("Instrument_LP_VBRST") && p2_bass != p2_before
+    // The bass select render still draws without missing textures/fonts.
+    cupdate(mut st, blob, 5u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cdraw_ok(st.sub_vm, blob)
+}
+
+test "co-op flow: two unlocked rewards play unlock_1 then unlock_2 before sponsor" {
+    let blob = provide { std.sys.Host } { cfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert gh3.qb.menu_enter_coop_career_flow(mut st, blob, art)
+    let r = gh3.career.WinResult {}
+    r.career_complete = true
+    r.sponsored = true
+    r.tier_complete = 6u32
+    r.tier_unlocked = 7u32
+    r.item1 = 128u32
+    r.item2 = 129u32
+    st.coop.difficulty = 0u32
+    st.coop.difficulty2 = 0u32
+    st.coop.tier = 5u32
+    st.coop.slot = 4u32
+    cset_result(mut st, r)
+    let bnb: [u8] = "Test Band"
+    let bn = gh3.qb.alloc_rstring(mut st.vm, bnb, bnb.len().to_u32())
+    gh3.qb.set_global_tag(mut st.vm, ckey("band1_info_p1_career"), ckey("name"), bn)
+    gh3.qb.coop_flow_on_won(mut st, blob, art)
+    assert st.sub_vm.error == gh3.qb.OK
+    // Beat-game movie first, then newspaper.
+    assert cflow_state(st, blob) == ckey("coop_career_beat_game_fs")
+    assert st.sub_vm.movie.active && st.sub_vm.movie.key == ckey("singleplayer_end")
+    assert gh3.movie.kill(mut st.sub_vm.movie, 0u32)
+    cupdate(mut st, blob, 20u32)
+    assert gh3.qb.coop_flow_step(mut st, blob, art, 0u32, 0u32) == gh3.qb.CF_NONE
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert cflow_state(st, blob) == ckey("coop_career_newspaper_fs")
+    cupdate(mut st, blob, 5u32)
+    // Newspaper CONTINUE -> first unlock screen (item 128).
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_unlock_1_fs")
+    cupdate(mut st, blob, 130u32)
+    assert chas(st.sub_vm, "unlock_container") && chas(st.sub_vm, "unlock_item")
+    assert cdraw_ok(st.sub_vm, blob)
+    // create_unlock_menu moved item 129 into slot 1 and cleared slot 2.
+    assert cgname(st.sub_vm, "progression_unlocked_guitar") == ckey("Instrument_TwinAngels")
+    assert cgint(st.sub_vm, "progression_unlocked_guitar2") == -1i32
+    // Slot 1 is not -1, so continue opens unlock_2 for item 129.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_unlock_2_fs")
+    cupdate(mut st, blob, 130u32)
+    assert chas(st.sub_vm, "unlock_container") && chas(st.sub_vm, "unlock_item")
+    assert cgint(st.sub_vm, "progression_unlocked_guitar") == -1i32
+    assert cgint(st.sub_vm, "progression_unlocked_guitar2") == -1i32
+    // After the second unlock the reward queue is empty -> sponsored.
+    assert gh3.qb.coop_flow_step(mut st, blob, art, CTACCEPT, 0u32) == gh3.qb.CF_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert cflow_state(st, blob) == ckey("coop_career_sponsored_fs")
+    cupdate(mut st, blob, 5u32)
+    assert chas(st.sub_vm, "sponsored_container") && chas(st.sub_vm, "continue_text")
+}

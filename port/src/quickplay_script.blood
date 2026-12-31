@@ -1,0 +1,632 @@
+namespace gh3.qb
+
+// Quickplay's original scripts run in MenuState.sub_vm through the real flow
+// manager: quickplay_select_difficulty_fs -> quickplay_setlist_fs ->
+// quickplay_play_song_fs, and after the song quickplay_win_song_fs
+// (newspaper) -> quickplay_detailed_stats_fs / quickplay_toprockers_fs
+// (new- score initials entry) -> quickplay_autosave_fs -> quickplay_setlist_fs,
+// or quickplay_fail_song_fs. This bridge seeds the VM globals and tags from
+// QuickplayState and the main VM, lets the flow manager own every menu
+// transition, dispatches pad events to the scripts' handlers and maps only
+// song start/retry and return to the main menu. docs/QUICKPLAY.md lists what
+// runs and what is left to the hosts / generic memcard dialog work.
+
+fn qp_enter_state(mut s: MenuState, blob: [u8], art: [u8], state: str) {
+    init(mut s.sub_vm, blob)
+    s.sub_vm.input_bits = s.vm.input_bits
+    s.sub_vm.whammy_input = s.vm.whammy_input
+    s.sub_vm.tilt_input = s.vm.tilt_input
+    gh3.menuscript.add_textures(mut s.sub_vm, art)
+    copy_tag_store(mut s.sub_vm, s.vm)
+    add_element(mut s.sub_vm, ckey("root_window"))
+    seed_qp_vm(mut s, blob)
+    start_state(mut s, blob, state)
+    s.sub_built = true
+    s.sub_kind = SUB_QUICKPLAY
+    s.quickplay.flow_state = 0u32
+    s.quickplay.flow_focus = 0u32
+    s.quickplay.flow_ui = 0u32
+    refresh_qp_state(mut s, blob)
+    qp_sync_tags(mut s, blob)
+}
+
+fn seed_qp_vm(mut s: MenuState, blob: [u8]) {
+    let q = s.quickplay
+    let d = q.difficulty
+    setgn(mut s.sub_vm, "game_mode", name(ckey("p1_quickplay")))
+    setgn(mut s.sub_vm, "current_difficulty", diff_value(d))
+    setgn(mut s.sub_vm, "current_difficulty2", diff_value(d))
+    setgn(mut s.sub_vm, "current_band", int(1i32))
+    setgn(mut s.sub_vm, "current_song", name(song_name_key(q.song)))
+    setgn(mut s.sub_vm, "current_song_qpak", name(ckey("none")))
+    setgn(mut s.sub_vm, "current_tab", name(if q.tab == 1u32 { ckey("tab_bonus") } else { ckey("tab_setlist") }))
+    setgn(mut s.sub_vm, "current_transition", name(ckey("none")))
+    setgn(mut s.sub_vm, "current_starttime", int(0i32))
+    setgn(mut s.sub_vm, "current_endtime", int(0i32))
+    setgn(mut s.sub_vm, "current_speedfactor", float(1.0f32))
+    setgn(mut s.sub_vm, "is_network_game", int(0i32))
+    setgn(mut s.sub_vm, "is_demo_mode", int(0i32))
+    setgn(mut s.sub_vm, "end_credits", int(0i32))
+    setgn(mut s.sub_vm, "debug_playcredits_active", int(0i32))
+    setgn(mut s.sub_vm, "current_num_players", int(1i32))
+    setgn(mut s.sub_vm, "max_num_players", int(2i32))
+    setgn(mut s.sub_vm, "primary_controller", int(0i32))
+    setgn(mut s.sub_vm, "player1_device", int(0i32))
+    setgn(mut s.sub_vm, "player2_device", int(1i32))
+    setgn(mut s.sub_vm, "last_start_pressed_device", int(0i32))
+    setgn(mut s.sub_vm, "options_for_manage_band", int(0i32))
+    setgn(mut s.sub_vm, "select_battle_tutorial", int(0i32))
+    setgn(mut s.sub_vm, "g_pause_is_busy", int(0i32))
+    setgn(mut s.sub_vm, "g_do_pause_delay", int(0i32))
+    setgn(mut s.sub_vm, "playing_song", int(0i32))
+    setgn(mut s.sub_vm, "is_changing_levels", int(0i32))
+    setgn(mut s.sub_vm, "view_mode", int(0i32))
+    setgn(mut s.sub_vm, "show_boss_helper_screen", int(0i32))
+    setgn(mut s.sub_vm, "menu_flow_locked", int(0i32))
+    setgn(mut s.sub_vm, "transitions_locked", int(0i32))
+    setgn(mut s.sub_vm, "menu_flow_play_sound", int(1i32))
+    setgn(mut s.sub_vm, "disable_menu_sounds", int(0i32))
+    setgn(mut s.sub_vm, "isMenuMusicOn", int(1i32))
+    setgn(mut s.sub_vm, "old_song", name(ckey("none")))
+    setgn(mut s.sub_vm, "g_np_options_index", int(0i32))
+    setgn(mut s.sub_vm, "g_ss_mag_number", int(0i32))
+    setgn(mut s.sub_vm, "failed_song_time", failed_time(q.last_failed_ms, q.last_song_end_ms))
+    setgn(mut s.sub_vm, "practice_end_time", int(q.last_song_end_ms))
+    setgn(mut s.sub_vm, "is_boss_song", int(0i32))
+    setgn(mut s.sub_vm, "is_guitar_controller", int(0i32))
+    setgn(mut s.sub_vm, "boss_wuss_out", int(0i32))
+    setgn(mut s.sub_vm, "rich_presence_context", name(ckey("presence_song_list")))
+    let level = if q.level != 0u32 { q.level } else { gh3.quickplay.venue_level(0u32) }
+    setgn(mut s.sub_vm, "current_level", name(level))
+    setgn(mut s.sub_vm, "g_last_venue_selected", name(level))
+    let mfc = global_value(s.vm, ckey("menu_focus_color"))
+    if mfc.kind != NONE { setgn(mut s.sub_vm, "menu_focus_color", mfc) }
+    let muc = global_value(s.vm, ckey("menu_unfocus_color"))
+    if muc.kind != NONE { setgn(mut s.sub_vm, "menu_unfocus_color", muc) }
+    // Setlist cursor / previous position for restore after results.
+    setgn(mut s.sub_vm, "setlist_selection_tier", int(1i32))
+    setgn(mut s.sub_vm, "setlist_selection_song", int(0i32))
+    setgn(mut s.sub_vm, "setlist_selection_index", int(0i32))
+    setgn(mut s.sub_vm, "setlist_selection_found", int(0i32))
+    setgn(mut s.sub_vm, "setlist_num_songs", int(0i32))
+    setgn(mut s.sub_vm, "setlist_previous_tier", int((q.tier + 1u32).cast_signed()))
+    setgn(mut s.sub_vm, "setlist_previous_song", int(q.slot.cast_signed()))
+    setgn(mut s.sub_vm, "setlist_previous_tab", name(if q.tab == 1u32 { skey("tab_bonus") } else { skey("tab_setlist") }))
+    setgn(mut s.sub_vm, "current_tab", name(if q.tab == 1u32 { skey("tab_bonus") } else { skey("tab_setlist") }))
+    setgn(mut s.sub_vm, "left_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "center_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "right_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "relative_screen_y_position", int(0i32))
+
+    // player1_status from the main tags / quickplay start choice and last song.
+    let cid = if q.character != 0u32 { q.character }
+        else { tag_name(s.vm, "player1_character_params", "character_id") }
+    if cid == 0u32 { cid = ckey("axel") }
+    let inst = if q.instrument != 0u32 { q.instrument }
+        else { tag_name(s.vm, "player1_character_params", "instrument_id") }
+    if inst == 0u32 { inst = ckey(gh3.campaign.ITEM_ID[gh3.campaign.DEFAULT_GUITAR]) }
+    let outfit = if q.outfit > 0i32 { q.outfit }
+        else { tag_i32(s.vm, "player1_character_params", "outfit") }
+    if outfit <= 0i32 { outfit = 1i32 }
+    let style = if q.style > 0i32 { q.style }
+        else { tag_i32(s.vm, "player1_character_params", "style") }
+    if style <= 0i32 { style = 1i32 }
+    status_set(mut s.sub_vm, blob, "character_id", name(cid))
+    status_set(mut s.sub_vm, blob, "instrument_id", name(inst))
+    status_set(mut s.sub_vm, blob, "outfit", int(outfit))
+    status_set(mut s.sub_vm, blob, "style", int(style))
+    status_set(mut s.sub_vm, blob, "controller", int(0i32))
+    status_set(mut s.sub_vm, blob, "player", int(1i32))
+    status_set(mut s.sub_vm, blob, "bot_play", int(0i32))
+    status_set(mut s.sub_vm, blob, "score", int(q.last_score))
+    status_set(mut s.sub_vm, blob, "base_score", int(q.last_base_score))
+    status_set(mut s.sub_vm, blob, "stars", int(q.last_stars.cast_signed()))
+    status_set(mut s.sub_vm, blob, "new_cash", int(0i32))
+    status_set(mut s.sub_vm, blob, "notes_hit", int(q.last_notes_hit.cast_signed()))
+    status_set(mut s.sub_vm, blob, "total_notes", int(q.last_notes_total.cast_signed()))
+    status_set(mut s.sub_vm, blob, "best_run", int(q.last_best_run.cast_signed()))
+    status_set(mut s.sub_vm, blob, "sp_phrases_hit", int(q.last_sp_phrases_hit.cast_signed()))
+    status_set(mut s.sub_vm, blob, "sp_phrases_total", int(q.last_sp_phrases_total.cast_signed()))
+    status_set(mut s.sub_vm, blob, "current_health", float(q.last_health))
+    status_set(mut s.sub_vm, blob, "time_in_lead", int(0i32))
+    status_set(mut s.sub_vm, blob, "battle_num_attacks", int(0i32))
+    status_set(mut s.sub_vm, blob, "failedtimes", int(0i32))
+    // player2_status defaults (newspaper/detailed stats read them even in 1P).
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("score"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("base_score"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("stars"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("notes_hit"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("total_notes"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("best_run"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("sp_phrases_hit"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("sp_phrases_total"), int(0i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("current_health"), float(1.0f32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("controller"), int(1i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("player"), int(2i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("character_id"), name(ckey("axel")))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("outfit"), int(1i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("style"), int(1i32))
+    set_global_member(mut s.sub_vm, blob, ckey("player2_status"), ckey("battle_num_attacks"), int(0i32))
+
+    // Detailed stats arrays for create_detailed_stats_menu.
+    let hits: [u32; 48] = [0u32; 48]
+    let maxs: [u32; 48] = [0u32; 48]
+    for i in 0u64..48u64 {
+        hits[i] = q.last_section_hits[i]
+        maxs[i] = q.last_section_max[i]
+    }
+    let _ = set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats"),
+        hits, q.last_section_count)
+    let _ = set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats_max"),
+        maxs, q.last_section_count)
+}
+
+fn skey(src: str) -> u32 { ckey(src) }
+
+fn qp_sync_tags(mut s: MenuState, blob: [u8]) {
+    let _ = blob
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    copy_tag_store(mut s.vm, s.sub_vm)
+}
+
+fn qp_sync_selection(mut s: MenuState, blob: [u8]) {
+    let _ = blob
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    let tier = gint(s.sub_vm, "setlist_selection_tier")
+    let song = gint(s.sub_vm, "setlist_selection_song")
+    if tier >= 1i32 && tier <= 8i32 && song >= 0i32 {
+        s.quickplay.tier = (tier - 1i32).cast_unsigned()
+        s.quickplay.slot = song.cast_unsigned()
+    }
+    let tab = gname(s.sub_vm, "current_tab")
+    if tab == ckey("tab_bonus") { s.quickplay.tab = 1u32 }
+    else if tab == ckey("tab_setlist") { s.quickplay.tab = 0u32 }
+    s.quickplay.song = gh3.quickplay.setlist_song(s.quickplay.tier, s.quickplay.slot, s.quickplay.tab)
+}
+
+fn qp_focus_move(mut s: MenuState, blob: [u8], menu: u32, up: bool) {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 { return }
+    let old = s.quickplay.flow_focus
+    if old >= n { old = n - 1u32 }
+    let target = if up {
+        if old == 0u32 { n - 1u32 } else { old - 1u32 }
+    } else { (old + 1u32) % n }
+    if target == old { return }
+    menu_launch_event(mut s.sub_vm, blob, "unfocus", list[old.to_u64()])
+    menu_launch_event(mut s.sub_vm, blob, "focus", list[target.to_u64()])
+    s.quickplay.flow_focus = target
+}
+
+fn qp_focus_child(s: MenuState, menu: u32, idx: u32) -> u32 {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 || idx >= n { return 0u32 }
+    list[idx.to_u64()]
+}
+
+fn qp_menu_focus_first(mut s: MenuState, blob: [u8], menu: u32, idx: u32) {
+    if !element_exists(s.sub_vm, menu) { return }
+    layout_menu(mut s.sub_vm, menu)
+    if !menu_is_focused(s.sub_vm, menu) {
+        menu_launch_event(mut s.sub_vm, blob, "focus", menu)
+    }
+    s.quickplay.flow_focus = idx
+}
+
+fn qp_difficulty_title(idx: u32) -> u32 {
+    if idx == 1u32 { ckey("medium_title_text") } else if idx == 2u32 { ckey("hard_title_text") }
+    else if idx == 3u32 { ckey("expert_title_text") } else { ckey("easy_title_text") }
+}
+
+fn qp_refresh_focus(mut s: MenuState, blob: [u8], st: u32) {
+    if st == ckey("quickplay_select_difficulty_fs") {
+        let menu = ckey("vmenu_select_difficulty")
+        if element_exists(s.sub_vm, menu) {
+            layout_menu(mut s.sub_vm, menu)
+            let idx = s.quickplay.difficulty % 4u32
+            s.quickplay.flow_focus = idx
+            let id = qp_difficulty_title(idx)
+            if element_exists(s.sub_vm, id) {
+                menu_launch_event(mut s.sub_vm, blob, "focus", id)
+            }
+        }
+    } else if st == ckey("quickplay_setlist_fs") {
+        qp_sync_selection(mut s, blob)
+    } else if st == ckey("quickplay_win_song_fs") {
+        s.quickplay.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+    } else if st == ckey("quickplay_fail_song_fs") {
+        if element_exists(s.sub_vm, ckey("fail_song_vmenu_id")) {
+            layout_menu(mut s.sub_vm, ckey("fail_song_vmenu_id"))
+        }
+        s.quickplay.flow_focus = 0u32
+    } else if st == ckey("quickplay_song_ended_fs") {
+        if element_exists(s.sub_vm, ckey("song_ended_vmenu")) {
+            layout_menu(mut s.sub_vm, ckey("song_ended_vmenu"))
+        }
+        s.quickplay.flow_focus = 0u32
+    }
+}
+
+fn refresh_qp_state(mut s: MenuState, blob: [u8]) {
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    let st = flow_state_key(s, blob)
+    if st != s.quickplay.flow_state {
+        s.quickplay.flow_state = st
+        s.quickplay.flow_focus = 0u32
+        s.quickplay.flow_ui = 0u32
+        if st == ckey("quickplay_select_difficulty_fs") { s.sub = MENU_QUICKPLAY_DIFF }
+        else if st == ckey("quickplay_setlist_fs") { s.sub = MENU_QUICKPLAY_SETLIST }
+        else if st != 0u32 { s.sub = MENU_QUICKPLAY_RESULT }
+        qp_refresh_focus(mut s, blob, st)
+    }
+    if st == ckey("quickplay_setlist_fs") || st == ckey("quickplay_play_song_fs") {
+        let cur = gname(s.sub_vm, "current_difficulty")
+        if cur == ckey("easy") || cur == ckey("medium") || cur == ckey("hard") || cur == ckey("expert") {
+            s.quickplay.difficulty = diff_of_name(cur)
+        }
+    }
+    let lvl = gname(s.sub_vm, "current_level")
+    if lvl != 0u32 && lvl != ckey("load_z_credits") { s.quickplay.level = lvl }
+    if st == ckey("quickplay_setlist_fs") { qp_sync_selection(mut s, blob) }
+    if st == ckey("quickplay_select_difficulty_fs") || st == ckey("quickplay_setlist_fs") {
+        s.quickplay.in_song = false
+    }
+}
+
+pub fn quickplay_flow_open(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    gh3.quickplay.ensure_tags(mut s.vm)
+    gh3.quickplay.open(mut s.quickplay, s.vm)
+    qp_enter_state(mut s, blob, art, "quickplay_select_difficulty_fs")
+    if s.sub_vm.error != OK {
+        s.sub_built = false
+        s.sub_kind = SUB_NONE
+        return false
+    }
+    true
+}
+
+pub fn quickplay_flow_close(mut s: MenuState) {
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.sub = MENU_MAIN
+    gh3.quickplay.close(mut s.quickplay)
+}
+
+pub fn quickplay_flow_is_menu_state(s: MenuState, blob: [u8]) -> bool {
+    if !s.sub_built || s.sub_kind != SUB_QUICKPLAY { return false }
+    let st = flow_state_key(s, blob)
+    st == ckey("quickplay_select_difficulty_fs") || st == ckey("quickplay_setlist_fs")
+}
+
+pub fn quickplay_flow_on_won(mut s: MenuState, blob: [u8], art: [u8]) {
+    qp_enter_state(mut s, blob, art, "quickplay_win_song_fs")
+}
+
+pub fn quickplay_flow_on_failed(mut s: MenuState, blob: [u8], art: [u8]) {
+    qp_enter_state(mut s, blob, art, "quickplay_fail_song_fs")
+}
+
+pub fn quickplay_flow_enter_setlist(mut s: MenuState, blob: [u8], art: [u8]) {
+    qp_enter_state(mut s, blob, art, "quickplay_setlist_fs")
+    s.quickplay.in_song = false
+    qp_sync_selection(mut s, blob)
+}
+
+pub fn quickplay_flow_tick(mut s: MenuState, blob: [u8], song_ms: f32, dt: f32) {
+    if !s.sub_built || s.sub_kind != SUB_QUICKPLAY { return }
+    if s.sub_vm.error != OK { return }
+    if gint(s.sub_vm, "isMenuMusicOn") != 1i32 { setgn(mut s.sub_vm, "isMenuMusicOn", int(1i32)) }
+    update(mut s.sub_vm, blob, song_ms, dt)
+    if s.sub_vm.error != OK { return }
+    refresh_qp_state(mut s, blob)
+    qp_sync_tags(mut s, blob)
+}
+
+pub fn quickplay_flow_song(s: MenuState) -> u32 {
+    s.quickplay.song
+}
+
+fn qp_step_difficulty(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if (press & INPUT_BACK) != 0u32 {
+        // Back to the main menu; keep the main menu VM (which still holds its
+        // own focus on QUICKPLAY) rather than rebuilding it in sub_vm.
+        return CF_BACK_MAIN
+    }
+    let menu = ckey("vmenu_select_difficulty")
+    let before = s.quickplay.flow_focus
+    if (press & INPUT_UP) != 0u32 { qp_focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { qp_focus_move(mut s, blob, menu, false) }
+    if s.quickplay.flow_focus != before {
+        let idx = s.quickplay.flow_focus % 4u32
+        s.quickplay.difficulty = idx
+    }
+    if accept_pressed(press) {
+        let idx = s.quickplay.flow_focus % 4u32
+        s.quickplay.difficulty = idx
+        let id = qp_difficulty_title(idx)
+        if element_exists(s.sub_vm, id) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        }
+        if s.sub_vm.error == OK {
+            let st = flow_state_key(s, blob)
+            if st == ckey("quickplay_setlist_fs") {
+                s.sub = MENU_QUICKPLAY_SETLIST
+                s.quickplay.tier = 0u32
+                s.quickplay.slot = 0u32
+                s.quickplay.tab = 0u32
+                qp_sync_selection(mut s, blob)
+            }
+        }
+    }
+    CF_NONE
+}
+
+fn qp_sync_play_choice(mut s: MenuState, blob: [u8]) {
+    let n = gname(s.sub_vm, "current_song")
+    if n != 0u32 { s.quickplay.song = gh3.quickplay.song_index_from_name(n) }
+    let tab = gname(s.sub_vm, "current_tab")
+    if tab == ckey("tab_bonus") { s.quickplay.tab = 1u32 }
+    else if tab == ckey("tab_setlist") { s.quickplay.tab = 0u32 }
+    // quickplay_start_song picks a random character, instrument and venue.
+    let cid = status_get(s.sub_vm, blob, "character_id")
+    if cid.kind == NAME { s.quickplay.character = cid.a }
+    let inst = status_get(s.sub_vm, blob, "instrument_id")
+    if inst.kind == NAME { s.quickplay.instrument = inst.a }
+    let outfit = status_get(s.sub_vm, blob, "outfit")
+    if outfit.kind == INT { s.quickplay.outfit = outfit.a.cast_signed() }
+    let style = status_get(s.sub_vm, blob, "style")
+    if style.kind == INT { s.quickplay.style = style.a.cast_signed() }
+    let lvl = gname(s.sub_vm, "current_level")
+    if lvl != 0u32 && lvl != ckey("load_z_credits") { s.quickplay.level = lvl }
+}
+
+fn qp_step_setlist(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_setlist")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_up", menu)
+        qp_sync_selection(mut s, blob)
+        return CF_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_down", menu)
+        qp_sync_selection(mut s, blob)
+        return CF_NONE
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", menu)
+        return CF_NONE
+    }
+    if (press & (1u32 << 15u32)) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_option", menu)
+        qp_sync_selection(mut s, blob)
+        return CF_NONE
+    }
+    if (press & (1u32 << 16u32)) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_option2", menu)
+        qp_sync_selection(mut s, blob)
+        return CF_NONE
+    }
+    if !accept_pressed(press) { return CF_NONE }
+    if gint(s.sub_vm, "setlist_num_songs") <= 0i32 { return CF_NONE }
+    qp_sync_selection(mut s, blob)
+    let tier = gint(s.sub_vm, "setlist_selection_tier")
+    let song_count = gint(s.sub_vm, "setlist_selection_song")
+    arg(mut s.sub_vm, ckey("tier"), int(tier))
+    arg(mut s.sub_vm, ckey("song_count"), int(song_count))
+    arg(mut s.sub_vm, ckey("device_num"), int(0i32))
+    spawn(mut s.sub_vm, blob, ckey("setlist_choose_song"))
+    if s.sub_vm.error != OK { return CF_NONE }
+    // setlist_choose_song runs the flow action with transition_screen =
+    // default_loading_screen; create_loading_screen waits five game frames
+    // before the flow manager sets quickplay_play_song_fs and runs
+    // quickplay_start_song. Remember the pending start and finish next step.
+    s.quickplay.pending_start = true
+    let st = flow_state_key(s, blob)
+    if st == ckey("quickplay_play_song_fs") {
+        s.quickplay.pending_start = false
+        qp_sync_play_choice(mut s, blob)
+        gh3.quickplay.mark_song_start(mut s.quickplay)
+        qp_sync_tags(mut s, blob)
+        return CF_START_SONG
+    }
+    CF_NONE
+}
+
+fn qp_step_newspaper(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("newspaper_vmenu")
+    if (press & INPUT_UP) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_up", menu)
+        s.quickplay.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+        return CF_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_down", menu)
+        s.quickplay.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+        return CF_NONE
+    }
+    if !accept_pressed(press) { return CF_NONE }
+    let idx = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+    let id = qp_focus_child(s, menu, idx)
+    if id == 0u32 { return CF_NONE }
+    let before = flow_state_key(s, blob)
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    if s.sub_vm.error != OK { return CF_NONE }
+    let st = flow_state_key(s, blob)
+    if st == ckey("quickplay_tryagainautosave_fs") {
+        s.quickplay.pending_restart = true
+        return CF_NONE
+    }
+    if st == ckey("quickplay_play_song_fs") {
+        gh3.quickplay.mark_song_start(mut s.quickplay)
+        return CF_RETRY_SONG
+    }
+    if st == before {
+        // try_again / save_and_try_again runs default_loading_screen: the
+        // flow manager is waiting in create_loading_screen before it changes
+        // state to quickplay_play_song_fs.
+        s.quickplay.pending_restart = true
+    }
+    CF_NONE
+}
+
+fn qp_step_detailed_stats(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let id = ckey("continue_text")
+    if !element_exists(s.sub_vm, id) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", id) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", id) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", id) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    CF_NONE
+}
+
+fn qp_toprockers_edit_target(s: MenuState) -> u32 {
+    let ids: [u32; 5] = [ckey("score_name1"), ckey("score_name2"), ckey("score_name3"),
+        ckey("score_name4"), ckey("score_name5")]
+    for id in ids {
+        if element_exists(s.sub_vm, id) && has_handlers(s.sub_vm, id) { return id }
+    }
+    0u32
+}
+
+fn qp_step_toprockers(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let cont = ckey("continue_text")
+    if element_exists(s.sub_vm, cont) {
+        // No new top-five score: the script's BACK helper continues.
+        if (press & INPUT_BACK) != 0u32 {
+            menu_launch_event(mut s.sub_vm, blob, "pad_back", cont)
+        }
+        return CF_NONE
+    }
+    let target = qp_toprockers_edit_target(s)
+    if target == 0u32 { return CF_NONE }
+    let data = device_data(mut s.sub_vm, 0i32)
+    if (press & INPUT_UP) != 0u32 {
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_up", target, data)
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_down", target, data)
+    }
+    if (press & INPUT_RIGHT) != 0u32 {
+        // Green/SELECT = next initial (pad_choose).
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_choose", target, data)
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        // Red/DELETE = remove last initial (pad_back).
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_back", target, data)
+    }
+    if accept_pressed(press) {
+        // START/ACCEPT confirms the initials and continues to the save flow.
+        menu_launch_event_data(mut s.sub_vm, blob, "pad_start", target, data)
+    }
+    CF_NONE
+}
+
+fn qp_child(vm: Vm, parent: u32, want: u32) -> bool {
+    for i in 0u32..element_count(vm) {
+        let e = element_at(vm, i)
+        if e.parent == parent && e.id == want { return true }
+    }
+    false
+}
+
+fn qp_step_fail(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("fail_song_vmenu_id")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { qp_focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { qp_focus_move(mut s, blob, menu, false) }
+    if !accept_pressed(press) { return CF_NONE }
+    let id = qp_focus_child(s, menu, s.quickplay.flow_focus)
+    if id == 0u32 { return CF_NONE }
+    if qp_child(s.sub_vm, id, ckey("song_failed_new_quit")) {
+        // QUIT returns to the main menu without rebuilding it in sub_vm.
+        return CF_BACK_MAIN
+    }
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    if s.sub_vm.error != OK { return CF_NONE }
+    let st = flow_state_key(s, blob)
+    if st == ckey("quickplay_play_song_fs") {
+        gh3.quickplay.mark_song_start(mut s.quickplay)
+        return CF_RETRY_SONG
+    }
+    if st == ckey("quickplay_setlist_fs") {
+        s.quickplay.in_song = false
+        return CF_OPEN_MENU
+    }
+    CF_NONE
+}
+
+fn qp_step_song_ended(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("song_ended_vmenu")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { qp_focus_move(mut s, blob, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { qp_focus_move(mut s, blob, menu, false) }
+    if (press & INPUT_BACK) != 0u32 { return CF_BACK_MAIN }
+    if !accept_pressed(press) { return CF_NONE }
+    let id = qp_focus_child(s, menu, s.quickplay.flow_focus)
+    if id == 0u32 { return CF_NONE }
+    if qp_child(s.sub_vm, id, ckey("song_ended_main_menu_text")) { return CF_BACK_MAIN }
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    if s.sub_vm.error != OK { return CF_NONE }
+    let st = flow_state_key(s, blob)
+    if st == ckey("quickplay_play_song_fs") {
+        gh3.quickplay.mark_song_start(mut s.quickplay)
+        return CF_RETRY_SONG
+    }
+    if st == ckey("quickplay_setlist_fs") {
+        s.quickplay.in_song = false
+        return CF_OPEN_MENU
+    }
+    CF_NONE
+}
+
+pub fn quickplay_flow_step(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    let _ = art
+    if !s.sub_built || s.sub_kind != SUB_QUICKPLAY || s.sub_vm.error != OK { return CF_NONE }
+    if s.sub_vm.movie.active { return CF_NONE }
+    let was_in_song = s.quickplay.in_song
+    let st = flow_state_key(s, blob)
+    if st == ckey("quickplay_play_song_fs") && s.quickplay.pending_start {
+        s.quickplay.pending_start = false
+        qp_sync_play_choice(mut s, blob)
+        gh3.quickplay.mark_song_start(mut s.quickplay)
+        qp_sync_tags(mut s, blob)
+        return CF_START_SONG
+    }
+    if st == ckey("quickplay_play_song_fs") && s.quickplay.pending_restart {
+        s.quickplay.pending_restart = false
+        gh3.quickplay.mark_song_start(mut s.quickplay)
+        return CF_RETRY_SONG
+    }
+    if s.quickplay.pending_start || s.quickplay.pending_restart { return CF_NONE }
+    let code = if st == ckey("quickplay_select_difficulty_fs") {
+        qp_step_difficulty(mut s, blob, press)
+    } else if st == ckey("quickplay_setlist_fs") {
+        qp_step_setlist(mut s, blob, press)
+    } else if st == ckey("quickplay_win_song_fs") {
+        qp_step_newspaper(mut s, blob, press)
+    } else if st == ckey("quickplay_detailed_stats_fs") {
+        qp_step_detailed_stats(mut s, blob, press)
+    } else if st == ckey("quickplay_toprockers_fs") {
+        qp_step_toprockers(mut s, blob, press)
+    } else if st == ckey("quickplay_fail_song_fs") {
+        qp_step_fail(mut s, blob, press)
+    } else if st == ckey("quickplay_song_ended_fs") {
+        qp_step_song_ended(mut s, blob, press)
+    } else {
+        CF_NONE
+    }
+    if s.sub_vm.error != OK { return CF_NONE }
+    if code != CF_START_SONG && code != CF_RETRY_SONG {
+        refresh_qp_state(mut s, blob)
+        qp_sync_tags(mut s, blob)
+        if code == CF_NONE && was_in_song && (st == ckey("quickplay_detailed_stats_fs") ||
+            st == ckey("quickplay_win_song_fs") || st == ckey("quickplay_toprockers_fs") ||
+            st == ckey("quickplay_fail_song_fs")) {
+            // A result transition to the setlist is handled by the game phase.
+        }
+    }
+    code
+}

@@ -1,0 +1,23 @@
+# The game image and everything extracted or generated from it. Never commit these.
+*.iso
+/disc
+/expanded
+/tmp/
+/decomp
+/dist/
+/port/assets/
+/port/data/
+/port/web/data/
+/port/web/*.wasm
+/port/gh3-native
+/port/gh3-capture
+/port/native/libgh3*
+gh3_save.bin
+
+*.o
+*.a
+*.so
+*.dylib
+__pycache__/
+*.pyc
+.DS_Store

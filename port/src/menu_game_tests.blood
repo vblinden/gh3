@@ -1,0 +1,334 @@
+namespace gh3.menugame
+
+// The game's main-menu driver: building the disc menu, moving focus through
+// its handlers, actions, the options placeholder and the no-qb fallback.
+
+const DT: f32 = 1.0f32 / 60.0f32
+const UP: u32 = 1u32 << 9u32
+const DOWN: u32 = 1u32 << 10u32
+const ACCEPT: u32 = 1u32 << 13u32
+const BACK: u32 = 1u32 << 14u32
+const START: u32 = 1u32 << 8u32
+const BLIND: u32 = 1u32 << 30u32
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.01f32 && b - a < 0.01f32 }
+
+fn highlight_bar(vm: gh3.qb.Vm) -> gh3.qb.Element {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_SPRITE && e.parent == 0x00d40671u32 && e.z_priority == 50.0 &&
+            e.texture == key("white") {
+            return e
+        }
+    }
+    gh3.qb.Element {}
+}
+
+test "the disc main menu builds into Game state and focuses CAREER" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    assert st.built && st.sub == gh3.qb.MENU_MAIN && st.focus == 0u32
+    assert st.vm.error == gh3.qb.OK
+    assert st.vm.events == 2u32
+    assert gh3.qb.menu_item_count(st.vm) == 7u32
+    assert gh3.qb.menu_item_name(0u32) == "CAREER"
+    assert gh3.qb.menu_item_name(2u32) == "QUICKPLAY"
+    assert gh3.qb.menu_item_name(6u32) == "DEBUG MENU"
+    let career = gh3.qb.element(st.vm, key("main_menu_career_text"))
+    let coop = gh3.qb.element(st.vm, key("main_menu_coop_career_text"))
+    // retail_menu_focus on CAREER, retail_menu_unfocus on the rest.
+    assert career.rgba == 62u32 | (127u32 << 24u32) && !career.shadow
+    assert coop.rgba == (107u32 | (80u32 << 8u32) | (55u32 << 16u32) | (127u32 << 24u32)) && coop.shadow
+    let bar = highlight_bar(st.vm)
+    let bp = gh3.qb.placed(st.vm, bar.id)
+    assert bar.id != 0u32 && near(bp.x, 697.2) && near(bp.y, 111.6)
+    assert gh3.qb.running(st.vm) == 6u32
+
+    // The menu's glow threads advance through gh3.qb.update.
+    let morphed = false
+    for _ in 0u32..360u32 {
+        gh3.qb.update(mut st.vm, blob, 1.0, DT)
+        if gh3.qb.element(st.vm, key("eyes_BL")).alpha < 0.99 { morphed = true }
+    }
+    assert st.vm.error == gh3.qb.OK && morphed
+}
+
+test "the selected venue is remembered across VMs and ignores the shell default" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    // A fresh VM has the shell's current_level = load_z_artdeco and
+    // g_last_venue_selected = none: nothing has been selected yet.
+    assert gh3.qb.global_value(st.vm, key("current_level")).a == key("load_z_artdeco")
+    assert gh3.venue.vm_level(st.vm) == 0u32
+    assert gh3.venue.menu_level(st) == 0u32
+
+    // Career/co-op select z_dive; it is mirrored into MenuState.level and the
+    // main VM globals, and an explicit artdeco choice is accepted.
+    let dive = key("load_z_dive")
+    let artdeco = key("load_z_artdeco")
+    gh3.venue.set_vm_level(mut st.vm, dive)
+    assert gh3.venue.vm_level(st.vm) == dive
+    assert gh3.venue.menu_level(st) == dive
+    assert gh3.venue.refresh_menu_level(mut st) == dive
+    assert st.level == dive
+    assert gh3.venue.venue_of_level(st.level) == gh3.stage_meta.DIVE
+    gh3.venue.set_vm_level(mut st.vm, artdeco)
+    assert gh3.venue.menu_level(st) == artdeco
+    gh3.venue.set_vm_level(mut st.vm, dive)
+    assert gh3.venue.menu_level(st) == dive
+
+    // A fresh flow sub-VM starts unset; seed_active_vm gives it the last
+    // selected venue so quickplay's setlist_choose_song sees g_last_venue_selected.
+    gh3.qb.init(mut st.sub_vm, blob)
+    assert gh3.venue.vm_level(st.sub_vm) == 0u32
+    st.sub_built = true
+    assert gh3.venue.seed_active_vm(mut st) == dive
+    assert gh3.venue.vm_level(st.sub_vm) == dive
+    assert gh3.venue.menu_level(st) == dive
+    // A valid current_level in the active sub-VM wins (quickplay's random venue).
+    let party = key("load_z_party")
+    gh3.venue.set_vm_level(mut st.sub_vm, party)
+    assert gh3.venue.menu_level(st) == party
+    assert gh3.venue.refresh_menu_level(mut st) == party
+    assert st.level == party
+    assert gh3.venue.vm_level(st.vm) == party
+}
+
+test "Up and Down move focus through the script's focus/unfocus handlers" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let career0 = highlight_bar(st.vm)
+    let bar0x = career0.target_x
+    let bar0y = career0.target_y
+    let bar0w = career0.dims_x
+
+    // Down moves CAREER -> CO-OP CAREER.
+    assert gh3.qb.menu_step_main(mut st, blob, DOWN) == gh3.qb.ACT_NONE
+    assert st.focus == 1u32
+    let career = gh3.qb.element(st.vm, key("main_menu_career_text"))
+    let coop = gh3.qb.element(st.vm, key("main_menu_coop_career_text"))
+    assert career.rgba == (107u32 | (80u32 << 8u32) | (55u32 << 16u32) | (127u32 << 24u32)) && career.shadow
+    assert coop.rgba == 62u32 | (127u32 << 24u32) && !coop.shadow
+    let bar1 = highlight_bar(st.vm)
+    // guitar_menu_highlighter's text_id branch moved the bar to CO-OP.
+    assert bar1.target_x != bar0x || bar1.target_y != bar0y || bar1.dims_x != bar0w
+    assert st.vm.error == gh3.qb.OK
+
+    // Down again -> QUICKPLAY.
+    assert gh3.qb.menu_step_main(mut st, blob, DOWN) == gh3.qb.ACT_NONE
+    assert st.focus == 2u32
+    let qp = gh3.qb.element(st.vm, key("main_menu_quickplay_text"))
+    assert qp.rgba == 62u32 | (127u32 << 24u32) && !qp.shadow
+
+    // Up twice returns to CAREER; up again wraps to DEBUG MENU (last item).
+    assert gh3.qb.menu_step_main(mut st, blob, UP) == gh3.qb.ACT_NONE
+    assert st.focus == 1u32
+    assert gh3.qb.menu_step_main(mut st, blob, UP) == gh3.qb.ACT_NONE
+    assert st.focus == 0u32
+    assert gh3.qb.menu_step_main(mut st, blob, UP) == gh3.qb.ACT_NONE
+    assert st.focus == 6u32
+    let dbg = gh3.qb.element(st.vm, key("main_menu_debug_menu_text"))
+    // The debug item's focus handler has no no_shadow, so its shadow stays.
+    assert dbg.rgba == 62u32 | (127u32 << 24u32) && dbg.shadow
+    assert st.vm.error == gh3.qb.OK
+}
+
+test "actions select QUICKPLAY, OPTIONS and the not-yet-ported hint" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+
+    // CAREER: opens the career difficulty screen (career_tests covers it).
+    assert gh3.qb.menu_step_main(mut st, blob, ACCEPT) == gh3.qb.ACT_CAREER
+    assert st.hint_item == 0u32 && st.hint_ms == 0.0
+    assert gh3.qb.menu_step_main(mut st, blob, DOWN) == gh3.qb.ACT_NONE
+    assert st.focus == 1u32 && st.hint_item == 0u32 && st.hint_ms == 0.0
+    // CO-OP CAREER opens its own flow VM (coop_career_tests covers it).
+    assert gh3.qb.menu_step_main(mut st, blob, ACCEPT) == gh3.qb.ACT_COOP_CAREER
+    assert st.hint_item == 0u32 && st.hint_ms == 0.0
+
+    // Escape has Back and Start together: it is not accept.
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 2u32)
+    assert st.focus == 2u32
+    assert gh3.qb.menu_step_main(mut st, blob, START | BACK) == gh3.qb.ACT_NONE
+    // Start alone accepts like Enter/Space.
+    assert gh3.qb.menu_step_main(mut st, blob, START) == gh3.qb.ACT_QUICKPLAY
+    assert gh3.qb.menu_step_main(mut st, blob, ACCEPT) == gh3.qb.ACT_QUICKPLAY
+
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_step_main(mut st, blob, ACCEPT) == gh3.qb.ACT_OPTIONS
+
+    // MULTIPLAYER, TRAINING and DEBUG MENU are also only hints.
+    for index in [3u32, 4u32, 6u32] {
+        let _ = gh3.qb.menu_focus_to(mut st, blob, index)
+        assert gh3.qb.menu_step_main(mut st, blob, ACCEPT) == gh3.qb.ACT_NOT_PORTED
+    }
+    assert st.vm.error == gh3.qb.OK
+
+    // The nine categories the options script lists.
+    assert gh3.qb.OPTION_COUNT == 9u32
+    assert gh3.qb.option_label(0u32) == "AUDIO"
+    assert gh3.qb.option_label(8u32) == "CHEATS"
+}
+
+fn option_bar(vm: gh3.qb.Vm) -> gh3.qb.Element {
+    gh3.qb.element(vm, key("om_black_bg"))
+}
+
+test "options menu builds in its own VM, navigates by the script and returns" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    // Focus OPTIONS in the main menu first.
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert st.focus == 5u32
+    let main_options = gh3.qb.element(st.vm, key("main_menu_options_text"))
+    let main_bar = highlight_bar(st.vm)
+    let main_bar_x = main_bar.target_x
+    let main_bar_y = main_bar.target_y
+    let main_bar_w = main_bar.dims_x
+    let main_events = st.vm.events
+
+    // Accept OPTIONS starts create_options_menu in options_vm.
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    assert st.built && st.options_built && st.sub == gh3.qb.MENU_OPTIONS
+    assert st.options_vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(st.options_vm) == 40u32
+    assert gh3.qb.running(st.options_vm) == 1u32   // anim_float
+    assert st.option == 0u32
+    assert gh3.qb.number(gh3.qb.global_value(st.options_vm, key("menu_options_current_index"))) == 1.0
+
+    // The script focused om_text_1: om_black_bg is at its bg_pos/bg_dims and
+    // the row is in $menu_focus_color; the other rows are unfocused.
+    let bar0 = option_bar(st.options_vm)
+    assert near(bar0.x, 507.0) && near(bar0.y, 206.0)
+    assert near(bar0.dims_x, 182.0) && near(bar0.dims_y, 38.0)
+    let t1 = gh3.qb.element(st.options_vm, key("om_text_1"))
+    let t2 = gh3.qb.element(st.options_vm, key("om_text_2"))
+    let focus_rgba = 110u32 | (110u32 << 8u32) | (110u32 << 16u32) | (127u32 << 24u32)
+    let unfocus_rgba = 127u32 << 24u32
+    assert t1.rgba == focus_rgba && t2.rgba == unfocus_rgba
+
+    // Down runs pad_down -> options_change_index -> unfocus old, focus new,
+    // om_black_bg moves, and generic_menu_up_or_down_sound records its events.
+    let before_events = st.options_vm.sound_events
+    assert gh3.qb.menu_step_options(mut st, blob, DOWN) == gh3.qb.OPT_NONE
+    assert st.option == 1u32
+    assert gh3.qb.number(gh3.qb.global_value(st.options_vm, key("menu_options_current_index"))) == 2.0
+    let bar1 = option_bar(st.options_vm)
+    assert near(bar1.x, 504.0) && near(bar1.y, 250.0)
+    assert near(bar1.dims_x, 184.0) && near(bar1.dims_y, 47.0)
+    let t1b = gh3.qb.element(st.options_vm, key("om_text_1"))
+    let t2b = gh3.qb.element(st.options_vm, key("om_text_2"))
+    assert t1b.rgba == unfocus_rgba && t2b.rgba == focus_rgba
+    assert st.options_vm.sound_events >= before_events + 2u32
+    assert st.options_vm.last_sound == key("ui_sfx_scroll_add")
+    assert st.options_vm.sound_events >= 2u32
+    assert st.options_vm.error == gh3.qb.OK
+
+    // Up wraps AUDIO -> CHEATS (row 8 / index 9), with its tags.
+    assert gh3.qb.menu_step_options(mut st, blob, UP) == gh3.qb.OPT_NONE
+    assert st.option == 0u32
+    assert gh3.qb.menu_step_options(mut st, blob, UP) == gh3.qb.OPT_NONE
+    assert st.option == 8u32
+    assert gh3.qb.number(gh3.qb.global_value(st.options_vm, key("menu_options_current_index"))) == 9.0
+    let bar9 = option_bar(st.options_vm)
+    assert near(bar9.x, 488.0) && near(bar9.y, 555.0)
+    assert near(bar9.dims_x, 184.0) && near(bar9.dims_y, 36.0)
+    let t9 = gh3.qb.element(st.options_vm, key("om_text_9"))
+    assert t9.rgba == focus_rgba
+    assert st.options_vm.error == gh3.qb.OK
+
+    // Down wraps CHEATS -> AUDIO again.
+    assert gh3.qb.menu_step_options(mut st, blob, DOWN) == gh3.qb.OPT_NONE
+    assert st.option == 0u32
+    assert near(option_bar(st.options_vm).x, 507.0)
+
+    // Enter on AUDIO selects a wired sub-screen (the game enters it); Enter on
+    // MANAGE BAND selects the choose band sub-screen, no hint.
+    assert gh3.qb.menu_step_options(mut st, blob, ACCEPT) == gh3.qb.OPT_ACCEPT
+    assert st.hint_item == 0u32 && gh3.qb.option_sub_kind(st.option) == gh3.qb.SUB_AUDIO
+    for _ in 0u32..3u32 { assert gh3.qb.menu_step_options(mut st, blob, DOWN) == gh3.qb.OPT_NONE }
+    assert st.option == 3u32
+    assert gh3.qb.menu_step_options(mut st, blob, ACCEPT) == gh3.qb.OPT_ACCEPT
+    assert st.hint_item == 0u32 && st.hint_ms == 0.0
+    assert gh3.qb.option_sub_kind(3u32) == gh3.qb.SUB_CHOOSE_BAND
+    // Back returns to the main menu, not accepting a start+back Escape.
+    assert gh3.qb.menu_step_options(mut st, blob, BACK) == gh3.qb.OPT_BACK
+    gh3.qb.menu_exit_options(mut st)
+    assert st.sub == gh3.qb.MENU_MAIN && !st.options_built
+    assert st.focus == 5u32
+    let main_options_after = gh3.qb.element(st.vm, key("main_menu_options_text"))
+    assert main_options_after.rgba == main_options.rgba && !main_options_after.shadow
+    let main_bar_after = highlight_bar(st.vm)
+    assert near(main_bar_after.target_x, main_bar_x) && near(main_bar_after.target_y, main_bar_y)
+    assert near(main_bar_after.dims_x, main_bar_w)
+    assert st.vm.events == main_events && st.vm.error == gh3.qb.OK
+
+    // Entering OPTIONS again rebuilds it from AUDIO.
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    assert st.options_built && st.sub == gh3.qb.MENU_OPTIONS && st.option == 0u32
+    assert gh3.qb.element_count(st.options_vm) == 40u32
+    assert near(option_bar(st.options_vm).x, 507.0)
+    assert gh3.qb.element(st.options_vm, key("om_text_1")).rgba == focus_rgba
+    assert gh3.qb.element(st.options_vm, key("om_text_9")).rgba == unfocus_rgba
+    assert st.options_vm.error == gh3.qb.OK
+
+    // anim_float advances through gh3.qb.update while options are open.
+    let mon0 = gh3.qb.element(st.options_vm, key("options_monster"))
+    for _ in 1u32..=20u32 {
+        gh3.qb.update(mut st.options_vm, blob, 1000.0, DT)
+    }
+    let mon1 = gh3.qb.element(st.options_vm, key("options_monster"))
+    assert gh3.qb.running(st.options_vm) == 1u32
+    assert mon1.y > mon0.y && st.options_vm.error == gh3.qb.OK
+    // The main menu VM stayed built and focused on OPTIONS.
+    assert st.vm.error == gh3.qb.OK && st.focus == 5u32 && st.built
+}
+
+test "fallback when there is no qb slice" {
+    let empty = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert !gh3.qb.menu_ensure_built(mut st, empty, empty)
+    assert !st.built && !st.tried
+    assert gh3.qb.menu_step_main(mut st, empty, ACCEPT) == gh3.qb.ACT_NONE
+    // The empty slice stays harmless, and a later qb blob can still build.
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    assert gh3.qb.menu_ensure_built(mut st, blob, empty)
+    assert st.built
+    assert gh3.qb.menu_ensure_built(mut st, blob, empty)
+}
+
+
+
+test "menu_after_load fills store tags missing from an older save" {
+    let st = gh3.qb.MenuState {}
+    gh3.qb.store_init_tags(mut st.vm)
+    let sec = key("character_axel_player_1_guitar_tags")
+    let k = key("current_outfit")
+    let found = false
+    for i in 0u32..st.vm.tag_count {
+        if !found && st.vm.global_tags[i.to_u64()].section == sec &&
+            st.vm.global_tags[i.to_u64()].key == k {
+            st.vm.global_tags[i.to_u64()] = st.vm.global_tags[(st.vm.tag_count - 1u32).to_u64()]
+            st.vm.tag_count -= 1u32
+            found = true
+        }
+    }
+    assert found
+    assert gh3.qb.global_tag(st.vm, sec, k).kind == gh3.qb.NONE
+    gh3.qb.menu_after_load(mut st)
+    let v = gh3.qb.global_tag(st.vm, sec, k)
+    assert v.kind == gh3.qb.INT && v.a == 1u32
+}

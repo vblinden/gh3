@@ -1,0 +1,572 @@
+namespace gh3.menugame
+
+// The options category sub-screens built from the disc's own create scripts
+// in MenuState.sub_vm: audio, video, controller and data settings.
+
+const SUBDT: f32 = 1.0f32 / 60.0f32
+const SUBUP: u32 = 1u32 << 9u32
+const SUBDOWN: u32 = 1u32 << 10u32
+const SUBACCEPT: u32 = 1u32 << 13u32
+const SUBBACK: u32 = 1u32 << 14u32
+
+fn skey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn sfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn snear(a: f32, b: f32) -> bool { a - b < 0.02f32 && b - a < 0.02f32 }
+
+fn sub_art_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn sub_by(vm: gh3.qb.Vm, name: str) -> gh3.qb.Element {
+    gh3.qb.element(vm, skey(name))
+}
+
+fn sub_abs_x(vm: gh3.qb.Vm, id: u32) -> f32 { gh3.qb.placed(vm, id).x }
+fn sub_abs_y(vm: gh3.qb.Vm, id: u32) -> f32 { gh3.qb.placed(vm, id).y }
+
+fn sub_open(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+}
+
+fn sub_updates(mut vm: gh3.qb.Vm, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut vm, blob, 0.0, SUBDT) }
+}
+
+fn sub_text_is(vm: gh3.qb.Vm, blob: [u8], id: u32, text: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    let have = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = text
+    if have.len() != want.len() { return false }
+    for i in 0u64..have.len() { if have[i] != want[i] { return false } }
+    true
+}
+
+fn sub_tag(vm: gh3.qb.Vm, section: str, key: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_tag(vm, skey(section), skey(key)))
+}
+
+fn sub_half(r: u32, g: u32, b: u32) -> u32 {
+    (r >> 1u32) | ((g >> 1u32) << 8u32) | ((b >> 1u32) << 16u32) | (127u32 << 24u32)
+}
+
+fn sub_focusable_count(vm: gh3.qb.Vm, menu: str) -> u32 {
+    let parent = skey(menu)
+    let n = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && gh3.qb.focusable(vm, e.id) { n += 1u32 }
+    }
+    n
+}
+
+test "sub-screens build from the disc scripts, focus their first row and lay out" {
+    let blob = provide { std.sys.Host } { sfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    sub_open(mut st, blob, art)
+
+    // AUDIO: 57 elements, focus on BAND, rows stepped down from the menu pos
+    // (550, 90) by 40 high + 83 spacing, pointer colours.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_AUDIO)
+    assert st.sub_built && st.sub_kind == gh3.qb.SUB_AUDIO && st.sub == gh3.qb.MENU_OPTION_SUB
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 57u32
+    assert sub_focusable_count(st.sub_vm, "as_vmenu") == 4u32
+    let band = sub_by(st.sub_vm, "as_band")
+    let guitar = sub_by(st.sub_vm, "as_guitar")
+    let sfx = sub_by(st.sub_vm, "as_sfx")
+    let stereo = sub_by(st.sub_vm, "as_stereo")
+    assert snear(sub_abs_x(st.sub_vm, band.id), 550.0) && snear(sub_abs_y(st.sub_vm, band.id), 110.0)
+    assert snear(sub_abs_y(st.sub_vm, guitar.id), 233.0) && snear(sub_abs_y(st.sub_vm, sfx.id), 356.0) &&
+        snear(sub_abs_y(st.sub_vm, stereo.id), 459.0)
+    assert band.rgba == sub_half(230u32, 190u32, 70u32)
+    assert guitar.rgba == sub_half(150u32, 150u32, 150u32)
+    assert sub_by(st.sub_vm, "aom_knob_line_1").rgba == sub_half(230u32, 190u32, 70u32)
+    assert sub_by(st.sub_vm, "aom_knob_line_2").rgba == sub_half(150u32, 150u32, 150u32)
+    let band_text = sub_by(st.sub_vm, "band_volume_id")
+    assert sub_text_is(st.sub_vm, blob, band_text.id, "11")
+    assert band_text.rgba == sub_half(230u32, 190u32, 70u32)
+    assert gh3.qb.global_value(st.sub_vm, skey("audio_settings_editing")).a == skey("band")
+    assert sub_tag(st.sub_vm, "user_options", "band_volume") == 11.0
+    // User option tags came across from the main menu VM.
+    assert st.sub_vm.tag_count == st.vm.tag_count && st.sub_vm.tag_count >= 30u32
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built && st.vm.error == gh3.qb.OK
+
+    // VIDEO: 28 elements; two focusable rows on PAL; hilite bar follows the
+    // focused row's tags.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEO)
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 28u32
+    assert sub_focusable_count(st.sub_vm, "vs_vmenu") == 2u32
+    let vs_menu = sub_by(st.sub_vm, "vs_vmenu")
+    let row0 = gh3.qb.element_at(st.sub_vm, 0u32)
+    // find the two row ids by walking the vmenu children
+    let r0 = 0u32
+    let r1 = 0u32
+    for i in 0u32..gh3.qb.element_count(st.sub_vm) {
+        let e = gh3.qb.element_at(st.sub_vm, i)
+        if e.parent == vs_menu.id && e.kind == gh3.qb.KIND_TEXT {
+            if sub_text_is(st.sub_vm, blob, e.id, "Calibrate Lag") { r0 = e.id }
+            if sub_text_is(st.sub_vm, blob, e.id, "Widescreen") { r1 = e.id }
+        }
+    }
+    assert r0 != 0u32 && r1 != 0u32
+    assert snear(sub_abs_x(st.sub_vm, r0), 340.0) && snear(sub_abs_y(st.sub_vm, r0), 405.0)
+    assert snear(sub_abs_y(st.sub_vm, r1), 447.0)
+    assert gh3.qb.element(st.sub_vm, r0).rgba == sub_half(240u32, 235u32, 240u32)
+    assert gh3.qb.element(st.sub_vm, r1).rgba == sub_half(235u32, 120u32, 135u32)
+    let hilite = sub_by(st.sub_vm, "vom_hilite")
+    assert snear(sub_abs_x(st.sub_vm, hilite.id), 285.0) && snear(sub_abs_y(st.sub_vm, hilite.id), 407.0)
+    assert snear(hilite.dims_x, 272.8) && snear(hilite.dims_y, 40.0)
+    let _ = row0
+    gh3.qb.menu_exit_sub(mut st)
+
+    // CONTROLLER: 42 elements; the port makes Calibrate Whammy focusable
+    // (the keyboard/pad axis fallback), first row focused and highlighter
+    // at index 0.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CONTROLLER)
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 42u32
+    assert sub_focusable_count(st.sub_vm, "cs_vmenu") == 3u32
+    let p1 = sub_by(st.sub_vm, "lefty_flip_p1_se")
+    let p2 = sub_by(st.sub_vm, "lefty_flip_p2_se")
+    let whammy = sub_by(st.sub_vm, "cs_calibrate_whammy_menu_item")
+    assert snear(sub_abs_x(st.sub_vm, p1.id), 638.0) && snear(sub_abs_y(st.sub_vm, p1.id), 200.0)
+    assert snear(sub_abs_y(st.sub_vm, p2.id), 240.0) && snear(sub_abs_y(st.sub_vm, whammy.id), 280.0)
+    assert gh3.qb.focusable(st.sub_vm, whammy.id)
+    assert p1.rgba == sub_half(190u32, 185u32, 165u32)
+    assert p2.rgba == sub_half(60u32, 45u32, 30u32)
+    assert whammy.rgba == sub_half(60u32, 45u32, 30u32)
+    let hl = sub_by(st.sub_vm, "cs_highlighter")
+    assert snear(sub_abs_x(st.sub_vm, hl.id), 620.0) && snear(sub_abs_y(st.sub_vm, hl.id), 193.0)
+    gh3.qb.menu_exit_sub(mut st)
+
+    // DATA: 38 elements; three container rows, labels centred on x 630,
+    // ds_hilite morphed to save; the autosave label lock is on.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_DATA)
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 38u32
+    assert sub_focusable_count(st.sub_vm, "cds_vmenu") == 3u32
+    let save = sub_by(st.sub_vm, "ds_savegame")
+    let load = sub_by(st.sub_vm, "ds_loadgame")
+    let auto = sub_by(st.sub_vm, "ds_autosave")
+    assert snear(sub_abs_x(st.sub_vm, save.id), 630.0) && snear(sub_abs_y(st.sub_vm, save.id), 131.0)
+    assert snear(sub_abs_x(st.sub_vm, load.id), 632.0) && snear(sub_abs_y(st.sub_vm, load.id), 169.0)
+    assert snear(sub_abs_x(st.sub_vm, auto.id), 634.0) && snear(sub_abs_y(st.sub_vm, auto.id), 213.0)
+    assert save.rgba == sub_half(235u32, 240u32, 200u32)
+    assert load.rgba == sub_half(60u32, 60u32, 30u32)
+    assert auto.child_lock
+    let data_hl = sub_by(st.sub_vm, "ds_hilite")
+    assert snear(data_hl.target_x, 630.0) && snear(data_hl.target_y, 141.0) && data_hl.time == 0.05
+    // The focus handler's ds_hilite:domorph waits for the 50 ms morph.
+    assert gh3.qb.running(st.sub_vm) >= 1u32
+    sub_updates(mut st.sub_vm, blob, 8u32)
+    assert snear(sub_abs_x(st.sub_vm, skey("ds_hilite")), 630.0) && snear(sub_abs_y(st.sub_vm, skey("ds_hilite")), 141.0)
+    gh3.qb.menu_exit_sub(mut st)
+}
+
+test "audio settings: focus, lock, volume, stereo, unlock and tag persistence" {
+    let blob = provide { std.sys.Host } { sfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    sub_open(mut st, blob, art)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_AUDIO)
+    let focus_rgba = sub_half(230u32, 190u32, 70u32)
+    let unfocus_rgba = sub_half(150u32, 150u32, 150u32)
+
+    // Down moves BAND -> GUITAR through the script's focus handlers.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32 && st.sub_vm.error == gh3.qb.OK
+    assert sub_by(st.sub_vm, "as_band").rgba == unfocus_rgba
+    assert sub_by(st.sub_vm, "as_guitar").rgba == focus_rgba
+    assert sub_by(st.sub_vm, "aom_knob_line_2").rgba == focus_rgba
+    assert gh3.qb.global_value(st.sub_vm, skey("audio_settings_editing")).a == skey("guitar")
+    // The pointer move handler waits in its own thread.
+    assert gh3.qb.global_value(st.sub_vm, skey("as_pointer_index")).a == 1u32
+    sub_updates(mut st.sub_vm, blob, 20u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    // Up wraps/returns to BAND, and Up from BAND wraps to STEREO (index 3).
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBUP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 0u32
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBUP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 3u32
+    assert gh3.qb.global_value(st.sub_vm, skey("audio_settings_editing")).a == skey("stereo")
+    sub_updates(mut st.sub_vm, blob, 20u32)
+    // Down wraps STEREO -> BAND.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 0u32
+    sub_updates(mut st.sub_vm, blob, 20u32)
+
+    // Accept locks BAND: waits a game frame, then highlights, locks and
+    // leaves the row focused.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, skey("audio_settings_locked"))) == 0.0
+    sub_updates(mut st.sub_vm, blob, 2u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, skey("audio_settings_locked"))) == 1.0
+    assert gh3.qb.element_exists(st.sub_vm, skey("as_highlight_sprite"))
+    let hl = sub_by(st.sub_vm, "as_highlight_sprite")
+    assert snear(sub_abs_x(st.sub_vm, hl.id), 544.9) && snear(sub_abs_y(st.sub_vm, hl.id), 92.0)
+    assert snear(hl.dims_x, 112.2) && snear(hl.dims_y, 42.0)
+    assert sub_by(st.sub_vm, "as_band").rgba == focus_rgba
+
+    // Down while locked runs pad_down: band_volume 11 -> 10, label, knob,
+    // bus volume, menu music volume, sound event and ping thread.
+    let sound0 = st.sub_vm.sound_events
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_vm.error == gh3.qb.OK
+    assert sub_tag(st.sub_vm, "user_options", "band_volume") == 10.0
+    assert sub_text_is(st.sub_vm, blob, sub_by(st.sub_vm, "band_volume_id").id, "10")
+    let rot = sub_by(st.sub_vm, "aom_knob_line_1").rot_angle
+    assert snear(rot, 10.0f32 / 11.0f32 * 180.0f32)
+    assert snear(st.sub_vm.menu_music_volume, 10.0f32 / 11.0f32)
+    let found_bus = false
+    for i in 0u32..st.sub_vm.buss_count {
+        if st.sub_vm.buss_keys[i.to_u64()] == skey("User_Band") {
+            assert snear(st.sub_vm.buss_vol[i.to_u64()], -1.2)
+            found_bus = true
+        }
+    }
+    assert found_bus
+    assert st.sub_vm.sound_events > sound0 && st.sub_vm.last_sound == skey("ui_sfx_bandvol")
+    assert gh3.qb.element_exists(st.sub_vm, skey("aom_ping_0"))
+    assert gh3.qb.running(st.sub_vm) >= 1u32
+    // Sync carries the tag to the main menu VM straight away.
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert sub_tag(st.vm, "user_options", "band_volume") == 10.0
+    // Ping/pointer/belly threads finish after their waits.
+    sub_updates(mut st.sub_vm, blob, 140u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    // Up increases 10 -> 11 again and clamps 11 -> 11 with no ping.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBUP) == gh3.qb.SUB_STEP_NONE
+    assert sub_tag(st.sub_vm, "user_options", "band_volume") == 11.0
+    let events_at_max = st.sub_vm.sound_events
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBUP) == gh3.qb.SUB_STEP_NONE
+    assert sub_tag(st.sub_vm, "user_options", "band_volume") == 11.0
+    assert st.sub_vm.sound_events == events_at_max
+    sub_updates(mut st.sub_vm, blob, 140u32)
+
+    // Back while locked unlocks (pad_back -> menu_audio_settings_press_back)
+    // and stays on the audio screen.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBBACK) == gh3.qb.SUB_STEP_NONE
+    sub_updates(mut st.sub_vm, blob, 2u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, skey("audio_settings_locked"))) == 0.0
+    assert !gh3.qb.element_exists(st.sub_vm, skey("as_highlight_sprite"))
+    assert st.sub == gh3.qb.MENU_OPTION_SUB && sub_by(st.sub_vm, "as_band").rgba == focus_rgba
+    // Focus handlers still work after unlocking.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32
+    sub_updates(mut st.sub_vm, blob, 20u32)
+    assert sub_by(st.sub_vm, "as_guitar").rgba == focus_rgba
+    // Go to STEREO (index 3) and toggle stereo off and on.
+    for _ in 0u32..2u32 { assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE }
+    assert st.sub_focus == 3u32
+    assert sub_tag(st.sub_vm, "user_options", "PS2_Stereo_Sound") == 1.0
+    assert st.sub_vm.stereo_sound
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert sub_tag(st.sub_vm, "user_options", "PS2_Stereo_Sound") == 0.0
+    assert !st.sub_vm.stereo_sound
+    assert snear(sub_by(st.sub_vm, "aom_knob_line_4").rot_angle, 210.0)
+    assert sub_by(st.sub_vm, "mono_text_id").rgba == focus_rgba
+    assert st.sub_vm.last_sound == skey("ui_sfx_select")
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert sub_tag(st.sub_vm, "user_options", "PS2_Stereo_Sound") == 1.0
+    assert st.sub_vm.stereo_sound
+    assert snear(sub_by(st.sub_vm, "aom_knob_line_4").rot_angle, 150.0)
+
+    // Back unlocked exits the sub-screen; options stays built and tags stay.
+    assert sub_tag(st.sub_vm, "user_options", "lefty_flip_p1") == 0.0
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built && !st.sub_built
+    assert sub_tag(st.vm, "user_options", "PS2_Stereo_Sound") == 1.0
+    // Re-entering rebuilds from the main VM's tags.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_AUDIO)
+    assert gh3.qb.element_count(st.sub_vm) == 57u32
+    assert sub_tag(st.sub_vm, "user_options", "band_volume") == 11.0
+    assert st.sub_vm.error == gh3.qb.OK
+}
+
+test "video settings: focus, widescreen toggle and calibrate lag opens" {
+    let blob = provide { std.sys.Host } { sfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    sub_open(mut st, blob, art)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEO)
+    let focus_rgba = sub_half(240u32, 235u32, 240u32)
+    let unfocus_rgba = sub_half(235u32, 120u32, 135u32)
+
+    // Down focuses Widescreen and moves the bar via its tag.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32 && st.sub_vm.error == gh3.qb.OK
+    let hilite = sub_by(st.sub_vm, "vom_hilite")
+    assert snear(sub_abs_x(st.sub_vm, hilite.id), 285.0) && snear(sub_abs_y(st.sub_vm, hilite.id), 448.0)
+    assert snear(hilite.dims_x, 242.0) && snear(hilite.dims_y, 40.0)
+    // Row 0/1 colours swapped.
+    let r0 = gh3.qb.element(st.sub_vm, sub_focus_row_id(st.sub_vm, "vs_vmenu", 0u32))
+    let r1 = gh3.qb.element(st.sub_vm, sub_focus_row_id(st.sub_vm, "vs_vmenu", 1u32))
+    assert r0.rgba == unfocus_rgba && r1.rgba == focus_rgba
+
+    // Accept on Widescreen toggles the tag, check sprite and SetScreen state.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert sub_tag(st.sub_vm, "user_options", "ps2_widescreen") == 1.0
+    assert st.sub_vm.screen_widescreen
+    assert sub_by(st.sub_vm, "widescrn_check").texture == skey("options_video_on")
+    assert st.hint_item == 0u32
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert sub_tag(st.sub_vm, "user_options", "ps2_widescreen") == 0.0
+    assert !st.sub_vm.screen_widescreen
+    assert sub_by(st.sub_vm, "widescrn_check").texture == skey("options_video_off")
+
+    // Up to Calibrate Lag; accept opens the disc's lag calibration script.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBUP) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 0u32
+    assert snear(sub_abs_y(st.sub_vm, skey("vom_hilite")), 407.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK && st.sub_kind == gh3.qb.SUB_CALIB_LAG
+    assert gh3.qb.element_exists(st.sub_vm, skey("cl_vmenu"))
+    // Back from the calibration screen returns to VIDEO; Back again exits.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBBACK) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_kind == gh3.qb.SUB_VIDEO && gh3.qb.element_exists(st.sub_vm, skey("vs_vmenu"))
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert sub_tag(st.vm, "user_options", "ps2_widescreen") == 0.0
+}
+
+fn sub_focus_row_id(vm: gh3.qb.Vm, menu: str, index: u32) -> u32 {
+    let parent = skey(menu)
+    let seen = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent && gh3.qb.focusable(vm, e.id) {
+            if seen == index { return e.id }
+            seen += 1u32
+        }
+    }
+    0u32
+}
+
+test "controller settings: focus, lefty flip toggles and whammy row opens" {
+    let blob = provide { std.sys.Host } { sfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    sub_open(mut st, blob, art)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CONTROLLER)
+    let focus_rgba = sub_half(190u32, 185u32, 165u32)
+    let unfocus_rgba = sub_half(60u32, 45u32, 30u32)
+
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32 && st.sub_vm.error == gh3.qb.OK
+    assert sub_by(st.sub_vm, "lefty_flip_p1_se").rgba == unfocus_rgba
+    assert sub_by(st.sub_vm, "lefty_flip_p2_se").rgba == focus_rgba
+    let hl = sub_by(st.sub_vm, "cs_highlighter")
+    assert snear(sub_abs_x(st.sub_vm, hl.id), 621.0) && snear(sub_abs_y(st.sub_vm, hl.id), 232.0)
+    // Down from row 2 moves to the focusable Calibrate Whammy row (index 2),
+    // then down again wraps to row 0.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 2u32
+    assert sub_by(st.sub_vm, "lefty_flip_p2_se").rgba == unfocus_rgba
+    assert sub_by(st.sub_vm, "cs_calibrate_whammy_menu_item").rgba == focus_rgba
+    let hl2 = sub_by(st.sub_vm, "cs_highlighter")
+    assert snear(sub_abs_x(st.sub_vm, hl2.id), 622.0) && snear(sub_abs_y(st.sub_vm, hl2.id), 271.0)
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 0u32
+    assert sub_by(st.sub_vm, "lefty_flip_p1_se").rgba == focus_rgba
+    assert snear(sub_abs_x(st.sub_vm, skey("cs_highlighter")), 620.0)
+
+    // P1 lefty flip on and off.
+    let check = skey("options_controller_check")
+    let xmark = skey("options_controller_x")
+    assert sub_tag(st.sub_vm, "user_options", "lefty_flip_p1") == 0.0
+    assert sub_by(st.sub_vm, "cs_check_1").texture == xmark
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.sub_vm.error == gh3.qb.OK
+    assert sub_tag(st.sub_vm, "user_options", "lefty_flip_p1") == 1.0
+    assert sub_by(st.sub_vm, "cs_check_1").texture == check
+    assert gh3.qb.global_value(st.sub_vm, skey("pad_event_up_inversion")).kind == skey("true") ||
+        gh3.qb.number(gh3.qb.global_value(st.sub_vm, skey("pad_event_up_inversion"))) != 0.0 ||
+        gh3.qb.global_value(st.sub_vm, skey("pad_event_up_inversion")).a == skey("true")
+    assert st.sub_vm.last_sound == skey("CheckBox_Check_SFX")
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert sub_tag(st.sub_vm, "user_options", "lefty_flip_p1") == 0.0
+    assert sub_by(st.sub_vm, "cs_check_1").texture == xmark
+    assert st.sub_vm.last_sound == skey("Checkbox_SFX")
+
+    // P2 lefty flip on; P1 unchanged.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert sub_tag(st.sub_vm, "user_options", "lefty_flip_p2") == 1.0
+    assert sub_tag(st.sub_vm, "user_options", "lefty_flip_p1") == 0.0
+    assert sub_by(st.sub_vm, "cs_check_2").texture == check
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert sub_tag(st.sub_vm, "user_options", "lefty_flip_p2") == 0.0
+
+    // Back exits with options intact, tags carried to the main VM.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built && st.vm.error == gh3.qb.OK
+    assert sub_tag(st.vm, "user_options", "lefty_flip_p2") == 0.0
+}
+
+test "data settings: focus, autosave toggle, save/load hints and tags" {
+    let blob = provide { std.sys.Host } { sfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    sub_open(mut st, blob, art)
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_DATA)
+    let focus_rgba = sub_half(235u32, 240u32, 200u32)
+    let unfocus_rgba = sub_half(60u32, 60u32, 30u32)
+    // Initial focus's 50 ms highlight morph finishes.
+    sub_updates(mut st.sub_vm, blob, 10u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert snear(sub_abs_x(st.sub_vm, skey("ds_hilite")), 630.0) && snear(sub_abs_y(st.sub_vm, skey("ds_hilite")), 141.0)
+
+    // Down -> LOAD GAME moves focus/ds_hilite.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 1u32
+    sub_updates(mut st.sub_vm, blob, 10u32)
+    assert snear(sub_abs_x(st.sub_vm, skey("ds_hilite")), 630.0) && snear(sub_abs_y(st.sub_vm, skey("ds_hilite")), 180.0)
+    assert sub_by(st.sub_vm, "ds_savegame").rgba == unfocus_rgba
+    assert sub_by(st.sub_vm, "ds_loadgame").rgba == focus_rgba
+    // Accept on LOAD GAME is a hint.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.hint_item != 0u32 && st.hint_ms > 0.0
+    // Up to SAVE GAME, accept is a hint too.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBUP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    assert st.hint_item != 0u32
+
+    // Down twice to Autosave and toggle it off then on. The handler waits for
+    // two 75 ms alpha morphs before writing the tag.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBDOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.sub_focus == 2u32
+    sub_updates(mut st.sub_vm, blob, 10u32)
+    assert snear(sub_abs_y(st.sub_vm, skey("ds_hilite")), 225.0)
+    assert sub_tag(st.sub_vm, "user_options", "autosave") == 1.0
+    let tex = sub_by(st.sub_vm, "ds_autosave_tex")
+    assert tex.texture == skey("data_settings_checkmark")
+    let sound0 = st.sub_vm.sound_events
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    // The first toggle thread is waiting on the alpha morph; do not press
+    // again until it finishes.
+    sub_updates(mut st.sub_vm, blob, 30u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert sub_tag(st.sub_vm, "user_options", "autosave") == 0.0
+    assert sub_by(st.sub_vm, "ds_autosave_tex").texture == skey("data_settings_xmark")
+    assert snear(sub_by(st.sub_vm, "ds_autosave_tex").alpha, 1.0)
+    assert st.sub_vm.last_sound == skey("Generic_menu_back_SFX")
+    assert st.sub_vm.sound_events >= sound0 + 1u32
+
+    // Toggle back on.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT) == gh3.qb.SUB_STEP_ACCEPT
+    sub_updates(mut st.sub_vm, blob, 30u32)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert sub_tag(st.sub_vm, "user_options", "autosave") == 1.0
+    assert sub_by(st.sub_vm, "ds_autosave_tex").texture == skey("data_settings_checkmark")
+    assert st.sub_vm.last_sound == skey("ui_sfx_select")
+
+    // Back exits; tags reach the main VM.
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built
+    assert sub_tag(st.vm, "user_options", "autosave") == 1.0
+}
+
+test "options categories select their sub-screens or keep their hint" {
+    let blob = provide { std.sys.Host } { sfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    sub_open(mut st, blob, art)
+    sub_category(mut st, blob, art, 0u32, gh3.qb.SUB_AUDIO)
+    sub_category(mut st, blob, art, 1u32, gh3.qb.SUB_VIDEO)
+    sub_category(mut st, blob, art, 2u32, gh3.qb.SUB_CONTROLLER)
+    sub_category(mut st, blob, art, 3u32, gh3.qb.SUB_CHOOSE_BAND)
+    sub_category(mut st, blob, art, 4u32, gh3.qb.SUB_DATA)
+    sub_category(mut st, blob, art, 5u32, gh3.qb.SUB_VIDEOS)
+    sub_category(mut st, blob, art, 6u32, gh3.qb.SUB_STORE)
+    sub_category(mut st, blob, art, 7u32, gh3.qb.SUB_ROCKERS)
+    sub_category(mut st, blob, art, 8u32, gh3.qb.SUB_CHEATS)
+}
+
+fn sub_category(mut st: gh3.qb.MenuState, blob: [u8], art: [u8], index: u32, kind: u32) {
+    while st.option < index {
+        assert gh3.qb.menu_step_options(mut st, blob, SUBDOWN) == gh3.qb.OPT_NONE
+    }
+    assert st.option == index
+    assert gh3.qb.menu_step_options(mut st, blob, SUBACCEPT) == gh3.qb.OPT_ACCEPT
+    assert st.hint_item == 0u32
+    assert gh3.qb.option_sub_kind(st.option) == kind
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, kind)
+    assert st.sub == gh3.qb.MENU_OPTION_SUB && st.sub_built && st.sub_kind == kind
+    assert st.options_built && st.options_vm.error == gh3.qb.OK
+    assert gh3.qb.menu_step_sub(mut st, blob, SUBBACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.option == index
+    assert gh3.qb.element_exists(st.options_vm, skey("om_black_bg"))
+}
+
+test "sub-screens drawing: textures, fonts, rows and the untextured audio highlight" {
+    let blob = provide { std.sys.Host } { sfile("assets/qb.bin")? }
+    let art = sub_art_white()
+    let st = gh3.qb.MenuState {}
+    sub_open(mut st, blob, art)
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+
+    // AUDIO (and its locked highlight sprite, which has no texture and is
+    // drawn through white).
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_AUDIO)
+    let _ = gh3.qb.menu_step_sub(mut st, blob, SUBACCEPT)
+    sub_updates(mut st.sub_vm, blob, 2u32)
+    assert gh3.qb.element_exists(st.sub_vm, skey("as_highlight_sprite"))
+    gh3.draw.clear(mut fb, 0u32)
+    let a = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert a.no_font == 0u32 && a.no_texture == 0u32
+    assert a.texts == 14u32   // 3 volume rows + 3 numbers + STEREO/MONO + 3 helpers + 3 button glyphs
+    assert a.sprites >= 17u32
+    assert a.texts > 0u32 && a.sprites > 0u32
+    gh3.qb.menu_exit_sub(mut st)
+
+    // VIDEO
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEO)
+    gh3.draw.clear(mut fb, 0u32)
+    let v = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert v.no_font == 0u32 && v.no_texture == 0u32
+    assert v.texts == 9u32   // 2 rows + title + 3 helper labels + 3 button glyphs
+    gh3.qb.menu_exit_sub(mut st)
+
+    // CONTROLLER: all textures, including Tape_H_02, are in art.bin.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CONTROLLER)
+    gh3.draw.clear(mut fb, 0u32)
+    let c = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert c.no_font == 0u32 && c.no_texture == 0u32
+    assert c.texts >= 8u32 && c.sprites >= 10u32
+    gh3.qb.menu_exit_sub(mut st)
+
+    // DATA: four Tape_H_02 sprites (two tapes and their shadows), all textured.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_DATA)
+    gh3.draw.clear(mut fb, 0u32)
+    let d = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert d.no_font == 0u32 && d.no_texture == 0u32
+    assert d.texts >= 8u32 && d.sprites >= 5u32
+    gh3.qb.menu_exit_sub(mut st)
+}

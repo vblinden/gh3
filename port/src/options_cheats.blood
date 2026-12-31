@@ -1,0 +1,125 @@
+namespace gh3.qb
+
+// The CHEATS screen's Enter Cheat flow (cheats_zoomin_guitar,
+// cheats_watch_buttons, unlock_cheat) and the cheat state the gameplay reads.
+// docs/OPTIONS.md and docs/GAMEPLAY.md describe the codes, effects and gaps.
+
+/// The values of the seven cheats and the tuning globals their scripts change.
+@repr(C) @derive(Copy)
+pub struct CheatState {
+    pub no_fail: bool = false,
+    pub easy_expert: bool = false,
+    pub precision: bool = false,
+    /// 0 off, 1..5 the Hyperspeed levels (guitar_difficulty.qb.q).
+    pub hyperspeed: u32 = 0u32,
+    pub air_guitar: bool = false,
+    pub performance: bool = false,
+    pub large_gems: bool = false,
+    /// check_time_early / check_time_late in ms (0.116 s / 0.1 s original).
+    pub early_ms: f32 = 116.0f32,
+    pub late_ms: f32 = 100.0f32,
+    /// gem_start_scale1 and the derived width offset (gem_end = start * (1 + offset)).
+    pub gem_start: f32 = 0.5f32,
+    pub width_offset: f32 = 2.2f32,
+    /// whammy_top_width1 (half width in 1280 units) and whammy_width_offset1.
+    pub whammy_top: f32 = 10.0f32,
+    pub whammy_offset: f32 = 1.8f32,
+}
+
+/// The Hyperspeed scroll factor from guitar_difficulty.qb.q (difficulty_setup).
+pub fn hyperspeed_factor(level: u32) -> f32 {
+    if level == 1u32 { 0.88f32 }
+    else if level == 2u32 { 0.83f32 }
+    else if level == 3u32 { 0.78f32 }
+    else if level == 4u32 { 0.73f32 }
+    else if level == 5u32 { 0.68f32 }
+    else { 1.0f32 }
+}
+
+fn cheat_num(vm: Vm, name: str, fallback: f32) -> f32 {
+    let v = global_value(vm, qbkey(name))
+    if v.kind == INT || v.kind == FLOAT { number(v) } else { fallback }
+}
+
+/// Read the cheat globals of a VM. Unlocked OFF is 2, ON is 1, locked is -1;
+/// Hyperspeed is 0 (off) or 1..5. The tuning globals hold the values the
+/// toggle_cheat / unlock_cheat scripts computed (seconds for the hit windows,
+/// scales for Large Gems).
+pub fn cheat_state(vm: Vm) -> CheatState {
+    let c = CheatState {}
+    c.no_fail = cheat_num(vm, "cheat_nofail", -1.0f32) == 1.0f32
+    c.easy_expert = cheat_num(vm, "cheat_easyexpert", -1.0f32) == 1.0f32
+    c.precision = cheat_num(vm, "Cheat_PrecisionMode", -1.0f32) == 1.0f32
+    c.air_guitar = cheat_num(vm, "Cheat_AirGuitar", -1.0f32) == 1.0f32
+    c.performance = cheat_num(vm, "cheat_performancemode", -1.0f32) == 1.0f32
+    c.large_gems = cheat_num(vm, "Cheat_LargeGems", -1.0f32) == 1.0f32
+    let h = cheat_num(vm, "Cheat_Hyperspeed", 0.0f32)
+    if h >= 1.0f32 && h <= 5.0f32 { c.hyperspeed = h.to_u32() } else { c.hyperspeed = 0u32 }
+    let early = cheat_num(vm, "check_time_early", 0.116f32)
+    let late = cheat_num(vm, "check_time_late", 0.1f32)
+    if early > 0.0f32 { c.early_ms = early * 1000.0f32 }
+    if late > 0.0f32 { c.late_ms = late * 1000.0f32 }
+    let gs = cheat_num(vm, "gem_start_scale1", 0.5f32)
+    if gs > 0.0f32 { c.gem_start = gs }
+    let wt = cheat_num(vm, "whammy_top_width1", 10.0f32)
+    if wt > 0.0f32 { c.whammy_top = wt }
+    c
+}
+
+/// user_options.lag_calibration in ms (the tag calibrate_lag_finish_up_calibration
+/// and the manual adjust store). Kept here next to the cheat user options.
+pub fn user_lag_calibration(vm: Vm) -> f32 {
+    let v = global_tag(vm, qbkey("user_options"), qbkey("lag_calibration"))
+    if v.kind == INT || v.kind == FLOAT { number(v) } else { 0.0f32 }
+}
+
+/// Enter Cheat on the CHEATS row: enter_new_cheat sets entering_cheat = 1,
+/// the flow manager destroys cheats_fs (destroy_cheats_menu keeps the
+/// container because entering_cheat is 1) and creates cheats_zoomin_guitar.
+pub fn cheats_enter_zoom(mut s: MenuState, blob: [u8]) -> bool {
+    if s.sub_vm.error != OK || s.sub_kind != SUB_CHEATS { return false }
+    spawn(mut s.sub_vm, blob, qbkey("enter_new_cheat"))
+    if s.sub_vm.error != OK { return false }
+    spawn(mut s.sub_vm, blob, qbkey("destroy_cheats_menu"))
+    if s.sub_vm.error != OK { return false }
+    spawn(mut s.sub_vm, blob, qbkey("cheats_zoomin_guitar"))
+    if s.sub_vm.error != OK { return false }
+    s.hint_item = 0u32
+    s.hint_ms = 0.0f32
+    true
+}
+
+pub fn cheats_zoom_active(vm: Vm) -> bool {
+    element_exists(vm, qbkey("vmenu_new_cheat"))
+}
+
+/// One input edge while the guitar is zoomed in (options_enter_new_cheat_fs).
+/// Strums go to the menu's pad_up/pad_down handler create_cheat_guitar_strum;
+/// START finishes (new_cheat_finished), which runs cheats_zoomout_guitar and
+/// rebuilds the CHEATS screen with the newly unlocked rows.
+pub fn cheats_step_zoom(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if s.sub_vm.error != OK || !cheats_zoom_active(s.sub_vm) { return SUB_STEP_NONE }
+    if (press & (1u32 << 8u32)) != 0u32 {
+        spawn(mut s.sub_vm, blob, qbkey("cheats_zoomout_guitar"))
+        if s.sub_vm.error != OK { return SUB_STEP_NONE }
+        // the flow manager's next state options_cheats_fs creates the menu again
+        spawn(mut s.sub_vm, blob, qbkey("create_cheats_menu"))
+        if s.sub_vm.error != OK { return SUB_STEP_NONE }
+        let menu = qbkey("cheats_vmenu")
+        layout_menu(mut s.sub_vm, menu)
+        menu_launch_event(mut s.sub_vm, blob, "focus", menu)
+        s.sub_focus = 0u32
+        copy_tag_store(mut s.vm, s.sub_vm)
+        sync_cheat_globals(mut s.vm, s.sub_vm)
+        s.cheats = cheat_state(s.vm)
+        return if s.sub_vm.error == OK { SUB_STEP_MOVE } else { SUB_STEP_NONE }
+    }
+    let target = qbkey("vmenu_new_cheat")
+    if !element_exists(s.sub_vm, target) { return SUB_STEP_NONE }
+    let d = (press & (1u32 << 5u32)) != 0u32
+    let u = (press & (1u32 << 6u32)) != 0u32
+    if d { menu_launch_event(mut s.sub_vm, blob, "pad_down", target) }
+    if u { menu_launch_event(mut s.sub_vm, blob, "pad_up", target) }
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    if d || u { SUB_STEP_ACCEPT } else { SUB_STEP_NONE }
+}

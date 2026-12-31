@@ -1,0 +1,1425 @@
+namespace gh3.stage_draw
+
+// The venue behind the highway: which camera, then every visible leaf of
+// stage.bin through gh3.raster. What is taken from the original and what is a
+// guess: docs/STAGEDRAW.md.
+
+/// Room for the vertices of the largest leaf (2736 in the packed venues).
+pub const MAX_LEAF_VERTICES: u32 = 4096
+pub const NEAR: f32 = 0.1
+/// Colour where no leaf covers the screen.
+pub const CLEAR: u32 = 0xff000000
+/// Added to every leaf's flags.
+const EXTRA: u32 = 16384 // gh3.raster.AFFINE_COLOUR, as the GS shades
+/// The original picks a time between these and cuts on the next downbeat.
+const CUT_MIN_MS: i32 = 3000
+const CUT_MAX_MS: i32 = 8000
+const NO_CAMERA: u32 = 0xffffffff
+
+/// The venue of a song when no venue was selected: the venue of its career
+/// tier, else the first one. `view_at` falls back to this when `level` is not
+/// a selected packed venue.
+pub fn venue_of(song: u32) -> u32 {
+    for t in 0u32..gh3.songs.TIER_COUNT {
+        for k in 0u32..gh3.songs.tier_song_count(t) {
+            if gh3.songs.tier_song(t, k) == song { return t }
+        }
+    }
+    gh3.stage_meta.PARTY
+}
+
+// --- which camera ---------------------------------------------------------
+
+/// A camera list, and the type it must have (0: any).
+@derive(Copy)
+struct Pick {
+    found: bool,
+    group: u32,
+    kind: u32,
+}
+
+/// CameraCuts_NoteMapping in guitar_cameras.q, for the lists stage.bin has.
+fn mapping(note: i32) -> Pick {
+    let m = gh3.stage_meta.CAMERAS
+    let group = if note == 79 { m }
+        else if note == 80 { gh3.stage_meta.CAMERAS_INTRO }
+        else if note == 81 || note == 90 { gh3.stage_meta.CAMERAS_SOLO }
+        else if note == 82 || note == 110 { gh3.stage_meta.CAMERAS_DOLLY }
+        else if note >= 84 && note <= 87 { m }
+        else if note == 88 { gh3.stage_meta.CAMERAS_SINGER }
+        else if note == 89 { gh3.stage_meta.CAMERAS_DRUMMER }
+        else if (note >= 91 && note <= 94) || note == 103 { gh3.stage_meta.CAMERAS_ORBIT }
+        else if note == 95 { gh3.stage_meta.CAMERAS_GUITAR_CLOSEUP }
+        else if note == 96 { gh3.stage_meta.CAMERAS_STARPOWER }
+        else if note == 97 { gh3.stage_meta.CAMERAS_BASSIST }
+        else if note == 98 { gh3.stage_meta.CAMERAS_WALK }
+        else if note == 99 { gh3.stage_meta.CAMERAS_VERT_GUITARIST }
+        else if note == 100 { gh3.stage_meta.CAMERAS_VERT_DRUMMER }
+        else if note == 101 { gh3.stage_meta.CAMERAS_VERT_STAGEFRONT }
+        else if note == 102 { gh3.stage_meta.CAMERAS_VERT_STAGEREAR }
+        else if note == 104 { gh3.stage_meta.CAMERAS_SINGER_CLOSEUP }
+        else if note >= 105 && note <= 109 { gh3.stage_meta.CAMERAS_SPECIAL }
+        else if note == 111 { gh3.stage_meta.CAMERAS_ZOOM_SLOW }
+        else if note == 112 { gh3.stage_meta.CAMERAS_ZOOM_FAST }
+        else if note == 113 { gh3.stage_meta.CAMERAS_ZOOM_OUT }
+        else if note == 114 { gh3.stage_meta.CAMERAS_PAN }
+        else if note == 117 { gh3.stage_meta.CAMERAS_STAGEDIVE }
+        else { return Pick { found: false, group: 0, kind: 0 } }
+    // Notes 84..87 are the types closeup, mid, longshot and stage, in order.
+    // 81 and 90 choose the solo list's normal-guitar camera (demonik is unused).
+    let kind = if note >= 84 && note <= 87 { (note - 83).to_u32() }
+        else if note == 81 || note == 90 { gh3.stage.TYPE_NORMAL }
+        else { 0u32 }
+    Pick { found: true, group: group, kind: kind }
+}
+
+/// Cameras we can place without a band: every key is in world coordinates.
+fn usable(d: [u8], v: u32, i: u32) -> bool {
+    let c = gh3.stage.camera(d, v, i)
+    if !c.found || c.key_count == 0u32 { return false }
+    for k in 0u32..c.key_count {
+        if gh3.stage.camera_key(d, v, i, k).lockto != gh3.stage.TARGET_WORLD { return false }
+    }
+    true
+}
+
+fn scramble(a: u32, b: u32) -> u32 {
+    let x = a ^ b.wrapping_mul(0x9e3779b9u32).wrapping_add(0x7f4a7c15u32)
+    x = (x ^ (x >> 16u32)).wrapping_mul(0x45d9f3bu32)
+    x = (x ^ (x >> 16u32)).wrapping_mul(0x45d9f3bu32)
+    x ^ (x >> 16u32)
+}
+
+/// A camera of the list that matches, chosen by `seed`; NO_CAMERA if none.
+/// `skip` is a type to avoid (the original avoids the last shot's type).
+fn choose(d: [u8], v: u32, pick: Pick, skip: u32, seed: u32) -> u32 {
+    let g = gh3.stage.group(d, v, pick.group)
+    if !g.found { return NO_CAMERA }
+    let strict = skip != 0u32 && pick.kind == 0u32
+    for attempt in 0u32..2u32 {
+        let count = 0u32
+        for i in g.first..g.first + g.count {
+            if !usable(d, v, i) { continue }
+            let kind = gh3.stage.camera(d, v, i).kind
+            if pick.kind != 0u32 && kind != pick.kind { continue }
+            if strict && attempt == 0u32 && kind == skip { continue }
+            count += 1u32
+        }
+        if count == 0u32 { continue }
+        let want = seed % count
+        for i in g.first..g.first + g.count {
+            if !usable(d, v, i) { continue }
+            let kind = gh3.stage.camera(d, v, i).kind
+            if pick.kind != 0u32 && kind != pick.kind { continue }
+            if strict && attempt == 0u32 && kind == skip { continue }
+            if want == 0u32 { return i }
+            want -= 1u32
+        }
+    }
+    NO_CAMERA
+}
+
+/// The shot on screen: which camera, and when it started and ends.
+@derive(Copy)
+pub struct Shot {
+    pub camera: u32,
+    pub start: i32,
+    pub end: i32,
+}
+
+/// The first downbeat after `from`, or `from` once the beats run out.
+fn downbeat(d: [u8], si: u32, mut next: u32, from: i32) -> i32 {
+    let count = gh3.stage.song(d, si).beats_count
+    while next < count {
+        let at = gh3.stage.beat(d, si, next)
+        next += 1u32
+        if at > from { return at }
+    }
+    from
+}
+
+/// The shot at `ms`: the song's camera notes, and cuts on downbeats between
+/// them. The same song and time always give the same shot.
+pub fn shot(d: [u8], v: u32, song_key: u32, ms: i32) -> Shot {
+    let si = gh3.stage.find_song(d, song_key)
+    let notes = gh3.stage.song(d, si).notes_count
+    let pick = Pick { found: true, group: gh3.stage_meta.CAMERAS, kind: 0 }
+    let out = Shot { camera: NO_CAMERA, start: 0, end: 0 }
+    let start: i32 = 0
+    let serial = 0u32
+    let kind = 0u32
+    let note = 0u32
+    let beat = 0u32
+    loop {
+        let seed = scramble(song_key, serial)
+        let camera = choose(d, v, pick, kind, seed)
+        // Nothing usable in that list: take an ordinary camera.
+        if camera == NO_CAMERA {
+            camera = choose(d, v, Pick { found: true, group: gh3.stage_meta.CAMERAS, kind: 0 }, kind, seed)
+        }
+        let spread = (scramble(seed, 1) % (CUT_MAX_MS - CUT_MIN_MS + 1).to_u32()).to_i32()
+        let end = downbeat(d, si, mut beat, start + CUT_MIN_MS + spread)
+        if end <= start { end = start + CUT_MAX_MS }
+        // A camera note cuts earlier.
+        let next = Pick { found: false, group: 0, kind: 0 }
+        while note < notes {
+            let n = gh3.stage.note(d, si, note)
+            if n.time >= end { break }
+            note += 1u32
+            let m = mapping(n.note)
+            // A note at `start` (including song time 0) cuts at once; the
+            // first cut then has no length and the next pick starts here.
+            if m.found && n.time >= start {
+                next = m
+                end = n.time
+                break
+            }
+            if m.found { pick = m }
+        }
+        out = Shot { camera: camera, start: start, end: end }
+        if ms < end || camera == NO_CAMERA { break }
+        if camera != NO_CAMERA { kind = gh3.stage.camera(d, v, camera).kind }
+        if next.found { pick = next }
+        start = end
+        serial += 1u32
+    }
+    out
+}
+
+/// Where the camera is: position, rotation and horizontal angle in degrees.
+@derive(Copy)
+pub struct Pose {
+    pub pos: [f32; 3],
+    pub quat: [f32; 4],
+    pub fov: f32,
+}
+
+fn lerp(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+// Bone heights above the band waypoint, from the neutral skeletons in
+// expanded/skeletons (guitarist, bassist, singers and drummer: chest 1.22 to
+// 1.47, head 1.47 to 1.70, guitar body 0.42). A guess: the band is not posed
+// or placed yet, so the look-at point cannot follow the animation.
+const CHEST_HEIGHT: f32 = 1.28
+const HEAD_HEIGHT: f32 = 1.62
+const BODY_HEIGHT: f32 = 0.45
+
+/// Waypoint index of a look-at target, or NO_CAMERA for world/unknown.
+fn target_waypoint(target: u32) -> u32 {
+    if target == gh3.stage.TARGET_GUITARIST { gh3.stage_meta.GUITARIST_START }
+    else if target == gh3.stage.TARGET_BASSIST { gh3.stage_meta.BASSIST_START }
+    else if target == gh3.stage.TARGET_VOCALIST { gh3.stage_meta.VOCALIST_START }
+    else if target == gh3.stage.TARGET_DRUMMER { gh3.stage_meta.DRUMMER_START }
+    else { NO_CAMERA }
+}
+
+fn bone_height(bone: u32) -> f32 {
+    if bone == gh3.stage.BONE_HEAD { HEAD_HEIGHT }
+    else if bone == gh3.stage.BONE_GUITAR_BODY { BODY_HEIGHT }
+    else { CHEST_HEIGHT }
+}
+
+/// A rotation whose rotated +z points along `f` with +y as close to world up
+/// as possible, in the quaternion form gh3.raster's view expects.
+fn aim_quat(pos: [f32; 3], target: [f32; 3]) -> [f32; 4] {
+    let dx = target[0u64] - pos[0u64]
+    let dy = target[1u64] - pos[1u64]
+    let dz = target[2u64] - pos[2u64]
+    let n = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if n < 0.00001 { return [0.0, 0.0, 0.0, 1.0] }
+    let fx = dx / n
+    let fy = dy / n
+    let fz = dz / n
+    // right = forward x up, up = right x forward (see view_matrix).
+    let rx = -fz
+    let ry = 0.0
+    let rz = fx
+    let rn = std.f32.sqrt(rx * rx + rz * rz)
+    if rn < 0.00001 {
+        rx = 1.0
+        rz = 0.0
+    } else {
+        rx = rx / rn
+        rz = rz / rn
+    }
+    let ux = ry * fz - rz * fy
+    let uy = rz * fx - rx * fz
+    let uz = rx * fy - ry * fx
+    // Columns are camera x = -right, y = up, z = forward.
+    let m00 = -rx
+    let m01 = ux
+    let m02 = fx
+    let m10 = -ry
+    let m11 = uy
+    let m12 = fy
+    let m20 = -rz
+    let m21 = uz
+    let m22 = fz
+    let tr = m00 + m11 + m22
+    if tr > 0.0 {
+        let s = std.f32.sqrt(tr + 1.0) * 2.0
+        [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+    } else if m11 > m22 {
+        let s = std.f32.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
+    } else {
+        let s = std.f32.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
+    }
+}
+
+/// A key's orientation: aimed at its look-at target when it has one, else its
+/// stored quaternion.
+fn key_quat(d: [u8], v: u32, k: gh3.stage.CameraKey) -> [f32; 4] {
+    if (k.flags & gh3.stage.KEY_LOOKAT) != 0u32 {
+        let w = target_waypoint(k.lookat)
+        if w != NO_CAMERA {
+            let wp = gh3.stage.waypoint(d, v, w)
+            if wp.found {
+                let target: [f32; 3] = [wp.x, wp.y + bone_height(k.lookatbone), wp.z]
+                let pos: [f32; 3] = [k.pos_x, k.pos_y, k.pos_z]
+                return aim_quat(pos, target)
+            }
+        }
+    }
+    [k.quat_x, k.quat_y, k.quat_z, k.quat_w]
+}
+
+/// The pose `k` (0..1) of the way through a camera's keys.
+pub fn pose(d: [u8], v: u32, camera: u32, k: f32) -> Pose {
+    let count = gh3.stage.camera(d, v, camera).key_count
+    let at = std.f32.clamp(k, 0.0, 1.0) * (if count > 1u32 { (count - 1u32).to_f32() } else { 0.0 })
+    let first = at.to_u32()
+    let second = if first + 1u32 < count { first + 1u32 } else { first }
+    let f = at - first.to_f32()
+    let a = gh3.stage.camera_key(d, v, camera, first)
+    let b = gh3.stage.camera_key(d, v, camera, second)
+    let qa = key_quat(d, v, a)
+    let qb = key_quat(d, v, b)
+    // The shorter way round between the two rotations.
+    let sign: f32 = if qa[0u64] * qb[0u64] + qa[1u64] * qb[1u64] + qa[2u64] * qb[2u64] + qa[3u64] * qb[3u64] < 0.0 { -1.0 } else { 1.0 }
+    let x = lerp(qa[0u64], qb[0u64] * sign, f)
+    let y = lerp(qa[1u64], qb[1u64] * sign, f)
+    let z = lerp(qa[2u64], qb[2u64] * sign, f)
+    let w = lerp(qa[3u64], qb[3u64] * sign, f)
+    let n = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    let s = if n > 0.0 { 1.0 / n } else { 0.0 }
+    Pose {
+        pos: [lerp(a.pos_x, b.pos_x, f), lerp(a.pos_y, b.pos_y, f), lerp(a.pos_z, b.pos_z, f)],
+        quat: [x * s, y * s, z * s, w * s],
+        fov: lerp(a.fov, b.fov, f),
+    }
+}
+
+/// World to view space. The camera looks along its rotated +z, with +y up,
+/// so its right is its rotated -x.
+pub fn view_matrix(p: Pose) -> gh3.raster.Mat4 {
+    let x = p.quat[0u64]
+    let y = p.quat[1u64]
+    let z = p.quat[2u64]
+    let w = p.quat[3u64]
+    let right: [f32; 3] = [-(1.0 - 2.0 * (y * y + z * z)), -2.0 * (x * y + z * w), -2.0 * (x * z - y * w)]
+    let up: [f32; 3] = [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)]
+    let back: [f32; 3] = [-2.0 * (x * z + y * w), -2.0 * (y * z - x * w), -(1.0 - 2.0 * (x * x + y * y))]
+    let m = gh3.raster.identity()
+    for i in 0u64..3u64 {
+        m.m[i] = right[i]
+        m.m[4u64 + i] = up[i]
+        m.m[8u64 + i] = back[i]
+    }
+    m.m[3u64] = -(right[0u64] * p.pos[0u64] + right[1u64] * p.pos[1u64] + right[2u64] * p.pos[2u64])
+    m.m[7u64] = -(up[0u64] * p.pos[0u64] + up[1u64] * p.pos[1u64] + up[2u64] * p.pos[2u64])
+    m.m[11u64] = -(back[0u64] * p.pos[0u64] + back[1u64] * p.pos[1u64] + back[2u64] * p.pos[2u64])
+    m
+}
+
+// --- drawing --------------------------------------------------------------
+
+fn word(d: [u8], o: u64) -> u32 { std.bytes.load_u32_le(d, o) }
+
+fn float(d: [u8], o: u64) -> f32 { std.f32.from_bits(word(d, o)) }
+
+fn vertex(d: [u8], o: u64) -> gh3.raster.Vertex {
+    gh3.raster.Vertex {
+        x: float(d, o), y: float(d, o + 4u64), z: float(d, o + 8u64),
+        u: float(d, o + 12u64), v: float(d, o + 16u64), rgba: word(d, o + 20u64),
+    }
+}
+
+/// The leaf's texture; untextured if it has none or its data is cut short.
+fn texture_of(d: [u8], v: u32, i: u32) -> gh3.raster.Texture {
+    let t = gh3.stage.texture(d, v, i)
+    if !t.found || t.width == 0u32 || t.height == 0u32 { return gh3.raster.untextured() }
+    let texels = t.width.to_u64() * t.height.to_u64()
+    let at = t.pixels_at.to_u64()
+    if gh3.stage.texture_direct(t) {
+        if at + texels * 4u64 > d.len() { return gh3.raster.untextured() }
+        return gh3.raster.texture_rgba(t.width, t.height, at)
+    }
+    let palette = t.palette_at.to_u64()
+    if at + texels > d.len() || palette + 1024u64 > d.len() { return gh3.raster.untextured() }
+    gh3.raster.texture_indexed(t.width, t.height, at, palette)
+}
+
+/// Projection for a venue camera into the 16:9 image: the stored angle frames
+/// a 4:3 picture; a wider one keeps its height.
+pub fn projection(p: Pose, aspect: f32) -> gh3.raster.Mat4 {
+    let ty = std.f32.tan(p.fov * 0.5 * std.f32.PI / 180.0) * 0.75
+    gh3.raster.perspective(std.f32.atan(ty) * 2.0, aspect, NEAR)
+}
+
+/// Clears colour and depth before the venue passes.
+pub fn begin(mut fb: [u32], mut z: [f32]) {
+    gh3.raster.clear(mut fb, CLEAR)
+    gh3.raster.clear_depth(mut z)
+}
+
+/// Draws the venue's leaves for one pass: opaque (false) or blended (true).
+/// The caller clears first with `begin`; drawing the band between the two
+/// passes lets opaque band pixels hide blended leaves behind them and lets
+/// blended leaves in front blend over the band.
+pub fn draw_pass(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex], d: [u8], v: u32, p: Pose, blended_pass: bool) -> u32 {
+    draw_pass_skip(mut fb, mut z, mut scratch, d, v, p, blended_pass, 0u32)
+}
+
+/// Like draw_pass, leaving out the leaf whose node name QbKey is `skip_name`
+/// (0 skips none). The store kills the Z_SoundCheck_G_RMM_Kill_me mannequin in
+/// the character, outfit and style menus.
+pub fn draw_pass_skip(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex], d: [u8], v: u32, p: Pose, blended_pass: bool, skip_name: u32) -> u32 {
+    let venue = gh3.stage.venue(d, v)
+    if !venue.found { return 0 }
+    let target = gh3.raster.target(gh3.draw.W, gh3.draw.H)
+    target.near = NEAR
+    let ty = std.f32.tan(p.fov * 0.5 * std.f32.PI / 180.0) * 0.75
+    let aspect = gh3.draw.W.to_f32() / gh3.draw.H.to_f32()
+    let tx = ty * aspect
+    let view = view_matrix(p)
+    let proj = projection(p, aspect)
+    let both = gh3.raster.mul(proj, view)
+    let drawn = 0u32
+    for i in 0u32..venue.leaf_count {
+        let leaf = gh3.stage.leaf(d, v, i)
+        if !leaf.found || (leaf.flags & gh3.stage.DYNAMIC) != 0u32 { continue }
+        if skip_name != 0u32 && leaf.name == skip_name { continue }
+        let blended = (leaf.flags & gh3.stage.BLEND_MASK) != 0u32
+        if blended != blended_pass { continue }
+        if leaf.vertex_count > scratch.len().to_u32() { continue }
+        if leaf.vertex_start + leaf.vertex_count > venue.vertex_count { continue }
+        if leaf.triangle_start + leaf.triangle_count > venue.triangle_count { continue }
+        // Skip leaves whose sphere is outside the view.
+        let cx = view.m[0u64] * leaf.sphere_x + view.m[1u64] * leaf.sphere_y + view.m[2u64] * leaf.sphere_z + view.m[3u64]
+        let cy = view.m[4u64] * leaf.sphere_x + view.m[5u64] * leaf.sphere_y + view.m[6u64] * leaf.sphere_z + view.m[7u64]
+        let depth = -(view.m[8u64] * leaf.sphere_x + view.m[9u64] * leaf.sphere_y + view.m[10u64] * leaf.sphere_z + view.m[11u64])
+        let r = leaf.sphere_r
+        if depth + r < NEAR { continue }
+        if std.f32.abs(cx) - tx * depth > r * std.f32.sqrt(1.0 + tx * tx) { continue }
+        if std.f32.abs(cy) - ty * depth > r * std.f32.sqrt(1.0 + ty * ty) { continue }
+
+        let state = gh3.raster.leaf_state(leaf.flags, leaf.ref)
+        state.flags = state.flags | EXTRA
+        // Blended surfaces leave the depth buffer alone (a guess).
+        if (leaf.flags & gh3.stage.BLEND_MASK) != 0u32 { state.flags = state.flags | gh3.raster.NO_ZWRITE }
+        let texture = if leaf.texture == gh3.stage.NONE { gh3.raster.untextured() } else { texture_of(d, v, leaf.texture) }
+        let verts = venue.vertices_at.to_u64() + leaf.vertex_start.to_u64() * gh3.stage.VERTEX_SIZE
+        let tris = venue.triangles_at.to_u64() + leaf.triangle_start.to_u64() * gh3.stage.TRIANGLE_SIZE
+        drawn += 1u32
+        if (leaf.flags & gh3.stage.BILLBOARD) != 0u32 {
+            if leaf.vertex_count != 4u32 { continue }
+            let a = vertex(d, verts)
+            let corners: [gh3.raster.Vertex; 4] = [a; 4]
+            for k in 1u64..4u64 { corners[k] = vertex(d, verts + k * gh3.stage.VERTEX_SIZE) }
+            let _ = gh3.raster.billboard(target, mut fb, mut z, state, texture, d, view, proj,
+                [leaf.sphere_x, leaf.sphere_y, leaf.sphere_z], corners)
+            continue
+        }
+        for k in 0u64..leaf.vertex_count.to_u64() {
+            scratch[k] = gh3.raster.transform(both, vertex(d, verts + k * gh3.stage.VERTEX_SIZE))
+        }
+        let count = leaf.vertex_count
+        for k in 0u64..leaf.triangle_count.to_u64() {
+            let at = tris + k * gh3.stage.TRIANGLE_SIZE
+            let pair = word(d, at)
+            let a = pair & 0xffffu32
+            let b = pair >> 16u32
+            let c = word(d, at + 4u64) & 0xffffu32
+            if a >= count || b >= count || c >= count { continue }
+            let _ = gh3.raster.triangle(target, mut fb, mut z, state, texture, d,
+                scratch[a.to_u64()], scratch[b.to_u64()], scratch[c.to_u64()])
+        }
+    }
+    drawn
+}
+
+/// Draw venue `v` as seen from `p` into a 16:9 image. Leaves that no script
+/// has created at the start of a song are left out. Returns the leaves drawn.
+pub fn draw(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex], d: [u8], v: u32, p: Pose) -> u32 {
+    let venue = gh3.stage.venue(d, v)
+    if !venue.found { return 0 }
+    begin(mut fb, mut z)
+    // Opaque leaves first, so their depth is in place before blending; the
+    // blended leaves still draw in file order (not sorted).
+    draw_pass(mut fb, mut z, mut scratch, d, v, p, false) + draw_pass(mut fb, mut z, mut scratch, d, v, p, true)
+}
+
+/// The chosen venue and camera pose for one frame.
+@derive(Copy)
+pub struct View {
+    pub found: bool,
+    pub venue: u32,
+    pub pose: Pose,
+}
+
+/// The venue and camera at song time `ms`. `level` is the selected
+/// `$current_level` key (`load_z_*`); when it is not a packed venue the
+/// song's career-tier venue (`venue_of`) is used. Found is false when
+/// stage.bin is missing or has no camera for it.
+pub fn view_at(d: [u8], song: u32, level: u32, song_key: u32, ms: i32) -> View {
+    let none = View { found: false, venue: 0u32, pose: Pose {
+        pos: [0.0, 0.0, -1.0], quat: [0.0, 0.0, 0.0, 1.0], fov: 54.0,
+    } }
+    if !gh3.stage.valid(d) { return none }
+    let count = gh3.stage.venue_count(d)
+    let v = gh3.venue.venue_of_level(level)
+    let v = if v == gh3.venue.NOT_VENUE || v >= count { venue_of(song) } else { v }
+    if v >= count { return none }
+    let s = shot(d, v, song_key, ms)
+    if s.camera == NO_CAMERA { return none }
+    let k = if s.end > s.start { (ms - s.start).to_f32() / (s.end - s.start).to_f32() } else { 0.0 }
+    View { found: true, venue: v, pose: pose(d, v, s.camera, k) }
+}
+
+/// The venue and camera at song time `ms`, over the whole frame. False, with
+/// the frame untouched, if stage.bin is missing or has no camera for it.
+pub fn render(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex], d: [u8], song: u32, level: u32, song_key: u32, ms: i32) -> bool {
+    let view = view_at(d, song, level, song_key, ms)
+    if !view.found { return false }
+    let _ = draw(mut fb, mut z, mut scratch, d, view.venue, view.pose)
+    true
+}
+
+
+// --- band-aware cameras, lighting and beams (docs/STAGEDRAW.md) ----------
+
+/// World position/orientation of one band member and the bones cameras can
+/// look at or lock to: [0] chest, [1] head, [2] pelvis, [3] guitar neck,
+/// [4] guitar body. Filled by gh3.bandgame from the posed skeleton.
+@derive(Copy)
+pub struct TargetFrame {
+    pub found: bool,
+    pub x: f32, pub y: f32, pub z: f32,
+    pub qx: f32, pub qy: f32, pub qz: f32, pub qw: f32,
+    pub bx: [f32; 5],
+    pub by: [f32; 5],
+    pub bz: [f32; 5],
+    pub bqx: [f32; 5],
+    pub bqy: [f32; 5],
+    pub bqz: [f32; 5],
+    pub bqw: [f32; 5],
+}
+
+pub fn empty_targets() -> [TargetFrame; 4] {
+    let t = TargetFrame {
+        found: false, x: 0.0, y: 0.0, z: 0.0, qx: 0.0, qy: 0.0, qz: 0.0, qw: 1.0,
+        bx: [0.0; 5], by: [0.0; 5], bz: [0.0; 5],
+        bqx: [0.0; 5], bqy: [0.0; 5], bqz: [0.0; 5], bqw: [1.0; 5],
+    }
+    [t; 4]
+}
+
+pub fn qrot(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> [f32; 3] {
+    let tx = 2.0 * (qy * vz - qz * vy)
+    let ty = 2.0 * (qz * vx - qx * vz)
+    let tz = 2.0 * (qx * vy - qy * vx)
+    [vx + qw * tx + (qy * tz - qz * ty),
+     vy + qw * ty + (qz * tx - qx * tz),
+     vz + qw * tz + (qx * ty - qy * tx)]
+}
+
+pub fn qmul(ax: f32, ay: f32, az: f32, aw: f32, bx: f32, by: f32, bz: f32, bw: f32) -> [f32; 4] {
+    [aw * bx + ax * bw + ay * bz - az * by,
+     aw * by - ax * bz + ay * bw + az * bx,
+     aw * bz + ax * by - ay * bx + az * bw,
+     aw * bw - ax * bx - ay * by - az * bz]
+}
+
+fn usable_any(d: [u8], v: u32, i: u32) -> bool {
+    let c = gh3.stage.camera(d, v, i)
+    c.found && c.key_count > 0u32
+}
+
+fn choose_any(d: [u8], v: u32, pick: Pick, skip: u32, seed: u32) -> u32 {
+    let g = gh3.stage.group(d, v, pick.group)
+    if !g.found { return NO_CAMERA }
+    let strict = skip != 0u32 && pick.kind == 0u32
+    for attempt in 0u32..2u32 {
+        let count = 0u32
+        for i in g.first..g.first + g.count {
+            if !usable_any(d, v, i) { continue }
+            let kind = gh3.stage.camera(d, v, i).kind
+            if pick.kind != 0u32 && kind != pick.kind { continue }
+            if strict && attempt == 0u32 && kind == skip { continue }
+            count += 1u32
+        }
+        if count == 0u32 { continue }
+        let want = seed % count
+        for i in g.first..g.first + g.count {
+            if !usable_any(d, v, i) { continue }
+            let kind = gh3.stage.camera(d, v, i).kind
+            if pick.kind != 0u32 && kind != pick.kind { continue }
+            if strict && attempt == 0u32 && kind == skip { continue }
+            if want == 0u32 { return i }
+            want -= 1u32
+        }
+    }
+    NO_CAMERA
+}
+
+/// Like shot, but all cameras (including lockto/band-follow cameras) are
+/// candidates. The camera seed is the same hash of song key and shot index.
+pub fn shot_any(d: [u8], v: u32, song_key: u32, ms: i32) -> Shot {
+    shot_from(d, v, song_key, ms, INTRO_NONE)
+}
+
+// The intro transitions of guitar_transitions.qb.
+pub const INTRO_NONE: u32 = 0u32
+pub const INTRO_FULL: u32 = 1u32
+pub const INTRO_FAST: u32 = 2u32
+pub const INTRO_ENCORE: u32 = 3u32
+pub const INTRO_BOSS: u32 = 4u32
+
+/// How long before song time 0 a transition starts (Default_*_Transition).
+pub fn intro_lead(kind: u32) -> i32 {
+    if kind == INTRO_FAST { 3000 } else if kind == INTRO_ENCORE { 5000 }
+    else if kind == INTRO_NONE { 0 } else { 8000 }
+}
+
+/// As shot_any, for a song that started with transition `intro`: until time 0
+/// it cuts to that transition's own camera list (Transition_CameraCut).
+fn shot_from(d: [u8], v: u32, song_key: u32, ms: i32, intro: u32) -> Shot {
+    let lead = intro_lead(intro)
+    if ms < 0 && lead > 0 {
+        let group = if intro == INTRO_FAST { gh3.stage_meta.CAMERAS_FASTINTRO }
+            else if intro == INTRO_ENCORE { gh3.stage_meta.CAMERAS_ENCORE }
+            else if intro == INTRO_BOSS { gh3.stage_meta.CAMERAS_BOSS }
+            else { gh3.stage_meta.CAMERAS_INTRO }
+        let camera = choose_any(d, v, Pick { found: true, group: group, kind: 0 }, 0u32, scramble(song_key, 0u32))
+        if camera != NO_CAMERA { return Shot { camera: camera, start: -lead, end: 0 } }
+    }
+    let si = gh3.stage.find_song(d, song_key)
+    let notes = gh3.stage.song(d, si).notes_count
+    let pick = Pick { found: true, group: gh3.stage_meta.CAMERAS, kind: 0 }
+    let out = Shot { camera: NO_CAMERA, start: 0, end: 0 }
+    let start: i32 = 0
+    let serial = 0u32
+    let kind = 0u32
+    let note = 0u32
+    let beat = 0u32
+    loop {
+        let seed = scramble(song_key, serial)
+        let camera = choose_any(d, v, pick, kind, seed)
+        let spread = (scramble(seed, 1) % (CUT_MAX_MS - CUT_MIN_MS + 1).to_u32()).to_i32()
+        let end = downbeat(d, si, mut beat, start + CUT_MIN_MS + spread)
+        if end <= start { end = start + CUT_MAX_MS }
+        let next = Pick { found: false, group: 0, kind: 0 }
+        while note < notes {
+            let n = gh3.stage.note(d, si, note)
+            if n.time >= end { break }
+            note += 1u32
+            let m = mapping(n.note)
+            if m.found && n.time >= start {
+                next = m
+                end = n.time
+                break
+            }
+            if m.found { pick = m }
+        }
+        out = Shot { camera: camera, start: start, end: end }
+        if ms < end || camera == NO_CAMERA { break }
+        if camera != NO_CAMERA { kind = gh3.stage.camera(d, v, camera).kind }
+        if next.found { pick = next }
+        start = end
+        serial += 1u32
+    }
+    out
+}
+
+fn target_frame(targets: [TargetFrame; 4], target: u32) -> TargetFrame {
+    if target >= 1u32 && target <= 4u32 { return targets[(target - 1u32).to_u64()] }
+    let none = empty_targets()[0u64]
+    none
+}
+
+fn lookat_point(d: [u8], v: u32, k: gh3.stage.CameraKey, targets: [TargetFrame; 4], found_target: bool) -> [f32; 3] {
+    if k.lookat >= 1u32 && k.lookat <= 4u32 {
+        let tf = target_frame(targets, k.lookat)
+        if tf.found {
+            let b = k.lookatbone
+            if b >= 1u32 && b <= 5u32 {
+                let i = (b - 1u32).to_u64()
+                return [tf.bx[i], tf.by[i], tf.bz[i]]
+            }
+            return [tf.x, tf.y + 1.2, tf.z]
+        }
+    }
+    let w = target_waypoint(k.lookat)
+    if w != NO_CAMERA {
+        let wp = gh3.stage.waypoint(d, v, w)
+        if wp.found { return [wp.x, wp.y + bone_height(k.lookatbone), wp.z] }
+    }
+    if found_target { let tf = target_frame(targets, k.lookat); return [tf.x, tf.y + bone_height(k.lookatbone), tf.z] }
+    [0.0, 0.0, -5.0]
+}
+
+/// World position and rotation of one camera key, applying lookat and lockto
+/// against the band frames. A key locking to a band member uses that member's
+/// waypoint/root frame (or the requested bone's frame) for pos and quat.
+fn key_world(d: [u8], v: u32, k: gh3.stage.CameraKey, targets: [TargetFrame; 4]) -> ([f32; 3], [f32; 4]) {
+    let stored_q = [k.quat_x, k.quat_y, k.quat_z, k.quat_w]
+    let pos0 = [k.pos_x, k.pos_y, k.pos_z]
+    let pos = pos0
+    let q = stored_q
+    if k.lockto >= 1u32 && k.lockto <= 4u32 {
+        let tf = target_frame(targets, k.lockto)
+        if tf.found {
+            if k.locktobone >= 1u32 && k.locktobone <= 5u32 {
+                let i = (k.locktobone - 1u32).to_u64()
+                let r = qrot(tf.bqx[i], tf.bqy[i], tf.bqz[i], tf.bqw[i], pos0[0u64], pos0[1u64], pos0[2u64])
+                pos = [tf.bx[i] + r[0u64], tf.by[i] + r[1u64], tf.bz[i] + r[2u64]]
+                let m = qmul(tf.bqx[i], tf.bqy[i], tf.bqz[i], tf.bqw[i],
+                    stored_q[0u64], stored_q[1u64], stored_q[2u64], stored_q[3u64])
+                q = m
+            } else {
+                let r = qrot(tf.qx, tf.qy, tf.qz, tf.qw, pos0[0u64], pos0[1u64], pos0[2u64])
+                pos = [tf.x + r[0u64], tf.y + r[1u64], tf.z + r[2u64]]
+                let m = qmul(tf.qx, tf.qy, tf.qz, tf.qw,
+                    stored_q[0u64], stored_q[1u64], stored_q[2u64], stored_q[3u64])
+                q = m
+            }
+        }
+    }
+    if (k.flags & gh3.stage.KEY_LOOKAT) != 0u32 {
+        let p = lookat_point(d, v, k, targets, true)
+        let a = aim_quat(pos, p)
+        return (pos, a)
+    }
+    (pos, q)
+}
+
+/// Camera pose with band-aware lookat/lockto (docs/STAGEDRAW.md).
+pub fn pose_targets(d: [u8], v: u32, camera: u32, k: f32, targets: [TargetFrame; 4]) -> Pose {
+    let count = gh3.stage.camera(d, v, camera).key_count
+    let at = std.f32.clamp(k, 0.0, 1.0) * (if count > 1u32 { (count - 1u32).to_f32() } else { 0.0 })
+    let first = at.to_u32()
+    let second = if first + 1u32 < count { first + 1u32 } else { first }
+    let f = at - first.to_f32()
+    let (pa, qa) = key_world(d, v, gh3.stage.camera_key(d, v, camera, first), targets)
+    let (pb, qb) = key_world(d, v, gh3.stage.camera_key(d, v, camera, second), targets)
+    let sign: f32 = if qa[0u64] * qb[0u64] + qa[1u64] * qb[1u64] + qa[2u64] * qb[2u64] + qa[3u64] * qb[3u64] < 0.0 { -1.0 } else { 1.0 }
+    let x = lerp(qa[0u64], qb[0u64] * sign, f)
+    let y = lerp(qa[1u64], qb[1u64] * sign, f)
+    let z = lerp(qa[2u64], qb[2u64] * sign, f)
+    let w = lerp(qa[3u64], qb[3u64] * sign, f)
+    let n = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    let s = if n > 0.0 { 1.0 / n } else { 0.0 }
+    Pose {
+        pos: [lerp(pa[0u64], pb[0u64], f), lerp(pa[1u64], pb[1u64], f), lerp(pa[2u64], pb[2u64], f)],
+        quat: [x * s, y * s, z * s, w * s],
+        fov: lerp(gh3.stage.camera_key(d, v, camera, first).fov, gh3.stage.camera_key(d, v, camera, second).fov, f),
+    }
+}
+
+// --- lightshow state ------------------------------------------------------
+
+/// The selected snapshot and lights for one frame.
+@derive(Copy)
+pub struct Scene {
+    pub found: bool,
+    pub venue: u32,
+    pub pose: Pose,
+    pub light_found: bool,
+    pub snapshot: u32,
+    pub over_on: bool,
+    pub ov_r: u32,
+    pub ov_g: u32,
+    pub ov_b: u32,
+    pub mood: u32,
+    pub perf: u32,
+    pub crowd_off: bool,
+    pub singer: u32,
+    /// Rows drawn: the colour and depth slices hold rows y0..y1 of the frame.
+    pub y0: i32 = 0i32,
+    pub y1: i32 = 540i32,
+}
+
+fn none_scene() -> Scene {
+    Scene {
+        found: false, venue: 0u32,
+        pose: Pose { pos: [0.0, 0.0, -1.0], quat: [0.0, 0.0, 0.0, 1.0], fov: 54.0 },
+        light_found: false, snapshot: 0u32, over_on: false, ov_r: 0u32, ov_g: 0u32, ov_b: 0u32,
+        mood: 0u32, perf: 1u32, crowd_off: false, singer: 0u32,
+    }
+}
+
+/// get_skill_level in guitar_character.qb.q: poor < 0.66, good > 1.33.
+fn perf_of(health: f32) -> u32 {
+    if health < 0.66f32 { 0u32 } else if health > 1.33f32 { 2u32 } else { 1u32 }
+}
+
+fn override_colour(note: i32) -> ([f32; 3], bool) {
+    if note == 69 { return ([66.0, 228.0, 97.0], true) }       // green
+    if note == 68 { return ([255.0, 0.0, 0.0], true) }         // red
+    if note == 67 { return ([20.0, 132.0, 247.0], true) }      // blue
+    if note == 66 { return ([252.0, 227.0, 61.0], true) }      // yellow
+    if note == 65 { return ([255.0, 255.0, 255.0], true) }     // white
+    if note == 64 { return ([240.0, 79.0, 255.0], true) }      // magenta
+    if note == 62 { return ([248.0, 142.0, 56.0], true) }      // orange
+    if note == 61 { return ([162.0, 80.0, 232.0], true) }      // purple
+    if note == 63 { return ([0.0, 0.0, 0.0], false) }          // off
+    ([-1.0, -1.0, -1.0], false)
+}
+
+/// Snapshot selection from a song's lightshow_notes, the venue mapping and the
+/// rock meter performance. Notes: 76 intro, 75 verse, 74 chorus, 73 solo,
+/// 72 blackout, 71 flare, 70 strobe, 58/57 snapshot change, 69..61 colour
+/// override, 63 override off (LightShow_NoteMapping in lightshow.qb.q).
+fn select_lighting(d: [u8], venue: u32, song_key: u32, ms: i32, health: f32) -> Scene {
+    let out = none_scene()
+    if !gh3.stage.has_extra(d) { return out }
+    let si = gh3.stage.find_song(d, song_key)
+    let singer = 0u32
+    if si != gh3.stage.NONE {
+        let se0 = gh3.stage.song_extra(d, si)
+        if se0.found { singer = se0.singer }
+    }
+    let perf = perf_of(health)
+    let mood = gh3.stage_meta.MOOD_INTRO
+    let idx = 0u32
+    let over_on = false
+    let orr = 0.0f32
+    let og = 0.0f32
+    let ob = 0.0f32
+    if si != gh3.stage.NONE {
+        let se = gh3.stage.song_extra(d, si)
+        if se.found {
+            for i in 0u32..se.notes_count {
+                let n = gh3.stage.light_note(d, si, i)
+                if !n.found || n.time > ms { break }
+                if n.note == 76 { mood = gh3.stage_meta.MOOD_INTRO; idx = 0u32 }
+                else if n.note == 75 { mood = gh3.stage_meta.MOOD_VERSE; idx = 0u32 }
+                else if n.note == 74 { mood = gh3.stage_meta.MOOD_CHORUS; idx = 0u32 }
+                else if n.note == 73 { mood = gh3.stage_meta.MOOD_SOLO; idx = 0u32 }
+                else if n.note == 72 { mood = gh3.stage_meta.MOOD_BLACKOUT; idx = 0u32 }
+                else if n.note == 71 { mood = gh3.stage_meta.MOOD_FLARE; idx = 0u32 }
+                else if n.note == 70 { mood = gh3.stage_meta.MOOD_STROBE; idx = 0u32 }
+                else if n.note == 58 || n.note == 57 { idx += 1u32 }
+                else if n.note == 63 { over_on = false }
+                else if n.note >= 61 && n.note <= 69 {
+                    let (col, on) = override_colour(n.note)
+                    if on { orr = col[0u64]; og = col[1u64]; ob = col[2u64]; over_on = true }
+                }
+            }
+        }
+    }
+    let m = gh3.stage.mapping(d, venue, mood, perf)
+    let count = if m.found { m.count } else { 0u32 }
+    let snapshot = if count > 0u32 { gh3.stage.mapping_snapshot(d, m, idx % count) } else { 0u32 }
+    let o = out
+    o.light_found = count > 0u32
+    o.snapshot = snapshot
+    o.over_on = over_on
+    o.ov_r = orr.to_u32()
+    o.ov_g = og.to_u32()
+    o.ov_b = ob.to_u32()
+    o.mood = mood
+    o.perf = perf
+    o.singer = singer
+    o
+}
+
+/// Scene for one frame using the world-camera view (no posed band targets).
+pub fn scene_at(d: [u8], song: u32, song_key: u32, ms: i32, health: f32) -> Scene {
+    scene_at_level(d, song, 0u32, song_key, ms, health)
+}
+
+/// Scene for one frame with the selected venue level (0 = tier venue).
+pub fn scene_at_level(d: [u8], song: u32, level: u32, song_key: u32, ms: i32, health: f32) -> Scene {
+    let view = view_at(d, song, level, song_key, ms)
+    if !view.found { return none_scene() }
+    let l = select_lighting(d, view.venue, song_key, ms, health)
+    let cn = shot(d, view.venue, song_key, ms)
+    let s = l
+    s.found = true
+    s.venue = view.venue
+    s.pose = view.pose
+    if cn.camera != NO_CAMERA {
+        s.crowd_off = (gh3.stage.camera(d, view.venue, cn.camera).flags & gh3.stage.CAM_CROWD_OFF) != 0u32
+    }
+    s
+}
+
+/// Scene with all cameras and posed band targets for lookat/lockto.
+pub fn scene_at_targets(d: [u8], song: u32, song_key: u32, ms: i32, health: f32,
+                        targets: [TargetFrame; 4]) -> Scene {
+    scene_at_targets_level(d, song, 0u32, song_key, ms, health, targets, 0)
+}
+
+/// Scene with targets for the selected venue level (0 = tier venue).
+pub fn scene_at_targets_level(d: [u8], song: u32, level: u32, song_key: u32, ms: i32, health: f32,
+                              targets: [TargetFrame; 4], intro: u32) -> Scene {
+    let none = none_scene()
+    if !gh3.stage.valid(d) { return none }
+    let count = gh3.stage.venue_count(d)
+    let lv = gh3.venue.venue_of_level(level)
+    let v = if lv == gh3.venue.NOT_VENUE || lv >= count { venue_of(song) } else { lv }
+    if v >= count { return none }
+    let s = shot_from(d, v, song_key, ms, intro)
+    if s.camera == NO_CAMERA { return none }
+    let k = if s.end > s.start { (ms - s.start).to_f32() / (s.end - s.start).to_f32() } else { 0.0 }
+    let l = select_lighting(d, v, song_key, ms, health)
+    let sc = l
+    sc.found = true
+    sc.venue = v
+    sc.pose = pose_targets(d, v, s.camera, k, targets)
+    sc.crowd_off = (gh3.stage.camera(d, v, s.camera).flags & gh3.stage.CAM_CROWD_OFF) != 0u32
+    sc
+}
+
+// --- per-vertex stage shading --------------------------------------------
+
+fn light_rgb(l: gh3.stage.LightState, sc: Scene) -> [f32; 3] {
+    if sc.over_on && (l.group & 0x80000000u32) == 0u32 {
+        return [sc.ov_r.to_f32() / 255.0, sc.ov_g.to_f32() / 255.0, sc.ov_b.to_f32() / 255.0]
+    }
+    [l.r.to_f32() / 255.0, l.g.to_f32() / 255.0, l.b.to_f32() / 255.0]
+}
+
+/// The lights of one engine light group, as Nx::CLightManager::sUpdateEngine
+/// (0x154a88) and sGetOptimumSceneLights (0x1553e0) see them. Colours are in the
+/// engine's units (half the script values, 128 = unchanged).
+pub struct GroupLights {
+    pub found: bool,
+    /// AmbientDefault + the strongest ambient light * AmbientLightFactor.
+    pub base: [f32; 3],
+    /// The four highest-priority directional and spot lights, best first.
+    pub count: u32,
+    pub r: [f32; 4],
+    pub g: [f32; 4],
+    pub b: [f32; 4],
+    pub intensity: [f32; 4],
+    pub dx: [f32; 4],
+    pub dy: [f32; 4],
+    pub dz: [f32; 4],
+    pub priority: [f32; 4],
+    pub spot: [bool; 4],
+}
+
+pub fn group_lights(d: [u8], sc: Scene, env: u32) -> GroupLights {
+    let out = GroupLights { found: false, base: [0.0f32; 3], count: 0u32, r: [0.0f32; 4], g: [0.0f32; 4],
+        b: [0.0f32; 4], intensity: [0.0f32; 4], dx: [0.0f32; 4], dy: [0.0f32; 4], dz: [0.0f32; 4],
+        priority: [0.0f32; 4], spot: [false; 4] }
+    let ve = gh3.stage.venue_extra(d, sc.venue)
+    let snap = gh3.stage.snapshot(d, sc.venue, sc.snapshot)
+    if !ve.found || !snap.found { return out }
+    out.found = true
+    let amb: [f32; 3] = [0.0f32; 3]
+    let amb_pri = -1.0f32
+    for i in 0u32..snap.lights_count {
+        let l = gh3.stage.snapshot_light(d, sc.venue, sc.snapshot, i)
+        if !l.found { continue }
+        // lightshow_groupremap: the band's lights also light alt_band and Ped_Dancer.
+        let own = (l.group >> 8u32) & 255u32
+        let shared = own == gh3.stage.ENV_BAND && (env == gh3.stage.ENV_ALT_BAND || env == gh3.stage.ENV_PED_DANCER)
+        let spot = (l.group & gh3.stage.LIGHT_SPOT) != 0u32
+        if own != env && !shared || l.kind > 1u32 && !spot { continue }
+        let c = light_rgb(l, sc)
+        let r = c[0u64] * 127.5f32
+        let g = c[1u64] * 127.5f32
+        let b = c[2u64] * 127.5f32
+        let p = l.intensity * (0.299f32 * r + 0.587f32 * g + 0.114f32 * b) / 128.0f32 * l.weight
+        if l.kind == 0u32 {
+            if p > amb_pri {
+                amb_pri = p
+                amb = [std.f32.clamp(r * l.intensity, 0.0, 128.0), std.f32.clamp(g * l.intensity, 0.0, 128.0), std.f32.clamp(b * l.intensity, 0.0, 128.0)]
+            }
+            continue
+        }
+        let at = 0u64
+        while at < out.count.to_u64() && out.priority[at] >= p { at += 1u64 }
+        if at >= 4u64 { continue }
+        let j = 3u64
+        while j > at {
+            out.r[j] = out.r[j - 1u64]; out.g[j] = out.g[j - 1u64]; out.b[j] = out.b[j - 1u64]
+            out.intensity[j] = out.intensity[j - 1u64]; out.priority[j] = out.priority[j - 1u64]
+            out.dx[j] = out.dx[j - 1u64]; out.dy[j] = out.dy[j - 1u64]; out.dz[j] = out.dz[j - 1u64]
+            out.spot[j] = out.spot[j - 1u64]
+            j -= 1u64
+        }
+        out.r[at] = r; out.g[at] = g; out.b[at] = b
+        out.intensity[at] = l.intensity; out.priority[at] = p
+        out.dx[at] = l.dx; out.dy[at] = l.dy; out.dz[at] = l.dz
+        out.spot[at] = spot
+        if out.count < 4u32 { out.count = out.count + 1u32 }
+    }
+    for k in 0u64..3u64 {
+        out.base[k] = std.f32.clamp(ve.ambient_default + amb[k] * ve.ambient_factor, 0.0, 128.0)
+    }
+    out
+}
+
+/// The engine's colour for one light group of the venue's geometry, as a factor
+/// on the vertex colours (NxPs2::CGeomNode::RenderScene takes it as the node's
+/// modulate colour). Base, plus the priority-weighted average of the group's
+/// directional lights (spots take a place but add nothing; point lights are not
+/// used at all), pushed away from its own length by SectorColorSaturate.
+pub fn group_tint(d: [u8], sc: Scene, env: u32) -> [f32; 3] {
+    let ve = gh3.stage.venue_extra(d, sc.venue)
+    let lights = group_lights(d, sc, env)
+    if !lights.found { return [1.0f32, 1.0f32, 1.0f32] }
+    let total = 0.0f32
+    let avg: [f32; 3] = [0.0f32; 3]
+    for k in 0u64..lights.count.to_u64() {
+        let p = lights.priority[k]
+        if lights.spot[k] || p <= 0.0f32 { continue }
+        total = total + p
+        avg[0u64] = avg[0u64] + lights.r[k] * lights.intensity[k] * p
+        avg[1u64] = avg[1u64] + lights.g[k] * lights.intensity[k] * p
+        avg[2u64] = avg[2u64] + lights.b[k] * lights.intensity[k] * p
+    }
+    for k in 0u64..3u64 {
+        avg[k] = if total > 0.0f32 { std.f32.clamp(avg[k] / total, 0.0, 128.0) } else { 0.0f32 }
+    }
+    let len2 = avg[0u64] * avg[0u64] + avg[1u64] * avg[1u64] + avg[2u64] * avg[2u64]
+    let len = std.f32.sqrt(len2)
+    let out: [f32; 3] = [0.0f32; 3]
+    for k in 0u64..3u64 {
+        let lamp = if len2 > 0.000001f32 { len + (avg[k] - len) * ve.saturate } else { avg[k] }
+        out[k] = std.f32.clamp(lights.base[k].to_u32().to_f32() + lamp.to_u32().to_f32(), 0.0, 255.0) / 128.0f32
+    }
+    out
+}
+
+fn tinted(rgba: u32, t: [f32; 3]) -> u32 {
+    let r = std.f32.clamp((rgba & 255u32).to_f32() * t[0u64], 0.0, 255.0).to_u32()
+    let g = std.f32.clamp(((rgba >> 8u32) & 255u32).to_f32() * t[1u64], 0.0, 255.0).to_u32()
+    let b = std.f32.clamp(((rgba >> 16u32) & 255u32).to_f32() * t[2u64], 0.0, 255.0).to_u32()
+    r | (g << 8u32) | (b << 16u32) | (rgba & 0xff000000u32)
+}
+
+/// Venue opaque or blended pass with snapshot lighting on stage vertices and
+/// the scene's camera. Dynamic leaves are still skipped.
+pub fn draw_pass_scene(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex],
+                       d: [u8], sc: Scene, blended_pass: bool) -> u32 {
+    if !sc.found { return 0u32 }
+    let venue = gh3.stage.venue(d, sc.venue)
+    if !venue.found { return 0u32 }
+    let p = sc.pose
+    let target = gh3.raster.target(gh3.draw.W, gh3.draw.H)
+    target.near = NEAR
+    target.y0 = sc.y0
+    target.y1 = sc.y1
+    let ty = std.f32.tan(p.fov * 0.5 * std.f32.PI / 180.0) * 0.75
+    let aspect = gh3.draw.W.to_f32() / gh3.draw.H.to_f32()
+    let tx = ty * aspect
+    let view = view_matrix(p)
+    let proj = projection(p, aspect)
+    let both = gh3.raster.mul(proj, view)
+    // One tint per light group, worked out when a leaf first needs it.
+    let tints: [[f32; 3]; 32] = [[1.0f32, 1.0f32, 1.0f32]; 32]
+    let known = 0u32
+    let drawn = 0u32
+    for i in 0u32..venue.leaf_count {
+        let leaf = gh3.stage.leaf(d, sc.venue, i)
+        if !leaf.found || (leaf.flags & gh3.stage.DYNAMIC) != 0u32 { continue }
+        let blended = (leaf.flags & gh3.stage.BLEND_MASK) != 0u32
+        if blended != blended_pass { continue }
+        if leaf.vertex_count > scratch.len().to_u32() { continue }
+        if leaf.vertex_start + leaf.vertex_count > venue.vertex_count { continue }
+        if leaf.triangle_start + leaf.triangle_count > venue.triangle_count { continue }
+        let cx = view.m[0u64] * leaf.sphere_x + view.m[1u64] * leaf.sphere_y + view.m[2u64] * leaf.sphere_z + view.m[3u64]
+        let cy = view.m[4u64] * leaf.sphere_x + view.m[5u64] * leaf.sphere_y + view.m[6u64] * leaf.sphere_z + view.m[7u64]
+        let depth = -(view.m[8u64] * leaf.sphere_x + view.m[9u64] * leaf.sphere_y + view.m[10u64] * leaf.sphere_z + view.m[11u64])
+        let r = leaf.sphere_r
+        if depth + r < NEAR { continue }
+        if std.f32.abs(cx) - tx * depth > r * std.f32.sqrt(1.0 + tx * tx) { continue }
+        if std.f32.abs(cy) - ty * depth > r * std.f32.sqrt(1.0 + ty * ty) { continue }
+        let state = gh3.raster.leaf_state(leaf.flags, leaf.ref)
+        state.flags = state.flags | EXTRA
+        if (leaf.flags & gh3.stage.BLEND_MASK) != 0u32 { state.flags = state.flags | gh3.raster.NO_ZWRITE }
+        let texture = if leaf.texture == gh3.stage.NONE { gh3.raster.untextured() } else { texture_of(d, sc.venue, leaf.texture) }
+        let verts = venue.vertices_at.to_u64() + leaf.vertex_start.to_u64() * gh3.stage.VERTEX_SIZE
+        let tris = venue.triangles_at.to_u64() + leaf.triangle_start.to_u64() * gh3.stage.TRIANGLE_SIZE
+        let env = (leaf.flags >> gh3.stage.ENV_SHIFT) & gh3.stage.ENV_MASK
+        if env != 0u32 && sc.light_found && (known & (1u32 << env)) == 0u32 {
+            tints[env.to_u64()] = group_tint(d, sc, env)
+            known = known | (1u32 << env)
+        }
+        let tint = tints[env.to_u64()]
+        drawn += 1u32
+        if (leaf.flags & gh3.stage.BILLBOARD) != 0u32 {
+            if leaf.vertex_count != 4u32 { continue }
+            let a = vertex(d, verts)
+            let corners: [gh3.raster.Vertex; 4] = [a; 4]
+            for k in 1u64..4u64 { corners[k] = vertex(d, verts + k * gh3.stage.VERTEX_SIZE) }
+            for k in 0u64..4u64 { corners[k].rgba = tinted(corners[k].rgba, tint) }
+            let _ = gh3.raster.billboard(target, mut fb, mut z, state, texture, d, view, proj,
+                [leaf.sphere_x, leaf.sphere_y, leaf.sphere_z], corners)
+            continue
+        }
+        for k in 0u64..leaf.vertex_count.to_u64() {
+            let o = verts + k * gh3.stage.VERTEX_SIZE
+            let vx = vertex(d, o)
+            let rgba = tinted(vx.rgba, tint)
+            scratch[k] = gh3.raster.transform(both, gh3.raster.Vertex {
+                x: vx.x, y: vx.y, z: vx.z, u: vx.u, v: vx.v, rgba: rgba,
+            })
+        }
+        let count = leaf.vertex_count
+        for k in 0u64..leaf.triangle_count.to_u64() {
+            let at = tris + k * gh3.stage.TRIANGLE_SIZE
+            let pair = word(d, at)
+            let a = pair & 0xffffu32
+            let b = pair >> 16u32
+            let c = word(d, at + 4u64) & 0xffffu32
+            if a >= count || b >= count || c >= count { continue }
+            let _ = gh3.raster.triangle(target, mut fb, mut z, state, texture, d,
+                scratch[a.to_u64()], scratch[b.to_u64()], scratch[c.to_u64()])
+        }
+    }
+    drawn
+}
+
+/// Additive light-volume cones and flare sprites for the active snapshot.
+/// A cone uses the housing's start/end radius, range, direction and volume
+/// colour/density; flare-only housings draw a camera-facing additive sprite.
+pub fn draw_beams(mut fb: [u32], mut z: [f32], d: [u8], sc: Scene) -> u32 {
+    if !sc.found || !sc.light_found || !gh3.stage.has_extra(d) { return 0u32 }
+    let snap = gh3.stage.snapshot(d, sc.venue, sc.snapshot)
+    if !snap.found { return 0u32 }
+    let p = sc.pose
+    let target = gh3.raster.target(gh3.draw.W, gh3.draw.H)
+    target.near = NEAR
+    target.y0 = sc.y0
+    target.y1 = sc.y1
+    let aspect = gh3.draw.W.to_f32() / gh3.draw.H.to_f32()
+    let view = view_matrix(p)
+    let proj = projection(p, aspect)
+    let both = gh3.raster.mul(proj, view)
+    let s = gh3.raster.state()
+    s.flags = gh3.raster.ADD | gh3.raster.AFFINE_COLOUR | gh3.raster.NO_ZWRITE
+    let untex = gh3.raster.untextured()
+    let drawn = 0u32
+    for i in 0u32..snap.housings_count {
+        let h = gh3.stage.snapshot_housing(d, sc.venue, sc.snapshot, i)
+        if !h.found || h.density <= 0.02f32 { continue }
+        let cr = h.vr
+        let cg = h.vg
+        let cb = h.vb
+        if sc.over_on && (h.voltype & 0x80000000u32) == 0u32 {
+            cr = sc.ov_r
+            cg = sc.ov_g
+            cb = sc.ov_b
+        }
+        let vt = h.voltype & 0x7fffffffu32
+        let dens = std.f32.clamp(h.density, 0.0, 2.0)
+        let is_flare = vt == 1u32 || h.endradius <= 0.01f32 || h.range <= 0.01f32
+        // A camera-facing additive sprite at the housing.
+        let fr = if is_flare { 0.24f32 } else { 0.16f32 } * (0.6f32 + 0.7f32 * dens)
+        let fa = std.f32.clamp(30.0 * dens, 0.0, 255.0).to_u32()
+        let fc = gh3.raster.rgba(std.f32.clamp(cr.to_f32() * dens, 0.0, 255.0).to_u32(),
+            std.f32.clamp(cg.to_f32() * dens, 0.0, 255.0).to_u32(),
+            std.f32.clamp(cb.to_f32() * dens, 0.0, 255.0).to_u32(), fa)
+        // The falloff is a guess: the flare's texture is not converted.
+        let _ = gh3.raster.glow(target, mut fb, mut z, s, d, view, proj, [h.px, h.py, h.pz], fr * 1.4f32, fc)
+        drawn += 1u32
+        if is_flare { continue }
+        // Long flat additive cones (artdeco spots throw 10-15 m) cover the
+        // frame in the software rasterizer; draw their flare only. A guess.
+        if h.range > 6.0f32 { continue }
+        let rng = h.range
+        let er = h.endradius
+        let sr = h.startradius
+        // Ring basis around the beam direction.
+        let ux = -h.dz
+        let uy = 0.0f32
+        let uz = h.dx
+        let un = std.f32.sqrt(ux * ux + uz * uz)
+        if un < 0.001f32 { ux = 1.0; uy = 0.0; uz = 0.0 } else { ux = ux / un; uz = uz / un }
+        let vx = h.dy * uz - h.dz * uy
+        let vy = h.dz * ux - h.dx * uz
+        let vz = h.dx * uy - h.dy * ux
+        let alpha_base = std.f32.clamp(2.0 * dens, 0.0, 128.0).to_u32()
+        let base_col = gh3.raster.rgba(cr, cg, cb, alpha_base)
+        let apex_col = gh3.raster.rgba(cr, cg, cb, std.f32.clamp(11.0 * dens, 0.0, 128.0).to_u32())
+        let bx = h.px + h.dx * rng
+        let by = h.py + h.dy * rng
+        let bz = h.pz + h.dz * rng
+        let sides = 6u32
+        let ring_a: [gh3.raster.ClipVertex; 6] = [gh3.raster.ClipVertex { x: 0.0, y: 0.0, w: 1.0, u: 0.0, v: 0.0, rgba: 0 }; 6]
+        let ring_b: [gh3.raster.ClipVertex; 6] = ring_a
+        for k in 0u32..sides {
+            let a = k.to_f32() * std.f32.PI * 2.0 / sides.to_f32()
+            let ca = std.f32.cos(a)
+            let sa = std.f32.sin(a)
+            let rx = ux * ca + vx * sa
+            let ry = uy * ca + vy * sa
+            let rz = uz * ca + vz * sa
+            let ax = h.px + h.dx * 0.04f32 + rx * sr
+            let ay = h.py + h.dy * 0.04f32 + ry * sr
+            let az = h.pz + h.dz * 0.04f32 + rz * sr
+            let xx = bx + rx * er
+            let yy = by + ry * er
+            let zz = bz + rz * er
+            ring_a[k.to_u64()] = gh3.raster.transform(both, gh3.raster.Vertex { x: ax, y: ay, z: az, u: 0.0, v: 0.0, rgba: apex_col })
+            ring_b[k.to_u64()] = gh3.raster.transform(both, gh3.raster.Vertex { x: xx, y: yy, z: zz, u: 0.0, v: 0.0, rgba: base_col })
+        }
+        for k in 0u32..sides {
+            let j = if k + 1u32 < sides { k + 1u32 } else { 0u32 }
+            let a0 = ring_a[k.to_u64()]
+            let a1 = ring_a[j.to_u64()]
+            let b0 = ring_b[k.to_u64()]
+            let b1 = ring_b[j.to_u64()]
+            if gh3.raster.triangle(target, mut fb, mut z, s, untex, d, a0, a1, b0) { drawn += 1u32 }
+            if gh3.raster.triangle(target, mut fb, mut z, s, untex, d, a1, b1, b0) { drawn += 1u32 }
+        }
+    }
+    drawn
+}
+
+// --- tests --------------------------------------------------------------
+
+fn t8(mut d: Vec<u8>, v: u32) { d.push((v & 255u32).to_u8()) }
+fn t16(mut d: Vec<u8>, v: u32) { t8(mut d, v & 255u32); t8(mut d, (v >> 8u32) & 255u32) }
+fn t32(mut d: Vec<u8>, v: u32) {
+    for k in 0u32..4u32 { t8(mut d, (v >> (k * 8u32)) & 255u32) }
+}
+fn tf32(mut d: Vec<u8>, v: f32) { t32(mut d, std.f32.to_bits(v)) }
+
+/// A 1-venue, 1-song stage with one static triangle, a 2x2 indexed texture,
+/// a world camera and a look-at camera. Leaf flags can be changed.
+fn test_stage(flags: u32) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    t32(mut d, gh3.stage.MAGIC); t32(mut d, gh3.stage.VERSION)
+    t32(mut d, 1u32); t32(mut d, 1u32); t32(mut d, 1872u32)
+    // venue at 20
+    t32(mut d, 0x1111u32)
+    t32(mut d, 84u32); t32(mut d, 1u32)
+    t32(mut d, 132u32); t32(mut d, 3u32)
+    t32(mut d, 204u32); t32(mut d, 1u32)
+    t32(mut d, 212u32); t32(mut d, 1u32)
+    t32(mut d, 1256u32); t32(mut d, 2u32)
+    t32(mut d, 1800u32); t32(mut d, 1u32)
+    t32(mut d, 1808u32); t32(mut d, 2u32)
+    t32(mut d, 0u32)
+    // leaf at 84
+    tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 20.0)
+    t32(mut d, 0u32); t32(mut d, 3u32); t32(mut d, 0u32); t32(mut d, 1u32)
+    t32(mut d, gh3.stage.NONE); t32(mut d, flags); t32(mut d, 0x22u32); t32(mut d, 0u32)
+    // vertices at 132
+    let pos: [f32; 6] = [-20.0, -20.0, 20.0, -20.0, -20.0, 20.0]
+    for i in 0u64..3u64 {
+        tf32(mut d, pos[i * 2u64]); tf32(mut d, pos[i * 2u64 + 1u64]); tf32(mut d, 0.0)
+        tf32(mut d, 0.0); tf32(mut d, 0.0)
+        t8(mut d, 128u32); t8(mut d, 128u32); t8(mut d, 128u32); t8(mut d, 128u32)
+    }
+    // triangle at 204
+    t16(mut d, 0u32); t16(mut d, 1u32); t16(mut d, 2u32); t16(mut d, 0u32)
+    // texture table at 212
+    t32(mut d, 1252u32); t32(mut d, 228u32); t16(mut d, 2u32); t16(mut d, 2u32); t32(mut d, 1u32)
+    // palette at 228
+    for i in 0u32..256u32 {
+        if i == 0u32 { t8(mut d, 10u32); t8(mut d, 20u32); t8(mut d, 30u32); t8(mut d, 40u32) }
+        else { t32(mut d, 0u32) }
+    }
+    // pixels at 1252
+    t8(mut d, 0u32); t8(mut d, 1u32); t8(mut d, 2u32); t8(mut d, 0u32)
+    // camera 0 at 1256: world, identity, at z = -10
+    t32(mut d, gh3.stage.TYPE_STAGE); t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 1u32)
+    for _i in 0u32..8u32 { tf32(mut d, 0.0) }
+    tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, -10.0)
+    tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 1.0)
+    tf32(mut d, 54.0); tf32(mut d, 0.0); tf32(mut d, 0.0)
+    t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32)
+    for _i in 0u64..168u64 { t8(mut d, 0u32) }
+    // camera 1 at 1528: look at the guitarist's head
+    t32(mut d, gh3.stage.TYPE_MID); t32(mut d, 0u32); t32(mut d, 0u32)
+    t32(mut d, 1u32 | (gh3.stage.KEY_LOOKAT << 8u32))
+    for _i in 0u32..8u32 { tf32(mut d, 0.0) }
+    tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, -10.0)
+    tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 1.0)
+    tf32(mut d, 54.0); tf32(mut d, 0.0); tf32(mut d, 0.0)
+    t32(mut d, gh3.stage.TARGET_WORLD); t32(mut d, 0u32)
+    t32(mut d, gh3.stage.TARGET_GUITARIST); t32(mut d, gh3.stage.BONE_HEAD)
+    for _i in 0u64..168u64 { t8(mut d, 0u32) }
+    // group at 1800: camera 0
+    t32(mut d, 0u32); t32(mut d, 1u32)
+    // waypoints at 1808: guitarist at y 2, another
+    t32(mut d, 1u32); tf32(mut d, 0.0); tf32(mut d, 2.0); tf32(mut d, 0.0)
+    for _i in 0u32..4u32 { tf32(mut d, 0.0) }
+    t32(mut d, 2u32); tf32(mut d, 5.0); tf32(mut d, 0.0); tf32(mut d, 0.0)
+    for _i in 0u32..4u32 { tf32(mut d, 0.0) }
+    // song at 1872
+    t32(mut d, 0x99aabbccu32); t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32)
+    d
+}
+
+fn words(n: u64, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(v) }
+    out
+}
+
+fn floats(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(0.0) }
+    out
+}
+
+fn close(a: f32, b: f32) -> bool { a - b < 0.001f32 && b - a < 0.001f32 }
+
+fn blank_scratch() -> [gh3.raster.ClipVertex; 16] {
+    let z = gh3.raster.ClipVertex { x: 0.0, y: 0.0, w: 0.0, u: 0.0, v: 0.0, rgba: 0u32 }
+    [z; 16]
+}
+
+test "venues follow the career tiers" {
+    assert venue_of(59u32) == gh3.stage_meta.PARTY
+    assert venue_of(37u32) == gh3.stage_meta.DIVE
+    assert venue_of(30u32) == gh3.stage_meta.ARTDECO
+    assert venue_of(1u32) == gh3.stage_meta.PARTY
+}
+
+test "camera notes pick groups and types" {
+    let m = mapping(85)
+    assert m.found && m.group == gh3.stage_meta.CAMERAS && m.kind == gh3.stage.TYPE_MID
+    let solo = mapping(81)
+    assert solo.found && solo.group == gh3.stage_meta.CAMERAS_SOLO && solo.kind == gh3.stage.TYPE_NORMAL
+    let singer = mapping(88)
+    assert singer.found && singer.group == gh3.stage_meta.CAMERAS_SINGER && singer.kind == 0u32
+    assert !mapping(120).found
+}
+
+test "stage draws into the frame and returns false when empty" {
+    let d = test_stage(0u32)
+    assert gh3.stage.valid(d)
+    let fb = words(518400u64, 0x11223344u32)
+    let z = floats(518400u64)
+    let scratch = blank_scratch()
+    let none: Vec<u8> = Vec.new<u8>()
+    assert !render(mut fb, mut z, mut scratch, none, 59u32, 0u32, 0x99aabbccu32, 1000i32)
+    assert fb[0u64] == 0x11223344u32
+    assert render(mut fb, mut z, mut scratch, d, 59u32, 0u32, 0x99aabbccu32, 1000i32)
+    // Unlit, untextured, source mode: the vertex colour 128 in every channel.
+    let p = fb[450u64 * 960u64 + 800u64]
+    assert p == 0xff808080u32
+    assert fb[100u64] == CLEAR
+    // A dynamic leaf is left out, but the frame is still cleared.
+    let dyn = test_stage(gh3.stage.DYNAMIC)
+    let fb2 = words(518400u64, 0x11223344u32)
+    let z2 = floats(518400u64)
+    let scratch2 = blank_scratch()
+    assert render(mut fb2, mut z2, mut scratch2, dyn, 59u32, 0u32, 0x99aabbccu32, 1000i32)
+    assert fb2[450u64 * 960u64 + 800u64] == CLEAR
+}
+
+test "look-at keys aim at the band waypoint and its bone height" {
+    let d = test_stage(0u32)
+    let p = pose(d, 0u32, 1u32, 0.0)
+    assert close(p.pos[2u64], -10.0)
+    let view = view_matrix(p)
+    let target = gh3.raster.Vertex { x: 0.0, y: 2.0 + HEAD_HEIGHT, z: 0.0, u: 0.0, v: 0.0, rgba: 0u32 }
+    let proj = gh3.raster.perspective(std.f32.PI / 3.0, 16.0 / 9.0, NEAR)
+    let v = gh3.raster.transform(gh3.raster.mul(proj, view), target)
+    assert close(v.x, 0.0) && close(v.y, 0.0)
+    assert v.w > 10.0 && v.w < 11.0
+    // The world camera at z -10 looks along +z at the origin.
+    let p0 = pose(d, 0u32, 0u32, 0.0)
+    let v0 = gh3.raster.transform(gh3.raster.mul(proj, view_matrix(p0)),
+        gh3.raster.Vertex { x: 0.0, y: 0.0, z: 0.0, u: 0.0, v: 0.0, rgba: 0u32 })
+    assert close(v0.x, 0.0) && close(v0.y, 0.0) && close(v0.w, 10.0)
+}
+
+test "textures map to the rasterizer and reject bad offsets" {
+    let d = test_stage(0u32)
+    let t = texture_of(d, 0u32, 0u32)
+    assert t.w == 2u32 && t.h == 2u32 && t.indexed
+    assert t.at == 1252u64 && t.palette == 228u64
+    assert texture_of(d, 0u32, 1u32).w == 0u32
+}
+
+test "view_at shares the venue camera and projection with draw" {
+    let d = test_stage(0u32)
+    let v = view_at(d, 59u32, 0u32, 0x99aabbccu32, 1000i32)
+    assert v.found && v.venue == 0u32
+    let p = pose(d, 0u32, 0u32, 0.0)
+    assert close(v.pose.pos[2u64], p.pos[2u64])
+    assert close(v.pose.fov, p.fov)
+    // The projection sends the view-space origin to the screen centre at w = 1/near scale.
+    let proj = projection(v.pose, 16.0 / 9.0)
+    let o = gh3.raster.transform(proj, gh3.raster.Vertex { x: 0.0, y: 0.0, z: -1.0, u: 0.0, v: 0.0, rgba: 0u32 })
+    assert close(o.x, 0.0) && close(o.y, 0.0) && o.w > 0.9 && o.w < 1.1
+    let none: Vec<u8> = Vec.new<u8>()
+    assert !view_at(none, 59u32, 0u32, 0x99aabbccu32, 1000i32).found
+}
+
+/// Two venues with no geometry: each has one world camera at a different z,
+/// one base group and no song notes. Enough to see which venue was chosen.
+fn test_two_venues() -> Vec<u8> {
+    let d = Vec.new<u8>()
+    let cam0 = 20u32 + 2u32 * 64u32
+    let grp0 = cam0 + 2u32 * 272u32
+    let songs_at = grp0 + 2u32 * 8u32
+    t32(mut d, gh3.stage.MAGIC); t32(mut d, gh3.stage.VERSION)
+    t32(mut d, 2u32); t32(mut d, 1u32); t32(mut d, songs_at)
+    for vi in 0u32..2u32 {
+        t32(mut d, if vi == 0u32 { gh3.qb.qbkey("z_party") } else { gh3.qb.qbkey("z_dive") })
+        t32(mut d, 0u32); t32(mut d, 0u32)
+        t32(mut d, 0u32); t32(mut d, 0u32)
+        t32(mut d, 0u32); t32(mut d, 0u32)
+        t32(mut d, 0u32); t32(mut d, 0u32)
+        t32(mut d, cam0 + vi * 272u32); t32(mut d, 1u32)
+        t32(mut d, grp0 + vi * 8u32); t32(mut d, 1u32)
+        t32(mut d, 0u32); t32(mut d, 0u32)
+        t32(mut d, 0u32)
+    }
+    for vi in 0u32..2u32 {
+        // camera: world, identity, at z = -10 - 10 * vi
+        t32(mut d, gh3.stage.TYPE_STAGE); t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 1u32)
+        for _i in 0u32..8u32 { tf32(mut d, 0.0) }
+        tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, -10.0 - 10.0 * vi.to_f32())
+        tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 0.0); tf32(mut d, 1.0)
+        tf32(mut d, 54.0 + vi.to_f32() * 6.0); tf32(mut d, 0.0); tf32(mut d, 0.0)
+        t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32)
+        for _i in 0u64..168u64 { t8(mut d, 0u32) }
+    }
+    // groups: each venue's group 0 -> its own camera 0
+    for _vi in 0u32..2u32 { t32(mut d, 0u32); t32(mut d, 1u32) }
+    // song 0x99aabbcc, no notes or beats
+    t32(mut d, 0x99aabbccu32); t32(mut d, 0u32); t32(mut d, 0u32)
+    t32(mut d, 0u32); t32(mut d, 0u32); t32(mut d, 0u32)
+    d
+}
+
+test "view_at uses the selected venue and falls back to the song tier" {
+    let d = test_two_venues()
+    assert gh3.stage.valid(d)
+    let dive = gh3.qb.qbkey("load_z_dive")
+    let party = gh3.qb.qbkey("load_z_party")
+    // Selected z_dive plays Slow Ride (tier 1, z_party by fallback) in z_dive.
+    let v = view_at(d, 59u32, dive, 0x99aabbccu32, 0)
+    assert v.found && v.venue == gh3.stage_meta.DIVE
+    assert close(v.pose.pos[2u64], -20.0) && close(v.pose.fov, 60.0)
+    let p = view_at(d, 59u32, party, 0x99aabbccu32, 0)
+    assert p.found && p.venue == gh3.stage_meta.PARTY
+    assert close(p.pose.pos[2u64], -10.0) && close(p.pose.fov, 54.0)
+    // No selection, an invalid key (credits) or a missing level: the song's
+    // tier venue (59 = slowride -> z_party, 37 = barracuda -> z_dive).
+    let fallback = view_at(d, 37u32, 0u32, 0x99aabbccu32, 0)
+    assert fallback.found && fallback.venue == gh3.stage_meta.DIVE
+    let credits = view_at(d, 59u32, gh3.qb.qbkey("load_z_credits"), 0x99aabbccu32, 0)
+    assert credits.found && credits.venue == gh3.stage_meta.PARTY
+    // A selected venue the loaded stage does not have falls back to the song tier.
+    assert view_at(d, 59u32, gh3.qb.qbkey("load_z_hell"), 0x99aabbccu32, 0).venue == gh3.stage_meta.PARTY
+}

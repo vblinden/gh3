@@ -1,0 +1,298 @@
+namespace gh3.hudscript
+
+// Made-up scripts and textures test the commands and the drawing; the last
+// tests run the disc's `setup_hud` from port/assets/qb.bin. No game art is
+// drawn here: the one texture is four plain pixels.
+
+const DT: f32 = 1.0f32 / 60.0f32
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.01f32 && b - a < 0.01f32 }
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+/// art.bin of images that are all 2 x 2 white pixels, up to the index of the
+/// one the made-up scripts use under a real texture's name.
+fn art_of_one() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    let count = gh3.art.HUD_ROCK_BODY + 1u32
+    out.push_u32_le(count)
+    let pixels = 8u32 + count * 16u32
+    for _ in 0u32..count {
+        out.push_u32_le(0u32)
+        out.push_u32_le(2u32 | (2u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u32..4u32 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn run(mut vm: gh3.qb.Vm, blob: [u8], script: str) {
+    gh3.qb.init(mut vm, blob)
+    gh3.qb.add_texture(mut vm, key("hud_rock_body"), 2u32, 2u32)
+    gh3.qb.spawn(mut vm, blob, key(script))
+}
+
+fn result(vm: gh3.qb.Vm, name: str) -> f32 { gh3.qb.number(gh3.qb.local(vm, 0u32, key(name))) }
+
+fn pixel(fb: [u32], x: f32, y: f32) -> u32 {
+    fb[((y * 0.75).to_u32() * 960u32 + (x * 0.75).to_u32()).to_u64()]
+}
+
+test "change, GetArraySize, AddParams, StructureContains, FormatText and missing arguments" {
+    let blob = provide { std.sys.Host } { file("assets/qb_test.bin")? }
+    let vm = gh3.qb.Vm {}
+    run(mut vm, blob, "engine")
+    assert vm.error == gh3.qb.OK
+    assert result(vm, "got") == 5.0
+    assert result(vm, "size") == 3.0
+    assert result(vm, "added") == 1.0
+    assert result(vm, "has_flag") == 1.0
+    assert result(vm, "has_member") == 1.0
+    assert gh3.qb.local(vm, 0u32, key("wrong")).kind == gh3.qb.NONE
+    // `pos = <nothing>` passed nothing, and the name is the formatted one.
+    assert gh3.qb.element_exists(vm, key("thing_120"))
+    assert vm.missed_morphs == 1u32
+    // The `globalname`/`newvalue` form of `change` is understood and reports
+    // the missing global `other`.
+    run(mut vm, blob, "change_field")
+    assert vm.error == gh3.qb.ERR_NO_GLOBAL
+}
+
+test "parents, scales, turning, alpha, z, dims and tags" {
+    let blob = provide { std.sys.Host } { file("assets/qb_test.bin")? }
+    let vm = gh3.qb.Vm {}
+    run(mut vm, blob, "tree")
+    assert vm.error == gh3.qb.OK
+    let pic = gh3.qb.element(vm, key("pic"))
+    assert pic.dims_x == 2.0 && pic.dims_y == 2.0
+    assert near(pic.scale_x, 20.0) && near(pic.scale_y, 10.0)
+    assert result(vm, "w") == 40.0 && result(vm, "h") == 20.0
+    let arm = gh3.qb.placed(vm, key("arm"))
+    // (20, 0) scaled by the parent's 0.5 and turned a quarter.
+    assert near(arm.x, 100.0) && near(arm.y, 110.0) && near(arm.sx, 1.0)
+    let p = gh3.qb.placed(vm, key("pic"))
+    assert near(p.sx, 20.0) && near(p.sy, 10.0) && near(p.alpha, 0.25) && near(p.rot, 1.5707964)
+    assert near(p.ul_x, 100.0) && near(p.ul_y, 110.0)
+    assert gh3.qb.element(vm, key("base")).z_priority == 0.0
+    assert gh3.qb.element(vm, key("arm")).z_priority == 10.0
+    assert pic.z_priority == 11.0
+    assert gh3.qb.element(vm, key("merged")).x == 3.0
+    assert gh3.qb.number(gh3.qb.tag(vm, key("pic"), key("morph"))) == 1.0
+    assert gh3.qb.pair_y(gh3.qb.tag(vm, key("pic"), key("final_pos"))) == 6.0
+}
+
+test "GetScreenElementDims: texture size, scale, no texture; text spacing defaults to 1" {
+    let blob = provide { std.sys.Host } { file("assets/qb_test.bin")? }
+    let vm = gh3.qb.Vm {}
+    run(mut vm, blob, "size")
+    assert vm.error == gh3.qb.OK
+    assert result(vm, "plain_w") == 2.0 && result(vm, "plain_h") == 2.0
+    assert result(vm, "untextured_w") == 0.0
+    assert gh3.qb.element(vm, key("label")).font_spacing == 1u32
+}
+
+// A `Game` holds the framebuffer and is too large to return by value on a
+// test's stack, so both drawing checks share one, written out here.
+test "sprites and text are drawn: box, tint, z order, hiding, width and spacing" {
+    let blob = provide { std.sys.Host } { file("assets/qb_test.bin")? }
+    let art = art_of_one()
+    let vm = gh3.qb.Vm {}
+    run(mut vm, blob, "flat")
+    assert vm.error == gh3.qb.OK
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = draw(mut fb, vm, blob, art, false)
+    assert done.sprites == 2u32 && done.unseen == 1u32 && done.no_texture == 0u32
+    // `box` is magenta over the white `under`, which shows beside it.
+    assert pixel(fb, 120.0, 110.0) & 0x00ffffffu32 >= 0x00f000f0u32
+    assert pixel(fb, 120.0, 110.0) & 0x0000ff00u32 <= 0x00000200u32
+    assert pixel(fb, 160.0, 130.0) & 0x00ffffffu32 >= 0x00f0f0f0u32
+    assert pixel(fb, 200.0, 110.0) == 0u32
+    assert pixel(fb, 420.0, 120.0) == 0u32
+
+    run(mut vm, blob, "words")
+    assert vm.error == gh3.qb.OK
+    let e = gh3.qb.element(vm, key("score"))
+    assert e.shadow && e.shadow_x == 3.0 && e.font_spacing == 5u32
+    let w = text_width(NUM_A9, "12", 5u32)
+    assert near(w, advance(NUM_A9, '1') + advance(NUM_A9, '2') + 5.0)
+    gh3.draw.clear(mut fb, 0u32)
+    let words = draw(mut fb, vm, blob, art, true)
+    assert words.texts == 1u32
+    // The outline's right edge is at the position: just is `right`.
+    let y = 101.0 + line_height(NUM_A9) * 0.5
+    assert pixel(fb, 500.0, y) != 0u32
+    assert pixel(fb, 500.0 - w, y) != 0u32
+}
+
+fn hud_id(name: str) -> u32 {
+    let p: [u8] = "p1"
+    gh3.qb.extend_crc(key(name), p)
+}
+
+fn target(vm: gh3.qb.Vm, name: str) -> (f32, f32) {
+    let e = gh3.qb.element(vm, hud_id(name))
+    assert e.id != 0u32
+    (e.target_x, e.target_y)
+}
+
+test "setup_hud from the disc builds the career HUD and the slide brings it in" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    let finished = build(mut vm, blob, art)
+    let error_key = vm.error_key
+    assert error_key == 0u32
+    assert vm.error == gh3.qb.OK
+    assert finished
+    assert gh3.qb.element_exists(vm, hud_id("HUD2D_rock_body"))
+    assert gh3.qb.element(vm, hud_id("HUD2D_Score_Text")).kind == gh3.qb.KIND_TEXT
+    assert gh3.qb.element(vm, hud_id("HUD2D_rock_tube_1")).kind == gh3.qb.KIND_SPRITE
+    // The containers start off the screen (docs/HIGHWAY.md has the values).
+    let (rx, ry) = target(vm, "HUD2D_rock_container")
+    assert rx == 2000.0 && ry == 610.0
+    let (nx, ny) = target(vm, "HUD2D_note_container")
+    assert nx == 330.0 && ny == 1610.0
+    slide_in(mut vm, blob, 1.0)
+    for i in 1u32..121u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    let (sx, sy) = target(vm, "HUD2D_score_container")
+    assert sx == 300.0 && sy == 650.0
+    let (tx, ty) = target(vm, "HUD2D_rock_container")
+    assert tx == 1260.0 && ty == 692.0
+}
+
+fn text_is_key(vm: gh3.qb.Vm, blob: [u8], id: u32, expect: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    if e.kind != gh3.qb.KIND_TEXT { return false }
+    let got = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = expect
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+fn text_is(vm: gh3.qb.Vm, blob: [u8], name: str, expect: str) -> bool {
+    text_is_key(vm, blob, hud_id(name), expect)
+}
+
+fn set_num(mut vm: gh3.qb.Vm, blob: [u8], p: u32, field: str, v: f32) -> bool {
+    set_player_field(mut vm, blob, p, gh3.qb.qbkey(field), gh3.qb.float(v))
+}
+
+test "update_score_fast from the disc drives the career HUD from player state" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    let finished = build(mut vm, blob, art)
+    assert finished && vm.error == gh3.qb.OK
+    slide_in(mut vm, blob, 1.0)
+    for i in 1u32..121u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    // State: score 4304, 27-note run, health 0.8 of 2, star power 50.
+    let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey("playing_song_for_real"), gh3.qb.int(0i32))
+    assert set_num(mut vm, blob, 0u32, "score", 4304.0f32)
+    assert set_num(mut vm, blob, 0u32, "current_run", 27.0f32)
+    assert set_num(mut vm, blob, 0u32, "current_health", 0.8f32)
+    assert set_num(mut vm, blob, 0u32, "star_power_amount", 50.0f32)
+    assert set_num(mut vm, blob, 0u32, "star_power_used", 0.0f32)
+    assert near(gh3.qb.number(gh3.qb.global_value(vm, gh3.qb.qbkey("health_scale"))), 2.0)
+    start_score_update(mut vm, blob, 0u32)
+    assert vm.error == gh3.qb.OK
+    for i in 121u32..361u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error_key == 0u32
+    assert vm.error == gh3.qb.OK
+    assert text_is(vm, blob, "HUD2D_Score_Text", "4304")
+    assert text_is(vm, blob, "HUD2D_Note_Streak_Text_1", "7")
+    assert text_is(vm, blob, "HUD2D_Note_Streak_Text_2", "2")
+    assert text_is(vm, blob, "HUD2D_Note_Streak_Text_3", "0")
+    assert text_is(vm, blob, "HUD2D_Note_Streak_Text_4", "0")
+    let needle = gh3.qb.element(vm, hud_id("HUD2D_rock_needle"))
+    // (2 - 0.8) / 2 * -84 + 42 = -8.4 degrees.
+    assert near(needle.rot_angle, -8.4f32)
+    let bg_y = gh3.qb.element(vm, hud_id("hud2d_rock_bg_yellow"))
+    let bg_g = gh3.qb.element(vm, hud_id("hud2d_rock_bg_green"))
+    let lt_y = gh3.qb.element(vm, hud_id("hud2d_rock_lights_yellow"))
+    assert near(bg_y.alpha, 0.4f32) && near(bg_g.alpha, 0.0f32) && near(lt_y.alpha, 1.0f32)
+    // 27-note run: multiplier 3, yellow/green streak tier (3), 7 lights: 3 full, 1 half.
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_nixie_3a")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_nixie_1a")).alpha, 0.0f32)
+    assert gh3.qb.element(vm, hud_id("HUD2D_score_light_unlit_1")).texture == gh3.qb.qbkey("hud_score_light_0_green")
+    assert gh3.qb.element(vm, hud_id("HUD2D_score_light_halflit_1")).texture == gh3.qb.qbkey("hud_score_light_1_green")
+    assert gh3.qb.element(vm, hud_id("HUD2D_score_light_allwaylit_1")).texture == gh3.qb.qbkey("hud_score_light_2_green")
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_light_allwaylit_3")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_light_halflit_4")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_light_allwaylit_4")).alpha, 0.0f32)
+    // The counter slid in from 1610 to 810.
+    let note = gh3.qb.element(vm, hud_id("HUD2D_note_container"))
+    assert near(note.x, 330.0f32) && near(note.y, 810.0f32)
+    // Star power 50: the first three tubes are full, the rest empty.
+    assert near(gh3.qb.element(vm, gh3.qb.qbkey("HUD2D_rock_tube_1p1full")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, gh3.qb.qbkey("HUD2D_rock_tube_2p1full")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, gh3.qb.qbkey("HUD2D_rock_tube_3p1full")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, gh3.qb.qbkey("HUD2D_rock_tube_4p1full")).alpha, 0.0f32)
+    assert near(gh3.qb.element(vm, gh3.qb.qbkey("HUD2D_rock_tube_1p1tube")).scale_y, 3.0f32)
+
+    // A six-digit score shrinks to the 175-unit score frame.
+    assert set_num(mut vm, blob, 0u32, "score", 1234567.0f32)
+    for i in 361u32..381u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    assert text_is(vm, blob, "HUD2D_Score_Text", "1234567")
+    let st = gh3.qb.element(vm, hud_id("HUD2D_Score_Text"))
+    assert near(st.scale_x * st.dims_x, 175.0f32) && near(st.scale_y, 1.0f32)
+
+    // Star power on: reset the run, then 7 notes with star_power_used = 1
+    // doubles multiplier 1 to 2 and swaps to the blue B nixie and blue lights.
+    assert set_num(mut vm, blob, 0u32, "current_run", 0.0f32)
+    for i in 381u32..391u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert set_num(mut vm, blob, 0u32, "star_power_used", 1.0f32)
+    assert set_num(mut vm, blob, 0u32, "star_power_amount", 100.0f32)
+    assert set_num(mut vm, blob, 0u32, "current_run", 7.0f32)
+    for i in 391u32..411u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_nixie_2b")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_nixie_2a")).alpha, 0.0f32)
+    assert gh3.qb.element(vm, hud_id("HUD2D_score_light_unlit_1")).texture == gh3.qb.qbkey("hud_score_light_0_blue")
+    assert near(gh3.qb.element(vm, gh3.qb.qbkey("HUD2D_rock_tube_6p1full")).alpha, 1.0f32)
+
+    // Rock meter red flash starts below the threshold and is killed above it.
+    assert set_num(mut vm, blob, 0u32, "current_health", 0.0f32)
+    for i in 411u32..431u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    assert gh3.qb.number(gh3.qb.global_value(vm, gh3.qb.qbkey("g_flash_red_going_p1"))) == 1.0
+    assert set_num(mut vm, blob, 0u32, "current_health", 2.0f32)
+    for i in 431u32..451u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    assert gh3.qb.number(gh3.qb.global_value(vm, gh3.qb.qbkey("g_flash_red_going_p1"))) == 0.0
+
+    // A 50-note run shows the disc's streak message script and the sound event.
+    assert set_num(mut vm, blob, 0u32, "star_power_used", 0.0f32)
+    assert set_num(mut vm, blob, 0u32, "star_power_amount", 50.0f32)
+    assert set_num(mut vm, blob, 0u32, "current_run", 50.0f32)
+    for i in 451u32..481u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    assert gh3.qb.element_exists(vm, gh3.qb.qbkey("HUD_Note_Streak_Combo1"))
+    assert text_is_key(vm, blob, gh3.qb.qbkey("note_streak_alert_1"), "50 Note Streak!")
+    assert vm.last_sound == gh3.qb.qbkey("UI_SFX_50_Note_Streak_SinglePlayer")
+
+    // Star power activation: the flash runs, kills the pulsate scripts and
+    // UpdateNixie forces the nixie to blue 8 without the run changing.
+    assert set_num(mut vm, blob, 0u32, "star_power_used", 1.0f32)
+    for i in 481u32..501u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_nixie_4a")).alpha, 1.0f32)
+    gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("hud_activated_star_power"))
+    for i in 501u32..561u32 { gh3.qb.update(mut vm, blob, i.to_f32() * 1000.0 / 60.0, DT) }
+    assert vm.error == gh3.qb.OK
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_nixie_8b")).alpha, 1.0f32)
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_nixie_4a")).alpha, 0.0f32)
+    assert near(gh3.qb.element(vm, hud_id("HUD2D_score_flash")).alpha, 0.0f32)
+}

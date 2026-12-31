@@ -1,0 +1,60 @@
+namespace gh3.bandroles
+
+// Reads the GH3R section appended to band.bin by tools/build_band.py
+// (docs/BAND.md): one standalone GH3B blob per band role, crowd ped and
+// instrument. Each blob has the same layout as the main band.bin character, so
+// gh3.band / gh3.banddraw can pose and draw it unchanged.
+
+pub const MAGIC: u32 = 0x52334847u32 // "GH3R"
+pub const HEADER: u64 = 16u64
+pub const RECORD: u64 = 24u64
+
+@derive(Copy)
+pub struct Role {
+    pub found: bool,
+    pub role: u32,
+    pub name: u32,
+    pub at: u64,
+    pub len: u64,
+    pub bones: u32,
+    pub clips: u32,
+}
+
+fn roles_at(d: [u8]) -> u64 {
+    if d.len() < 64u64 { return 0u64 }
+    gh3.draw.rd_u32(d, 60u64).to_u64()
+}
+
+pub fn available(d: [u8]) -> bool {
+    let at = roles_at(d)
+    if at == 0u64 || at + HEADER > d.len() { return false }
+    if gh3.draw.rd_u32(d, at) != MAGIC { return false }
+    if gh3.draw.rd_u32(d, at + 4u64) != 1u32 { return false }
+    let count = gh3.draw.rd_u32(d, at + 8u64).to_u64()
+    at + HEADER + count * RECORD <= d.len()
+}
+
+pub fn role_count(d: [u8]) -> u32 {
+    if !available(d) { return 0u32 }
+    gh3.draw.rd_u32(d, roles_at(d) + 8u64)
+}
+
+pub fn role(d: [u8], want: u32) -> Role {
+    let none = Role { found: false, role: 0u32, name: 0u32, at: 0u64, len: 0u64, bones: 0u32, clips: 0u32 }
+    if !available(d) { return none }
+    let base = roles_at(d)
+    let count = gh3.draw.rd_u32(d, base + 8u64)
+    for i in 0u32..count {
+        let r = base + HEADER + i.to_u64() * RECORD
+        if gh3.draw.rd_u32(d, r) == want {
+            let at = gh3.draw.rd_u32(d, r + 8u64).to_u64()
+            let len = gh3.draw.rd_u32(d, r + 12u64).to_u64()
+            if at > d.len() || len > d.len() - at { return none }
+            return Role {
+                found: true, role: want, name: gh3.draw.rd_u32(d, r + 4u64), at: at, len: len,
+                bones: gh3.draw.rd_u32(d, r + 16u64), clips: gh3.draw.rd_u32(d, r + 20u64),
+            }
+        }
+    }
+    none
+}

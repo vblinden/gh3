@@ -1,0 +1,418 @@
+namespace gh3.hud
+
+// The HUD: rock meter with star power tubes, score box with streak lights and
+// multiplier, note counter, messages. Single player uses
+// career_hud_2d_elements (scale 0.7); co-op uses coop_career_hud_2d_elements
+// (scale 0.75, score at (730,13), rock at (730,440), counter at (750,73)).
+// docs/HIGHWAY.md describes the elements.
+
+const SCALE: f32 = 0.7
+const COOP_SCALE: f32 = 0.75
+const RAD: f32 = 0.017453293
+const TUBE_ROT: [f32; 6] = [-47.5, -33.0, -18.5, 0.0, 21.0, 42.0]
+
+pub const MSG_NONE: u32 = 0u32
+pub const MSG_STAR_READY: u32 = 1u32
+pub const MSG_STREAK: u32 = 2u32
+pub const MSG_FAILED: u32 = 3u32
+pub const MSG_WON: u32 = 4u32
+
+@repr(C)
+pub struct Hud {
+    pub time: f32,
+    /// Needle position, follows the health.
+    pub needle: f32,
+    /// The three big tubes: 0 hidden behind the meter, 1 out.
+    pub bulbs: f32,
+    /// Star-power-ready shake of the rock meter, ms since start.
+    pub shake: f32,
+    /// Note counter: 0 below the screen, 1 in place.
+    pub counter: f32,
+    pub counter_on: bool,
+    pub shown_streak: u32,
+    pub flip: f32,
+    /// White flash over the multiplier when star power starts.
+    pub flash: f32,
+    pub msg: u32,
+    pub msg_value: u32,
+    pub msg_ms: f32,
+}
+
+/// A container: children are placed at pos + rot(scale * offset).
+struct Group {
+    x: f32,
+    y: f32,
+    k: f32,
+    rot: f32,
+    s: f32,
+}
+
+pub fn reset(mut h: Hud) {
+    h.time = 0.0
+    h.needle = 1.0
+    h.bulbs = 0.0
+    h.shake = 1.0e6
+    h.counter = 0.0
+    h.counter_on = false
+    h.shown_streak = 0u32
+    h.flip = 1.0
+    h.flash = 1.0e6
+    h.msg = 0u32
+    h.msg_value = 0u32
+    h.msg_ms = 0.0
+}
+
+pub fn message(mut h: Hud, id: u32, value: u32) {
+    h.msg = id
+    h.msg_value = value
+    h.msg_ms = 0.0
+}
+
+pub fn star_ready(mut h: Hud) {
+    h.shake = 0.0
+    message(mut h, MSG_STAR_READY, 0u32)
+}
+
+pub fn star_on(mut h: Hud) { h.flash = 0.0 }
+
+fn toward(v: f32, to: f32, step: f32) -> f32 {
+    if v < to { std.f32.min(v + step, to) } else { std.f32.max(v - step, to) }
+}
+
+pub fn update(mut h: Hud, dt_ms: f32, health: f32, star_power: f32, star_active: bool, streak: u32) {
+    h.time = h.time + dt_ms
+    h.needle = toward(h.needle, health, std.f32.max(std.f32.abs(health - h.needle), 0.05) * dt_ms / 120.0)
+    h.bulbs = toward(h.bulbs, if star_active || star_power >= 50.0 { 1.0 } else { 0.0 }, dt_ms / 400.0)
+    h.shake = h.shake + dt_ms
+    h.flash = h.flash + dt_ms
+    h.msg_ms = h.msg_ms + dt_ms
+    // The counter comes up at 25 notes in a row and leaves on a miss.
+    if streak >= 25u32 { h.counter_on = true }
+    if streak == 0u32 { h.counter_on = false }
+    h.counter = toward(h.counter, if h.counter_on { 1.0 } else { 0.0 }, dt_ms / 500.0)
+    if streak != h.shown_streak {
+        if streak != 0u32 || h.counter <= 0.0 { h.shown_streak = streak }
+        h.flip = 0.0
+    }
+    h.flip = std.f32.min(h.flip + dt_ms / 100.0, 1.0)
+}
+
+fn at(c: Group, x: f32, y: f32) -> (f32, f32) {
+    let cs = std.f32.cos(c.rot) * c.k * c.s
+    let sn = std.f32.sin(c.rot) * c.k * c.s
+    (c.x * c.s + x * cs - y * sn, c.y * c.s + x * sn + y * cs)
+}
+
+fn put(mut g: gh3.Game, art: [u8], c: Group, img: u32, x: f32, y: f32, w: f32, h: f32, jx: f32, jy: f32, rot: f32, alpha: f32) {
+    if alpha <= 0.0 { return }
+    let (px, py) = at(c, x, y)
+    let s = gh3.draw.sprite(art, img, px, py)
+    s.w = w * c.k * c.s
+    s.h = h * c.k * c.s
+    s.jx = jx
+    s.jy = jy
+    s.rot = c.rot + rot
+    s.alpha = alpha
+    gh3.draw.draw(mut g.fb, art, s)
+}
+
+fn child(c: Group, x: f32, y: f32, rot: f32) -> Group {
+    let (px, py) = at(c, x, y)
+    Group { x: px / c.s, y: py / c.s, k: c.k, rot: c.rot + rot, s: c.s }
+}
+
+/// Needle angle in degrees: 42 at full health, -42 at none.
+pub fn needle_angle(health: f32) -> f32 { 42.0 - 84.0 * (1.0 - health / 2.0) }
+
+fn ease(t: f32) -> f32 {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn rock(mut g: gh3.Game, art: [u8], slide: f32, coop: bool) {
+    let sc = if coop { COOP_SCALE } else { SCALE }
+    let c = if coop {
+        Group { x: 730.0, y: 440.0 - 880.0 * slide, k: 1.0, rot: 0.0, s: sc }
+    } else {
+        Group { x: 1260.0 + 740.0 * slide, y: 692.0 - 82.0 * slide, k: 1.0, rot: 0.0, s: sc }
+    }
+    // rock_back_and_forth_star_meter: up and big, down and small, back.
+    let s = g.hud.shake / 150.0
+    if s < 3.0 {
+        let up: f32 = if s < 1.0 { ease(s) } else if s < 2.0 { 1.0 - ease(s - 1.0) } else { 0.0 }
+        let down: f32 = if s < 1.0 { 0.0 } else if s < 2.0 { ease(s - 1.0) } else { 1.0 - ease(s - 2.0) }
+        c.y = c.y - 50.0 * up + 25.0 * down
+        c.k = 1.0 + 0.5 * up - 0.5 * down
+        c.rot = (10.0 * up - 15.0 * down) * RAD
+    }
+    let sp = g.play.star_power / 100.0 * 6.0
+    for i in 0u64..6u64 {
+        let small = i < 3u64
+        let tube = child(c, 128.0, 128.0, TUBE_ROT[i] * RAD)
+        let k: f32 = if small { 0.7 } else { 1.0 }
+        let y: f32 = if small { -160.0 } else { -170.0 * g.hud.bulbs }
+        let fill = std.f32.clamp(sp - i.to_f32(), 0.0, 1.0)
+        put(mut g, art, tube, gh3.art.HUD_ROCK_TUBE, 0.0, y, 64.0 * k, 128.0 * k, 0.0, 0.0, 0.0, 1.0)
+        let on = g.play.star_active
+        if fill > 0.0 {
+            let fy: f32 = if small { 40.0 } else { 32.0 }
+            put(mut g, art, tube, if on { gh3.art.HUD_ROCK_TUBE_GLOW_FILL_B } else { gh3.art.HUD_ROCK_TUBE_GLOW_FILL },
+                0.0, y + fy, 64.0 * k, 16.0 * k * 3.0 * fill, 0.0, 1.0, 0.0, 1.0)
+            put(mut g, art, tube, if on { gh3.art.HUD_ROCK_TUBE_GLOW_FULL_B } else { gh3.art.HUD_ROCK_TUBE_GLOW_FULL },
+                0.0, y, 64.0 * k, 128.0 * k, 0.0, 0.0, 0.0, fill)
+        }
+    }
+    let angle = needle_angle(g.hud.needle)
+    let red: f32 = if angle < -31.5 { 0.65 + 0.35 * std.f32.sin(g.hud.time / 200.0 * 3.14159) } else { 1.0 }
+    put(mut g, art, c, gh3.art.HUD_ROCK_BG_RED, 0.0, 0.0, 256.0, 256.0, -1.0, -1.0, 0.0, red)
+    put(mut g, art, c, gh3.art.HUD_ROCK_BG_YELLOW, 0.0, 0.0, 256.0, 256.0, -1.0, -1.0, 0.0,
+        if angle >= 0.0 { 1.0 } else { std.f32.max(1.0 + angle / 14.0, 0.0) })
+    put(mut g, art, c, gh3.art.HUD_ROCK_BG_GREEN, 0.0, 0.0, 256.0, 256.0, -1.0, -1.0, 0.0,
+        std.f32.clamp(angle / 14.0, 0.0, 1.0))
+    put(mut g, art, c, gh3.art.HUD_ROCK_LIGHTS_ALL, 0.0, 0.0, 256.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+    if angle > 14.0 {
+        put(mut g, art, c, gh3.art.HUD_ROCK_LIGHTS_GREEN, 128.0, 0.0, 128.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+    } else if angle >= -14.0 {
+        put(mut g, art, c, gh3.art.HUD_ROCK_LIGHTS_YELLOW, 128.0, 0.0, 128.0, 128.0, 0.0, -1.0, 0.0, 1.0)
+    } else {
+        put(mut g, art, c, gh3.art.HUD_ROCK_LIGHTS_RED, 0.0, 0.0, 128.0, 128.0, -1.0, -1.0, 0.0, red)
+    }
+    put(mut g, art, c, gh3.art.HUD_ROCK_NEEDLE, 136.0, 170.0, 16.0, 128.0, 0.5, 0.8, angle * RAD, 1.0)
+    put(mut g, art, c, gh3.art.HUD_ROCK_BODY, 0.0, 0.0, 256.0, 256.0, -1.0, -1.0, 0.0, 1.0)
+}
+
+const LIGHT: [u32; 12] = [
+    gh3.art.HUD_SCORE_LIGHT_0, gh3.art.HUD_SCORE_LIGHT_1, gh3.art.HUD_SCORE_LIGHT_2,
+    gh3.art.HUD_SCORE_LIGHT_0_GREEN, gh3.art.HUD_SCORE_LIGHT_1_GREEN, gh3.art.HUD_SCORE_LIGHT_2_GREEN,
+    gh3.art.HUD_SCORE_LIGHT_0_PURPLE, gh3.art.HUD_SCORE_LIGHT_1_PURPLE, gh3.art.HUD_SCORE_LIGHT_2_PURPLE,
+    gh3.art.HUD_SCORE_LIGHT_0_BLUE, gh3.art.HUD_SCORE_LIGHT_1_BLUE, gh3.art.HUD_SCORE_LIGHT_2_BLUE,
+]
+
+/// Half lights lit (0..10) for a streak: each tier of ten starts over.
+pub fn streak_lights(streak: u32) -> u32 {
+    if streak >= 31u32 { 10u32 } else if streak >= 21u32 { streak - 20u32 } else if streak >= 11u32 { streak - 10u32 } else { streak }
+}
+
+fn nixie(mult: u32, star: bool) -> u32 {
+    if mult <= 1u32 { gh3.art.HUD_SCORE_NIXIE_1A }
+    else if mult == 2u32 { if star { gh3.art.HUD_SCORE_NIXIE_2B } else { gh3.art.HUD_SCORE_NIXIE_2A } }
+    else if mult == 3u32 { gh3.art.HUD_SCORE_NIXIE_3A }
+    else if mult == 4u32 { if star { gh3.art.HUD_SCORE_NIXIE_4B } else { gh3.art.HUD_SCORE_NIXIE_4A } }
+    else if mult == 6u32 { gh3.art.HUD_SCORE_NIXIE_6B }
+    else { gh3.art.HUD_SCORE_NIXIE_8B }
+}
+
+fn counter(mut g: gh3.Game, art: [u8], coop: bool) {
+    let t = g.hud.counter
+    if t <= 0.0 { return }
+    let sc = if coop { COOP_SCALE } else { SCALE }
+    // In: overshoots by 60, then settles. Out: the way back.
+    let e = 1.0 - (1.0 - t) * (1.0 - t)
+    let over: f32 = if t > 0.75 { (1.0 - t) * 4.0 } else { 1.0 }
+    let bx = if coop { 750.0f32 } else { 330.0f32 }
+    let by = if coop { 73.0f32 } else { 810.0f32 }
+    let c = Group { x: bx, y: by + 800.0 * (1.0 - e) - 60.0 * over * e, k: 1.0, rot: 0.0, s: sc }
+    put(mut g, art, c, gh3.art.HUD_COUNTER_DRUM, 4.0, 40.0, 256.0, 64.0, -1.0, -1.0, 0.0, 1.0)
+    let v = g.hud.shown_streak
+    for i in 0u32..4u32 {
+        let d = v % 10u32
+        let used = i == 0u32 || v > 0u32
+        if used {
+            let roll: f32 = if i == 0u32 { (1.0 - g.hud.flip) * 10.0 } else { 0.0 }
+            let (px, py) = at(c, 185.0 - 37.0 * i.to_f32(), 70.0 - roll)
+            gh3.text.digit(mut g.fb, art, d, px, py, sc, if i == 0u32 { 0x460f0fu32 } else { 0xe6e6e6u32 })
+        }
+        v = v / 10u32
+    }
+    put(mut g, art, c, gh3.art.HUD_COUNTER_DRUM_ICON, 44.0, 40.0, 64.0, 64.0, -1.0, -1.0, 0.0, 1.0)
+    put(mut g, art, c, gh3.art.HUD_COUNTER_BODY, 0.0, 0.0, 256.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+}
+
+fn score(mut g: gh3.Game, art: [u8], slide: f32, coop: bool) {
+    let sc = if coop { COOP_SCALE } else { SCALE }
+    let c = if coop {
+        Group { x: 730.0, y: 13.0 - 3013.0 * slide, k: 1.0, rot: 0.0, s: sc }
+    } else {
+        Group { x: 300.0 - 800.0 * slide, y: 650.0 - 90.0 * slide, k: 1.0, rot: 0.0, s: sc }
+    }
+    let star = g.play.star_active
+    put(mut g, art, c, nixie(g.play.multiplier, star), 70.0, 90.0, 128.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+    put(mut g, art, c, gh3.art.HUD_SCORE_BODY, 0.0, 0.0, 256.0, 256.0, -1.0, -1.0, 0.0, 1.0)
+    let tier: u64 = if star { 9u64 } else if g.play.multiplier == 3u32 { 3u64 } else if g.play.multiplier >= 4u32 { 6u64 } else { 0u64 }
+    let lit = streak_lights(g.play.streak)
+    for i in 0u32..5u32 {
+        let y = 200.0 - 30.0 * i.to_f32()
+        put(mut g, art, c, LIGHT[tier], 0.0, y, 32.0, 32.0, -1.0, -1.0, 0.0, 1.0)
+        if lit >= i * 2u32 + 2u32 {
+            put(mut g, art, c, LIGHT[tier + 2u64], 0.0, y, 32.0, 32.0, -1.0, -1.0, 0.0, 1.0)
+        } else if lit == i * 2u32 + 1u32 {
+            put(mut g, art, c, LIGHT[tier + 1u64], 0.0, y, 32.0, 32.0, -1.0, -1.0, 0.0, 1.0)
+        }
+    }
+    let f = g.hud.flash
+    if f < 300.0 {
+        let a: f32 = if f < 200.0 { f / 200.0 } else { 1.0 - (f - 200.0) / 100.0 }
+        put(mut g, art, c, gh3.art.HUD_SCORE_FLASH, 128.0, 128.0, 64.0 * (1.0 + 4.0 * a), 64.0 * (1.0 + 4.0 * a), 0.0, 0.0, 0.0, a)
+    }
+    let (px, py) = at(c, 222.0, 80.0)
+    gh3.text.score(mut g.fb, art, g.play.score, px, py, sc)
+}
+
+// --- co-op career HUD (coop_career_hud_2d_elements) -----------------------
+// Root scale 0.75, one shared HUD for both players: score body at (730,13),
+// rock at (730,440), note counter at (750,73). The lights and multiplier
+// nixies are children of the rock container, not the score container.
+
+const COOP_LIGHT_ROT: [f32; 5] = [223.0, 202.0, 181.0, 160.0, 139.0]
+
+/// Needle angle in degrees for a health in 0..2 (script health_scale = 2):
+/// -74 at 0, 0 at 1, 74 at 2 (hud_gameplay.blood UpdateScoreFastPerFrame).
+pub fn coop_needle_angle(health: f32) -> f32 { 74.0 * (health - 1.0) }
+
+fn coop_rock(mut g: gh3.Game, art: [u8], slide: f32) {
+    let c = Group { x: 730.0, y: 440.0 - 880.0 * slide, k: 1.0, rot: 0.0, s: COOP_SCALE }
+    let s = g.hud.shake / 150.0
+    if s < 3.0 {
+        let up: f32 = if s < 1.0 { ease(s) } else if s < 2.0 { 1.0 - ease(s - 1.0) } else { 0.0 }
+        let down: f32 = if s < 1.0 { 0.0 } else if s < 2.0 { ease(s - 1.0) } else { 1.0 - ease(s - 2.0) }
+        c.y = c.y - 50.0 * up + 25.0 * down
+        c.k = 1.0 + 0.5 * up - 0.5 * down
+        c.rot = (10.0 * up - 15.0 * down) * RAD
+    }
+    // HUD2D_2p_c_rock_shadow, direct child of the rock container.
+    put(mut g, art, c, gh3.art.HUD_2P_C_ROCK_SHADOW, 0.0, 0.0, 128.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+    // Star power tubes, first three small and the big center three.
+    let sp = g.play.star_power / 100.0 * 6.0
+    for i in 0u64..6u64 {
+        let small = i < 3u64
+        let tube = child(c, 128.0, 128.0, TUBE_ROT[i] * RAD)
+        let k: f32 = if small { 0.7 } else { 1.0 }
+        let y: f32 = if small { -155.0 } else { -170.0 * g.hud.bulbs }
+        let fill = std.f32.clamp(sp - i.to_f32(), 0.0, 1.0)
+        put(mut g, art, tube, gh3.art.HUD_ROCK_TUBE, 0.0, y, 64.0 * k, 128.0 * k, 0.0, 0.0, 0.0, 1.0)
+        let on = g.play.star_active
+        if fill > 0.0 {
+            let fy: f32 = if small { 40.0 } else { 32.0 }
+            put(mut g, art, tube, if on { gh3.art.HUD_ROCK_TUBE_GLOW_FILL_B } else { gh3.art.HUD_ROCK_TUBE_GLOW_FILL },
+                0.0, y + fy, 64.0 * k, 16.0 * k * 3.0 * fill, 0.0, 1.0, 0.0, 1.0)
+            put(mut g, art, tube, if on { gh3.art.HUD_ROCK_TUBE_GLOW_FULL_B } else { gh3.art.HUD_ROCK_TUBE_GLOW_FULL },
+                0.0, y, 64.0 * k, 128.0 * k, 0.0, 0.0, 0.0, fill)
+        }
+    }
+    // Body children inherit the body's 2x scale: offsets and sizes double.
+    let angle = coop_needle_angle(g.hud.needle)
+    // HUD2D_rock_lights_all, then the coloured rings.
+    put(mut g, art, c, gh3.art.HUD_2P_C_ROCK_LIGHTS_ALL, 0.0, 0.0, 256.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+    let pos_limit = 24.666668f32
+    if angle > pos_limit {
+        put(mut g, art, c, gh3.art.HUD_2P_C_ROCK_LIGHT_GREEN, 128.0, 32.0, 128.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+    } else if angle >= -pos_limit {
+        put(mut g, art, c, gh3.art.HUD_2P_C_ROCK_LIGHT_YELLOW, 128.0, 32.0, 128.0, 64.0, 0.0, -1.0, 0.0, 1.0)
+    } else {
+        let flash = if angle <= -55.5f32 { 0.65 + 0.35 * std.f32.sin(g.hud.time / 200.0 * 3.14159) } else { 1.0 }
+        put(mut g, art, c, gh3.art.HUD_2P_C_ROCK_LIGHT_RED, 0.0, 32.0, 128.0, 128.0, -1.0, -1.0, 0.0, flash)
+    }
+    // Multiplier nixies: parent rock container at (70,70), scale 0.9.
+    let star = g.play.star_active
+    put(mut g, art, c, nixie(g.play.multiplier, star), 70.0, 70.0, 128.0 * 0.9, 128.0 * 0.9, -1.0, -1.0, 0.0, 1.0)
+    // Streak lights arc: light containers at (128,128), rotations
+    // 223..139; each bulb is at (0,-80) with rot 90 and dims 32x32.
+    let tier: u64 = if star { 9u64 } else if g.play.multiplier == 3u32 { 3u64 } else if g.play.multiplier >= 4u32 { 6u64 } else { 0u64 }
+    let lit = streak_lights(g.play.streak + g.play2.streak)
+    for i in 0u64..5u64 {
+        let lc = child(c, 128.0, 128.0, COOP_LIGHT_ROT[i] * RAD)
+        let (lx, ly) = at(lc, 0.0, -80.0)
+        let tex = if lit >= i.to_u32() * 2u32 + 2u32 { LIGHT[tier + 2u64] }
+            else if lit == i.to_u32() * 2u32 + 1u32 { LIGHT[tier + 1u64] } else { LIGHT[tier] }
+        let spx = gh3.draw.sprite(art, tex, lx, ly)
+        spx.w = 32.0 * c.k * c.s
+        spx.h = 32.0 * c.k * c.s
+        spx.rot = lc.rot + 90.0 * RAD
+        spx.alpha = 1.0
+        gh3.draw.draw(mut g.fb, art, spx)
+    }
+    // Needle: parent body, pos (68,71) doubled (136,142), dims 16x128,
+    // just [0.5 0.7].
+    put(mut g, art, c, gh3.art.HUD_2P_NEEDLE, 136.0, 142.0, 16.0, 128.0, 0.0, 0.4, angle * RAD, 1.0)
+    // Flash over the rock container (128,128), centered, 64x64.
+    let f = g.hud.flash
+    if f < 300.0 {
+        let a: f32 = if f < 200.0 { f / 200.0 } else { 1.0 - (f - 200.0) / 100.0 }
+        put(mut g, art, c, gh3.art.HUD_SCORE_FLASH, 128.0, 128.0, 64.0 * (1.0 + 4.0 * a), 64.0 * (1.0 + 4.0 * a), 0.0, 0.0, 0.0, a)
+    }
+    // Body last (z 5 over the lights, needle and tubes).
+    put(mut g, art, c, gh3.art.HUD_2P_C_ROCK_BODY, 0.0, 0.0, 256.0, 256.0, -1.0, -1.0, 0.0, 1.0)
+}
+
+fn coop_score(mut g: gh3.Game, art: [u8], slide: f32) {
+    let c = Group { x: 730.0, y: 13.0 - 3013.0 * slide, k: 1.0, rot: 0.0, s: COOP_SCALE }
+    put(mut g, art, c, gh3.art.HUD_2P_C_SCORE_BODY, 0.0, 0.0, 256.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+    // Score text is inside the score container at (226,95), scale 1.1, frame 200.
+    let (px, py) = at(c, 226.0, 95.0)
+    gh3.text.score_fit(mut g.fb, art, g.play.score + g.play2.score, px, py, COOP_SCALE, 200.0)
+}
+
+fn coop_counter(mut g: gh3.Game, art: [u8]) {
+    let t = g.hud.counter
+    if t <= 0.0 { return }
+    // co-op offscreen_note_streak_bar_off = (0,-600): slides down from above.
+    let e = 1.0 - (1.0 - t) * (1.0 - t)
+    let over: f32 = if t > 0.75 { (1.0 - t) * 4.0 } else { 1.0 }
+    let c = Group { x: 750.0, y: 73.0 - 600.0 * (1.0 - e) + 60.0 * over * e, k: 1.0, rot: 0.0, s: COOP_SCALE }
+    put(mut g, art, c, gh3.art.HUD_COUNTER_DRUM, 4.0, 40.0, 256.0, 64.0, -1.0, -1.0, 0.0, 1.0)
+    let v = g.hud.shown_streak
+    for i in 0u32..4u32 {
+        let d = v % 10u32
+        let used = i == 0u32 || v > 0u32
+        if used {
+            let roll: f32 = if i == 0u32 { (1.0 - g.hud.flip) * 10.0 } else { 0.0 }
+            let (px, py) = at(c, 185.0 - 37.0 * i.to_f32(), 70.0 - roll)
+            gh3.text.digit(mut g.fb, art, d, px, py, COOP_SCALE, if i == 0u32 { 0x460f0fu32 } else { 0xe6e6e6u32 })
+        }
+        v = v / 10u32
+    }
+    put(mut g, art, c, gh3.art.HUD_COUNTER_DRUM_ICON, 44.0, 40.0, 64.0, 64.0, -1.0, -1.0, 0.0, 1.0)
+    put(mut g, art, c, gh3.art.HUD_COUNTER_BODY, 0.0, 0.0, 256.0, 128.0, -1.0, -1.0, 0.0, 1.0)
+}
+
+/// `slide` 1 = off screen, 0 = in place.
+pub fn draw(mut g: gh3.Game, art: [u8], slide: f32) {
+    if g.coop_song {
+        coop_score(mut g, art, slide)
+        coop_counter(mut g, art)
+        coop_rock(mut g, art, slide)
+        messages(mut g, art)
+        return
+    }
+    score(mut g, art, slide, false)
+    counter(mut g, art, false)
+    rock(mut g, art, slide, false)
+    messages(mut g, art)
+}
+
+fn messages(mut g: gh3.Game, art: [u8]) {
+    let ms = g.hud.msg_ms
+    if g.hud.msg == MSG_NONE || ms > 2200.0 { return }
+    let a: f32 = std.f32.min(ms / 200.0, 1.0) * std.f32.clamp((2200.0 - ms) / 400.0, 0.0, 1.0)
+    let k: f32 = if ms < 200.0 { 4.0 - 2.8 * ms / 200.0 } else { 1.2 }
+    if g.hud.msg == MSG_STAR_READY {
+        gh3.text.center(mut g.fb, art, "Star Power Ready", 640.0, 230.0, k * 0.8, 0xffe1beu32, a)
+    } else if g.hud.msg == MSG_STREAK {
+        gh3.text.center_number(mut g.fb, art, g.hud.msg_value, " Note Streak!", 640.0, 230.0, k * 0.8, 0xffe1beu32, a)
+    }
+}
+
+test "needle follows the original's angles" {
+    assert(std.f32.abs(needle_angle(2.0) - 42.0) < 0.001)
+    assert(std.f32.abs(needle_angle(1.0)) < 0.001)
+    assert(std.f32.abs(needle_angle(0.0) + 42.0) < 0.001)
+}
+
+test "streak lights restart at every multiplier" {
+    assert(streak_lights(0u32) == 0u32)
+    assert(streak_lights(9u32) == 9u32)
+    assert(streak_lights(10u32) == 10u32)
+    assert(streak_lights(11u32) == 1u32)
+    assert(streak_lights(30u32) == 10u32)
+    assert(streak_lights(200u32) == 10u32)
+}

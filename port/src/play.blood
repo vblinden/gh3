@@ -1,0 +1,1758 @@
+namespace gh3.play
+
+// Single-player rules of Guitar Hero III, as read from GuitarFuncs in the
+// executable and the guitar_* scripts. docs/GAMEPLAY.md has the rules in
+// words and says what is not confirmed. Frets are the chart's mask bits
+// (green 1, red 2, yellow 4, blue 8, orange 16). Times are milliseconds.
+
+/// Largest chart on the disc has 3,722 notes.
+pub const MAX_NOTES: u32 = 4096u32
+pub const MAX_PHRASES: u32 = 255u32
+pub const MAX_EVENTS: u32 = 64u32
+const MAX_HOLDS: u32 = 4u32
+const HISTORY: u64 = 16u64
+const NO_PHRASE: u8 = 255u8
+
+// guitar_tweaks
+pub const EARLY_MS: f32 = 116.0f32
+pub const LATE_MS: f32 = 100.0f32
+pub const HAMMER_EARLY_MS: f32 = 83.0f32
+pub const HAMMER_LATE_MS: f32 = 83.0f32
+pub const STRUM_BEFORE_FORMING_MS: f32 = 34.0f32
+pub const FORM_BEFORE_STRUMMING_MS: f32 = 25.0f32
+/// The disc's ps2_input_offset. It compensates the console's lag, so it is not
+/// applied by default: a host may put it in `Play.input_offset_ms`.
+pub const PS2_INPUT_OFFSET_MS: f32 = -41.0f32
+const POINTS_PER_NOTE: i32 = 50i32
+const POINTS_PER_BEAT: f32 = 25.0f32
+const SEQUENCE_BONUS: f32 = 25.0f32
+const WHAMMY_ADD: f32 = 3.3333f32
+const DRAIN_PER_MEASURE: f32 = 12.5f32
+const WHAMMY_SHORTEN: f32 = 0.25f32
+/// Five 60 Hz frames (star_power_whammy).
+const WHAMMY_HOLD_MS: f32 = 83.3333f32
+
+pub const NOTE_PENDING: u8 = 0u8
+pub const NOTE_HIT: u8 = 1u8
+pub const NOTE_MISSED: u8 = 2u8
+pub const NOTE_HOLDING: u8 = 3u8
+pub const NOTE_DROPPED: u8 = 4u8
+
+pub const EV_HIT: u8 = 1u8
+pub const EV_MISS: u8 = 2u8
+pub const EV_OVERSTRUM: u8 = 3u8
+pub const EV_PHRASE: u8 = 4u8
+pub const EV_STAR_READY: u8 = 5u8
+pub const EV_STAR_ON: u8 = 6u8
+pub const EV_STAR_OFF: u8 = 7u8
+pub const EV_SUSTAIN_END: u8 = 8u8
+pub const EV_SUSTAIN_DROP: u8 = 9u8
+pub const EV_FAILED: u8 = 10u8
+pub const EV_MULTIPLIER: u8 = 11u8
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub kind: u8 = 0u8,
+    pub lanes: u8 = 0u8,
+    pub note: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Hold {
+    pub active: bool = false,
+    pub star: bool = false,
+    pub pattern: u32 = 0u32,
+    pub note: u32 = 0u32,
+    pub remaining_ms: f32 = 0.0f32,
+    pub total_ms: f32 = 0.0f32,
+    acc: f32 = 0.0f32,
+    awarded: i32 = 0i32,
+    max: i32 = 0i32,
+    last_ms: f32 = 0.0f32,
+    last_whammy: f32 = -1.0f32,
+    whammy_ms: f32 = 0.0f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Input {
+    pub held: u32 = 0u32,
+    pub strum: bool = false,
+    pub whammy: f32 = 0.0f32,
+    pub star: bool = false,
+}
+
+/// One piece of a spliced note stream (DifficultyUp): notes [start, start+count)
+/// of the chart array at `at`. Times are strictly increasing across segments.
+@repr(C) @derive(Copy)
+pub struct Seg {
+    pub at: u64 = 0u64,
+    pub start: u32 = 0u32,
+    pub count: u32 = 0u32,
+}
+
+pub const MAX_SEGS: u32 = 16u32;
+
+@repr(C)
+pub struct Play {
+    pub score: i32 = 0i32,
+    pub streak: u32 = 0u32,
+    pub best_streak: u32 = 0u32,
+    pub multiplier: u32 = 1u32,
+    /// 0..2
+    pub health: f32 = 1.0f32,
+    /// 0..100
+    pub star_power: f32 = 0.0f32,
+    pub star_active: bool = false,
+    pub failed: bool = false,
+    /// The guitar stem is silent (after a miss) until the next hit.
+    pub guitar_muted: bool = false,
+    pub held: u32 = 0u32,
+    pub notes_hit: u32 = 0u32,
+    pub notes_total: u32 = 0u32,
+    pub phrases_hit: u32 = 0u32,
+    pub base_score: i32 = 0i32,
+    /// Added to the song clock for judging only.
+    pub input_offset_ms: f32 = 0.0f32,
+    /// Hit window in ms (check_time_early / check_time_late * 1000; the
+    /// Easy Expert and Precision Mode cheats change them).
+    pub early_ms: f32 = 116.0f32,
+    pub late_ms: f32 = 100.0f32,
+    /// No Fail: a miss or overstrum cannot fail the song (crowd_decrease).
+    pub no_fail: bool = false,
+    /// Co-op rules: star power gains are mirrored to the partner, drain and
+    /// whammy use star_power_drain_rate_coop / _whammy_add_coop.
+    pub coop: bool = false,
+    pub drain_per_measure: f32 = 12.5f32,
+    pub whammy_add: f32 = 3.3333f32,
+    /// Star power gained this step before mirroring to the partner.
+    pub gain_out: f32 = 0.0f32,
+    /// 0 guitar, 1 rhythm, 2 co-op guitar, 3 co-op rhythm.
+    pub part: u32 = 0u32,
+    /// Boss battles use career health values and battle cards instead of star power.
+    pub boss_mode: bool = false,
+    /// Difficulty the song started on (DifficultyUp changes `difficulty` temporarily).
+    pub base_difficulty: u32 = 0u32,
+    /// Double Notes from a battle attack: note-time window [from, to) affected.
+    pub double_from_ms: f32 = -1.0f32,
+    pub double_to_ms: f32 = -1.0f32,
+    pub note_count: u32 = 0u32,
+    /// First note not yet judged.
+    pub cur: u32 = 0u32,
+    pub note_state: [u8; 4096] = [0u8; 4096],
+    pub hopo: [bool; 4096] = [false; 4096],
+    pub in_star: [bool; 4096] = [false; 4096],
+    pub holds: [Hold; 4] = [Hold {}; 4],
+    pub events: [Event; 64] = [Event {}; 64],
+    /// Events of the latest step only.
+    pub event_count: u32 = 0u32,
+    phrase_of: [u8; 4096] = [255u8; 4096],
+    difficulty: u32 = 0u32,
+    pub notes_at: u64 = 0u64,
+    /// Non-zero when DifficultyUp spliced the stream into segments; virtual
+    /// note i is then located through `segs` instead of `notes_at`.
+    segs: [Seg; 16] = [Seg {}; 16],
+    seg_count: u32 = 0u32,
+    /// Hammer-on tolerance scroll time override (boss 2-player scroll_time).
+    pub scroll_ms: f32 = 0.0f32,
+    hopo_scale: f32 = 2.95f32,
+    phrases_at: u64 = 0u64,
+    phrase_count: u32 = 0u32,
+    frets_at: u64 = 0u64,
+    fret_count: u32 = 0u32,
+    sigs_at: u64 = 0u64,
+    sig_count: u32 = 0u32,
+    length_ms: i32 = 0i32,
+    next_fret: u32 = 0u32,
+    first_beat_ms: f32 = 500.0f32,
+    beat_ms: f32 = 500.0f32,
+    measure_ms: f32 = 2000.0f32,
+    invincible_ms: f32 = 0.0f32,
+    last_pattern: u32 = 0u32,
+    pending_ms: f32 = -1.0f32,
+    ignore_ms: f32 = -1.0f32,
+    ignore_pattern: u32 = 0u32,
+    history: [u32; 16] = [0u32; 16],
+    history_ms: [f32; 16] = [-1000000.0f32; 16],
+    seq: u32 = 0u32,
+    seq_phrase: u8 = 255u8,
+    /// Section marker times (ms) from charts.bin, and per-section hit/max
+    /// note counts for the detailed stats screen (GuitarFuncs detailedstats).
+    pub section_count: u32 = 0u32,
+    pub section_time: [i32; 48] = [0i32; 48],
+    pub section_hits: [u32; 48] = [0u32; 48],
+    pub section_max: [u32; 48] = [0u32; 48],
+}
+
+// --- charts.bin ---------------------------------------------------------
+
+fn rd_u32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32() | (d[o + 1u64].to_u32() << 8u32) | (d[o + 2u64].to_u32() << 16u32) | (d[o + 3u64].to_u32() << 24u32)
+}
+
+fn rd_i32(d: [u8], o: u64) -> i32 { rd_u32(d, o).to_i32() }
+
+fn note_loc(p: Play, i: u32) -> (u64, u32) {
+    if p.seg_count == 0u32 { return (p.notes_at, i) }
+    let rem = i
+    for k in 0u32..p.seg_count {
+        let s = p.segs[k.to_u64()]
+        if rem < s.count { return (s.at, s.start + rem) }
+        rem -= s.count
+    }
+    (p.notes_at, i)
+}
+
+fn note_time(p: Play, charts: [u8], i: u32) -> f32 {
+    let (at, j) = note_loc(p, i)
+    rd_i32(charts, at + j.to_u64() * 12u64).to_f32()
+}
+
+pub fn note_time_ms(p: Play, charts: [u8], i: u32) -> f32 { note_time(p, charts, i) }
+pub fn note_len_ms(p: Play, charts: [u8], i: u32) -> f32 { note_length(p, charts, i) }
+pub fn note_raw_mask(p: Play, charts: [u8], i: u32) -> u32 { note_mask(p, charts, i) }
+
+/// GuitarFuncs::Detailedstats_SkipToSection 0x2b4db8: the last marker whose
+/// time is at or before the note time.
+fn section_of(p: Play, t: f32) -> u32 {
+    let idx = 0u32
+    for k in 0u32..p.section_count {
+        if p.section_time[k.to_u64()].to_f32() <= t { idx = k } else { break }
+    }
+    idx
+}
+
+fn section_hit(mut p: Play, charts: [u8], i: u32) {
+    if p.section_count == 0u32 { return }
+    let k = section_of(p, note_time(p, charts, i)).to_u64()
+    p.section_hits[k] += 1u32
+    p.section_max[k] += 1u32
+}
+
+fn section_miss(mut p: Play, charts: [u8], i: u32) {
+    if p.section_count == 0u32 { return }
+    let k = section_of(p, note_time(p, charts, i)).to_u64()
+    p.section_max[k] += 1u32
+}
+fn note_length(p: Play, charts: [u8], i: u32) -> f32 {
+    let (at, j) = note_loc(p, i)
+    rd_i32(charts, at + j.to_u64() * 12u64 + 4u64).to_f32()
+}
+fn note_mask(p: Play, charts: [u8], i: u32) -> u32 {
+    let (at, j) = note_loc(p, i)
+    rd_u32(charts, at + j.to_u64() * 12u64 + 8u64)
+}
+/// GuitarFuncs::get_strum_pattern_compressed 0x2b49c0
+pub fn pattern(p: Play, charts: [u8], i: u32) -> u32 { note_mask(p, charts, i) & 31u32 }
+fn fret_time(p: Play, charts: [u8], i: u32) -> f32 { rd_i32(charts, p.frets_at + i.to_u64() * 4u64).to_f32() }
+
+// --- frets --------------------------------------------------------------
+
+/// GuitarFuncs::strip_lower_notes 0x2b48b0: only the highest fret held.
+pub fn top_fret(held: u32) -> u32 {
+    if held & 16u32 != 0u32 { 16u32 }
+    else if held & 8u32 != 0u32 { 8u32 }
+    else if held & 4u32 != 0u32 { 4u32 }
+    else if held & 2u32 != 0u32 { 2u32 }
+    else { held & 1u32 }
+}
+
+/// GuitarFuncs::single_note 0x2b4aa8
+pub fn single_note(pat: u32) -> bool { pat == 1u32 || pat == 2u32 || pat == 4u32 || pat == 8u32 || pat == 16u32 }
+
+/// GuitarFuncs::FillInputArray 0x2c08b8 DoubleNotes lane additions
+/// (the note mask is the port's green=1 .. orange=16 bits; the original uses
+/// green=0x10000 .. orange=1). Chords not listed are left unchanged.
+pub fn double_pattern(pat: u32, difficulty: u32) -> u32 {
+    if single_note(pat) {
+        if pat == 1u32 { return pat | 2u32 }
+        if pat == 2u32 { return pat | 4u32 }
+        if pat == 4u32 { return if difficulty != 0u32 { pat | 2u32 } else { pat | 8u32 } }
+        if pat == 8u32 { return if difficulty >= 2u32 { pat | 4u32 } else { pat | 16u32 } }
+        if pat == 16u32 { return pat | 4u32 }
+        return pat
+    }
+    if pat == (2u32 | 8u32) { return if difficulty >= 2u32 { pat | 4u32 } else { pat | 16u32 } }
+    if pat == (4u32 | 16u32) { return pat | 2u32 }
+    if pat == (8u32 | 16u32) { return pat | 4u32 }
+    if pat == (4u32 | 8u32) { return if difficulty >= 2u32 { pat | 2u32 } else { pat | 16u32 } }
+    if pat == (2u32 | 16u32) { return pat | 8u32 }
+    if pat == (2u32 | 4u32) { return if difficulty == 0u32 { pat | 1u32 } else { pat | 8u32 } }
+    if pat == (1u32 | 4u32) { return if difficulty != 0u32 { pat | 2u32 } else { pat | 8u32 } }
+    if pat == (1u32 | 8u32) { return pat | 2u32 }
+    if pat == (1u32 | 2u32) { return pat | 4u32 }
+    pat
+}
+
+/// The pattern a note is actually judged on: its chart mask, possibly doubled
+/// by a battle Double Notes attack (affected note times are [from, to)).
+pub fn judged_pattern(p: Play, charts: [u8], i: u32) -> u32 {
+    let pat = pattern(p, charts, i)
+    if p.boss_mode && p.double_from_ms >= 0.0f32 && p.double_to_ms > p.double_from_ms {
+        let t = note_time(p, charts, i)
+        if t >= p.double_from_ms && t < p.double_to_ms { return double_pattern(pat, p.base_difficulty) }
+    }
+    pat
+}
+
+/// True when Double Notes covers this note's time (FillInputArray ran while
+/// the 5 s timer was running, scroll_time ahead of the note).
+pub fn in_double_window(p: Play, charts: [u8], i: u32) -> bool {
+    if !p.boss_mode || p.double_from_ms < 0.0f32 || p.double_to_ms <= p.double_from_ms { return false }
+    let t = note_time(p, charts, i)
+    t >= p.double_from_ms && t < p.double_to_ms
+}
+
+/// GuitarFuncs::strip_single_note_strum 0x2b48e0: a single note lets lower
+/// frets stay down.
+pub fn anchored(required: u32, held: u32) -> u32 {
+    if single_note(required) { held & (31u32 ^ (required - 1u32)) } else { held }
+}
+
+fn gems(pat: u32) -> i32 {
+    let n = 0i32
+    for b in 0u32..5u32 {
+        if pat & (1u32 << b) != 0u32 { n += 1i32 }
+    }
+    n
+}
+
+// --- setup --------------------------------------------------------------
+
+/// Time signature in force at `t`: (numerator, denominator).
+fn signature(p: Play, charts: [u8], t: f32) -> (u32, u32) {
+    let num = 4u32
+    let den = 4u32
+    for i in 0u32..p.sig_count {
+        let at = p.sigs_at + i.to_u64() * 12u64
+        if i > 0u32 && rd_i32(charts, at).to_f32() > t { break }
+        num = rd_u32(charts, at + 4u64)
+        den = rd_u32(charts, at + 8u64)
+    }
+    (num, den)
+}
+
+/// Index of the fret bar interval holding `t` (clamped to the song).
+fn beat_index(p: Play, charts: [u8], t: f32) -> u32 {
+    let lo = 0u32
+    let hi = p.fret_count - 1u32
+    loop {
+        if lo + 1u32 >= hi { break }
+        let mid = (lo + hi) / 2u32
+        if fret_time(p, charts, mid) <= t { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn beat_at(p: Play, charts: [u8], i: u32) -> f32 { fret_time(p, charts, i + 1u32) - fret_time(p, charts, i) }
+
+fn scroll_ms(difficulty: u32) -> f32 {
+    if difficulty == 0u32 { 3500.0 } else if difficulty == 1u32 { 3000.0 } else if difficulty == 2u32 { 2750.0 } else { 2500.0 }
+}
+
+/// GuitarFuncs::FillInputArray 0x2c08b8 with the tolerance of
+/// Scriptfretbar_update_hammer_on_tolerance_CFunc 0x2cb530, taken at the time
+/// the note enters the highway.
+fn mark_hopos(mut p: Play, charts: [u8], scale: f32) {
+    for i in 0u32..p.note_count {
+        let pat = pattern(p, charts, i)
+        let flag = false
+        if i > 0u32 {
+            let t = note_time(p, charts, i)
+            let scroll = if p.scroll_ms > 0.0f32 { p.scroll_ms } else { scroll_ms(p.difficulty) }
+            let bar = beat_index(p, charts, t - scroll)
+            let (_, den) = signature(p, charts, fret_time(p, charts, bar))
+            let tolerance = beat_at(p, charts, bar) / scale * (den >> 2u32).to_f32()
+            flag = t - note_time(p, charts, i - 1u32) <= tolerance && single_note(pat) && pat != pattern(p, charts, i - 1u32)
+        }
+        if note_mask(p, charts, i) & 32u32 != 0u32 { flag = !flag }
+        p.hopo[i.to_u64()] = flag
+    }
+}
+
+fn mark_phrases(mut p: Play, charts: [u8]) {
+    for k in 0u32..p.phrase_count {
+        let at = p.phrases_at + k.to_u64() * 12u64
+        let from = rd_i32(charts, at).to_f32()
+        let to = from + rd_i32(charts, at + 4u64).to_f32()
+        for i in 0u32..p.note_count {
+            let t = note_time(p, charts, i)
+            if t >= from && t < to {
+                p.phrase_of[i.to_u64()] = k.to_u8()
+                p.in_star[i.to_u64()] = true
+            }
+        }
+    }
+}
+
+/// Points a sustain is worth at multiplier 1 (ScriptCalcSongScoreInfo 0x2b3b98).
+fn hold_max(p: Play, charts: [u8], i: u32) -> i32 {
+    let t = note_time(p, charts, i)
+    let len = note_length(p, charts, i)
+    let bar = beat_index(p, charts, t)
+    let beat = beat_at(p, charts, bar)
+    // get_required_whammy_length 0x2b71d8
+    let rest = len - WHAMMY_SHORTEN * beat
+    if rest <= 0.0 || len <= 0.5f32 * beat { return 0i32 }
+    let sum = 0.0f32
+    let from = t
+    let k = bar
+    loop {
+        if rest <= 0.0f32 || k + 1u32 >= p.fret_count { break }
+        let interval = beat_at(p, charts, k)
+        let part = fret_time(p, charts, k + 1u32) - from
+        if part > rest { part = rest }
+        if part > 0.0f32 && interval > 0.0f32 { sum += POINTS_PER_BEAT * part / interval }
+        rest -= part
+        from = fret_time(p, charts, k + 1u32)
+        k += 1u32
+    }
+    (sum + 0.5f32).to_i32()
+}
+
+/// The charts.bin extension (rhythm/co-op parts): (notes_at, notes_n,
+/// stars_at, stars_n), or false if absent. part 1 rhythm, 2 coop guitar,
+/// 3 coop rhythm; difficulty 0..3.
+fn part_arrays(charts: [u8], song: u32, difficulty: u32, part: u32,
+               mut out: [u64; 4]) -> bool {
+    let len = charts.len()
+    if len < 8u64 { return false }
+    // "GH3X" bytes G H 3 X read little-endian.
+    if rd_u32(charts, len - 4u64) != 0x58334847u32 { return false }
+    let ext = rd_u32(charts, len - 8u64).to_u64()
+    if ext + 8u64 > len || rd_u32(charts, ext) != 0x58334847u32 { return false }
+    let count = rd_u32(charts, ext + 4u64)
+    if song >= count || part < 1u32 || part > 3u32 || difficulty > 3u32 { return false }
+    let dir = ext + 8u64 + song.to_u64() * 192u64
+    let base = dir + ((part - 1u32) * 8u32 + difficulty * 2u32).to_u64() * 8u64
+    if base + 16u64 > len { return false }
+    out[0u64] = rd_u32(charts, base).to_u64()
+    out[1u64] = rd_u32(charts, base + 4u64).to_u64()
+    out[2u64] = rd_u32(charts, base + 8u64).to_u64()
+    out[3u64] = rd_u32(charts, base + 12u64).to_u64()
+    out[1u64] > 0u64
+}
+
+/// Begin at `from_ms` (the devil-finish restart at marker 37 keeps the run's
+/// score and health, as start_gem_scroller does for devil_finish_restart).
+pub fn start_at(mut p: Play, charts: [u8], song: u32, difficulty: u32, from_ms: f32, keep_run: bool) {
+    start_internal(mut p, charts, song, difficulty, 0u32, from_ms, keep_run)
+}
+
+/// Begin song record `song` at `difficulty` (0 easy .. 3 expert) on a chart
+/// part: 0 guitar, 1 rhythm/bass, 2 co-op guitar, 3 co-op rhythm.
+/// ScriptGuitarInputLogicInit 0x2b8600, crowd_reset, calc_health_invincible_time.
+pub fn start_part(mut p: Play, charts: [u8], song: u32, difficulty: u32, part: u32) {
+    start_internal(mut p, charts, song, difficulty, part, 0.0f32, false)
+}
+
+fn start_internal(mut p: Play, charts: [u8], song: u32, difficulty: u32, part: u32,
+                  from_ms: f32, keep_run: bool) {
+    let score = p.score
+    let streak = p.streak
+    let best_streak = p.best_streak
+    let multiplier = p.multiplier
+    let health = p.health
+    let notes_hit = p.notes_hit
+    let notes_total = p.notes_total
+    let base_score = p.base_score
+    let phrases_hit = p.phrases_hit
+    reset(mut p)
+    if keep_run {
+        p.score = score
+        p.streak = streak
+        p.best_streak = best_streak
+        p.multiplier = multiplier
+        p.health = health
+        p.notes_hit = notes_hit
+        p.notes_total = notes_total
+        p.base_score = base_score
+        p.phrases_hit = phrases_hit
+    }
+    let d = if difficulty > 3u32 { 3u32 } else { difficulty }
+    p.seg_count = 0u32
+    let rec = 8u64 + song.to_u64() * 128u64
+    p.difficulty = d
+    p.base_difficulty = d
+    p.part = part
+    p.boss_mode = rd_u32(charts, rec + 120u64) != 0u32
+    p.length_ms = rd_i32(charts, rec + 4u64)
+    let scale = std.f32.from_bits(rd_u32(charts, rec + 24u64))
+    p.hopo_scale = scale
+    let notes = rec + 32u64 + d.to_u64() * 8u64
+    let phrases = rec + 64u64 + d.to_u64() * 8u64
+    let ext: [u64; 4] = [0u64; 4]
+    let use_ext = part > 0u32 && part_arrays(charts, song, d, part, mut ext)
+    if use_ext {
+        p.notes_at = ext[0u64]
+        p.note_count = ext[1u64].to_u32()
+        p.phrases_at = ext[2u64]
+        p.phrase_count = ext[3u64].to_u32()
+    } else {
+        p.notes_at = rd_u32(charts, notes).to_u64()
+        p.note_count = rd_u32(charts, notes + 4u64)
+        p.phrases_at = rd_u32(charts, phrases).to_u64()
+        p.phrase_count = rd_u32(charts, phrases + 4u64)
+    }
+    if p.note_count > MAX_NOTES { p.note_count = MAX_NOTES }
+    if p.phrase_count > MAX_PHRASES { p.phrase_count = MAX_PHRASES }
+    p.frets_at = rd_u32(charts, rec + 96u64).to_u64()
+    p.fret_count = rd_u32(charts, rec + 100u64)
+    p.sigs_at = rd_u32(charts, rec + 104u64).to_u64()
+    p.sig_count = rd_u32(charts, rec + 108u64)
+    let sec_at = rd_u32(charts, rec + 112u64).to_u64()
+    let sec_n = rd_u32(charts, rec + 116u64)
+    p.section_count = if sec_n > 48u32 { 48u32 } else { sec_n }
+    for k in 0u32..p.section_count {
+        p.section_time[k.to_u64()] = rd_i32(charts, sec_at + k.to_u64() * 16u64)
+    }
+    // The song's input_offset is added to the judging clock.
+    p.input_offset_ms += rd_i32(charts, rec + 12u64).to_f32()
+    if from_ms > 0.0f32 {
+        let lo = 0u32
+        let hi = p.note_count
+        while lo < hi {
+            let mid = (lo + hi) / 2u32
+            if note_time(p, charts, mid) < from_ms { lo = mid + 1u32 } else { hi = mid }
+        }
+        p.cur = lo
+    }
+    if p.fret_count >= 2u32 {
+        p.first_beat_ms = beat_at(p, charts, 0u32)
+        p.beat_ms = p.first_beat_ms
+        let (num, _) = signature(p, charts, fret_time(p, charts, 0u32))
+        p.measure_ms = p.beat_ms * num.to_f32()
+    }
+    p.invincible_ms = if difficulty == 0u32 { p.length_ms.to_f32() * 0.2f32 }
+        else if difficulty == 1u32 { p.length_ms.to_f32() * 0.1f32 }
+        else { 0.0f32 }
+    mark_phrases(mut p, charts)
+    if p.boss_mode && p.scroll_ms <= 0.0f32 {
+        p.scroll_ms = if d == 0u32 { 2800.0f32 } else if d == 1u32 { 2400.0f32 }
+            else if d == 2u32 { 2200.0f32 } else { 2000.0f32 }
+    }
+    if p.fret_count >= 2u32 { mark_hopos(mut p, charts, scale) }
+    if !keep_run {
+        p.notes_total = p.note_count
+        p.base_score = 0i32
+        for i in 0u32..p.note_count {
+            p.base_score += POINTS_PER_NOTE * gems(pattern(p, charts, i)) + hold_max(p, charts, i)
+        }
+    }
+}
+
+/// Begin the single-player guitar chart (existing callers/tests).
+pub fn start(mut p: Play, charts: [u8], song: u32, difficulty: u32) {
+    start_part(mut p, charts, song, difficulty, 0u32)
+}
+
+/// Set a boss scroll_time (full scroll including destroy_time) and recompute
+/// the chart's hammer-on flags with it.
+pub fn set_boss_scroll(mut p: Play, charts: [u8], scroll_ms_in: f32) {
+    p.scroll_ms = scroll_ms_in
+    if p.fret_count >= 2u32 { mark_hopos(mut p, charts, p.hopo_scale) }
+}
+
+/// DifficultyUp: splice the active note stream at `boundary_ms` (song time
+/// plus the target's full scroll_time, in ms). Old queued notes before the
+/// boundary stay, new chart notes at/after it are appended; the run, active
+/// sustains, hover judging state and already-judged prefix are kept. This is
+/// what the original gem_array_events switch_script does to the response
+/// queue (docs/GAMEPLAY.md).
+pub fn switch_difficulty(mut p: Play, charts: [u8], song: u32, new_difficulty: u32, boundary_ms: f32) {
+    let d = if new_difficulty > 3u32 { 3u32 } else { new_difficulty }
+    // Existing virtual stream as segments.
+    let old: [Seg; 16] = [Seg {}; 16]
+    let old_n = if p.seg_count > 0u32 { p.seg_count } else {
+        old[0u64] = Seg { at: p.notes_at, start: 0u32, count: p.note_count }
+        1u32
+    }
+    if p.seg_count > 0u32 {
+        for k in 0u32..p.seg_count { old[k.to_u64()] = p.segs[k.to_u64()] }
+    }
+    let out: [Seg; 16] = [Seg {}; 16]
+    let out_n = 0u32
+    let kept = 0u32
+    for k in 0u32..old_n {
+        let s = old[k.to_u64()]
+        // Find first note in this segment with time >= boundary.
+        let lo = 0u32
+        let hi = s.count
+        while lo < hi {
+            let mid = (lo + hi) / 2u32
+            let t = rd_i32(charts, s.at + (s.start + mid).to_u64() * 12u64).to_f32()
+            if t < boundary_ms { lo = mid + 1u32 } else { hi = mid }
+        }
+        if lo > 0u32 && out_n < MAX_SEGS {
+            out[out_n.to_u64()] = Seg { at: s.at, start: s.start, count: lo }
+            out_n += 1u32
+            kept += lo
+        }
+        if lo < s.count { break }
+    }
+    // New chart suffix.
+    let rec = 8u64 + song.to_u64() * 128u64
+    let new_at = rd_u32(charts, rec + 32u64 + d.to_u64() * 8u64).to_u64()
+    let new_count = rd_u32(charts, rec + 36u64 + d.to_u64() * 8u64)
+    let lo = 0u32
+    let hi = new_count
+    while lo < hi {
+        let mid = (lo + hi) / 2u32
+        let t = rd_i32(charts, new_at + mid.to_u64() * 12u64).to_f32()
+        if t < boundary_ms { lo = mid + 1u32 } else { hi = mid }
+    }
+    if new_count > lo && out_n < MAX_SEGS {
+        out[out_n.to_u64()] = Seg { at: new_at, start: lo, count: new_count - lo }
+        out_n += 1u32
+    }
+    let total = kept
+    if new_count > lo { total += new_count - lo }
+    let cap = if total > MAX_NOTES { MAX_NOTES } else { total }
+    p.difficulty = d
+    p.length_ms = rd_i32(charts, rec + 4u64)
+    p.frets_at = rd_u32(charts, rec + 96u64).to_u64()
+    p.fret_count = rd_u32(charts, rec + 100u64)
+    p.sigs_at = rd_u32(charts, rec + 104u64).to_u64()
+    p.sig_count = rd_u32(charts, rec + 108u64)
+    p.segs = out
+    p.seg_count = out_n
+    p.note_count = cap
+    // The appended notes begin as pending; keep every prefix state (hits,
+    // misses, held sustain and phrase state).
+    for i in kept..p.note_count {
+        p.note_state[i.to_u64()] = NOTE_PENDING
+        p.hopo[i.to_u64()] = false
+        p.in_star[i.to_u64()] = false
+        p.phrase_of[i.to_u64()] = NO_PHRASE
+    }
+    // Phrase membership for the new suffix uses the base star markers.
+    for k in 0u32..p.phrase_count {
+        let at = p.phrases_at + k.to_u64() * 12u64
+        let from = rd_i32(charts, at).to_f32()
+        let to = from + rd_i32(charts, at + 4u64).to_f32()
+        for i in kept..p.note_count {
+            let t = note_time(p, charts, i)
+            if t >= from && t < to {
+                p.phrase_of[i.to_u64()] = k.to_u8()
+                p.in_star[i.to_u64()] = true
+            }
+        }
+    }
+    if p.fret_count >= 2u32 {
+        let scale = std.f32.from_bits(rd_u32(charts, rec + 24u64))
+        mark_hopos(mut p, charts, scale)
+    }
+    // seq/seq_phrase stay: the current phrase's state has not changed.
+}
+
+fn drop_all_holds(mut p: Play) {
+    for i in 0u64..4u64 { p.holds[i] = Hold {} }
+}
+
+pub fn apply_double_window(mut p: Play, from_ms: f32, to_ms: f32) {
+    p.double_from_ms = from_ms
+    p.double_to_ms = to_ms
+}
+
+/// End of the longest active sustain, for hold_difficulty_up.
+pub fn active_sustain_end(p: Play, now: f32) -> f32 {
+    let end = now
+    for h in 0u64..4u64 {
+        if p.holds[h].active && now + p.holds[h].remaining_ms > end { end = now + p.holds[h].remaining_ms }
+    }
+    end
+}
+
+/// Apply the cheat configuration read from the menu VM (options_cheats.blood):
+/// Easy Expert doubles early/late, Precision halves them (the scripts already
+/// store the result in check_time_early/check_time_late); No Fail turns off
+/// crowd health loss and song failure.
+pub fn apply_cheats(mut p: Play, early_ms: f32, late_ms: f32, no_fail: bool) {
+    p.early_ms = if early_ms > 0.0f32 { early_ms } else { EARLY_MS }
+    p.late_ms = if late_ms > 0.0f32 { late_ms } else { LATE_MS }
+    p.no_fail = no_fail
+}
+
+/// Clear everything but the host's input offset.
+fn reset(mut p: Play) {
+    p.score = 0i32
+    p.streak = 0u32
+    p.best_streak = 0u32
+    p.multiplier = 1u32
+    p.health = 1.0
+    p.star_power = 0.0
+    p.star_active = false
+    p.failed = false
+    p.guitar_muted = false
+    p.held = 0u32
+    p.notes_hit = 0u32
+    p.notes_total = 0u32
+    p.phrases_hit = 0u32
+    p.base_score = 0i32
+    p.cur = 0u32
+    p.seg_count = 0u32
+    p.scroll_ms = 0.0f32
+    p.event_count = 0u32
+    p.next_fret = 0u32
+    p.last_pattern = 0u32
+    p.pending_ms = -1.0
+    p.ignore_ms = -1.0
+    p.ignore_pattern = 0u32
+    p.seq = 0u32
+    p.seq_phrase = NO_PHRASE
+    p.section_count = 0u32
+    for i in 0u64..48u64 {
+        p.section_time[i] = 0i32
+        p.section_hits[i] = 0u32
+        p.section_max[i] = 0u32
+    }
+    p.early_ms = EARLY_MS
+    p.late_ms = LATE_MS
+    p.no_fail = false
+    p.coop = false
+    p.drain_per_measure = DRAIN_PER_MEASURE
+    p.whammy_add = WHAMMY_ADD
+    p.gain_out = 0.0f32
+    p.part = 0u32
+    p.boss_mode = false
+    p.base_difficulty = 0u32
+    p.double_from_ms = -1.0f32
+    p.double_to_ms = -1.0f32
+    for i in 0u64..4096u64 {
+        p.note_state[i] = NOTE_PENDING
+        p.hopo[i] = false
+        p.in_star[i] = false
+        p.phrase_of[i] = NO_PHRASE
+    }
+    for i in 0u64..4u64 { p.holds[i] = Hold {} }
+    clear_history(mut p)
+}
+
+fn clear_history(mut p: Play) {
+    for i in 0u64..HISTORY {
+        p.history[i] = 0u32
+        p.history_ms[i] = -1000000.0
+    }
+}
+
+fn emit(mut p: Play, kind: u8, lanes: u32, note: u32) {
+    if p.event_count < MAX_EVENTS {
+        p.events[p.event_count.to_u64()] = Event { kind: kind, lanes: lanes.to_u8(), note: note }
+        p.event_count += 1u32
+    }
+}
+
+// --- score, crowd, star power -------------------------------------------
+
+/// GuitarFuncs::GetCurrentMultiplierFast 0x2b17b0
+pub fn multiplier_for(streak: u32, star: bool) -> u32 {
+    let m = if streak < 10u32 { 1u32 } else if streak < 20u32 { 2u32 } else if streak < 30u32 { 3u32 } else { 4u32 }
+    if star { m * 2u32 } else { m }
+}
+
+fn set_multiplier(mut p: Play) {
+    let m = multiplier_for(p.streak, p.star_active)
+    if m != p.multiplier {
+        p.multiplier = m
+        emit(mut p, EV_MULTIPLIER, 0u32, m)
+    }
+}
+
+/// Red and green parts of the rock meter scale both gains and losses.
+fn meter_scale(health: f32) -> f32 {
+    if health <= 0.6666f32 { 1.35 } else if health >= 1.3333f32 { 0.85 } else { 1.0 }
+}
+
+fn health_good(d: u32) -> f32 {
+    if d == 0u32 { 0.029 } else if d == 1u32 { 0.0145 } else if d == 2u32 { 0.0135 } else { 0.012 }
+}
+
+fn health_bad(d: u32) -> f32 {
+    if d == 0u32 { -0.053 } else if d == 1u32 { -0.0267 } else if d == 2u32 { -0.0374 } else { -0.048 }
+}
+
+/// Player 1 health gain/loss in a career boss battle, from the
+/// health_change_good_boss_* / health_change_bad_boss_* globals in the scripts.
+pub fn boss_health_good(d: u32) -> f32 {
+    if d == 0u32 { 0.029 } else if d == 1u32 { 0.02 } else if d == 2u32 { 0.0175 } else { 0.015 }
+}
+
+pub fn boss_health_bad(d: u32) -> f32 {
+    if d == 0u32 { -0.04 } else if d == 1u32 { -0.02 } else if d == 2u32 { -0.0267 } else { -0.0374 }
+}
+
+/// GuitarFuncs::CrowdIncrease 0x2c5a40
+fn crowd_increase(mut p: Play) {
+    if p.boss_mode {
+        if p.health <= 0.0f32 { return }
+        p.health += boss_health_good(p.base_difficulty) * meter_scale(p.health)
+        if p.health > 2.0f32 { p.health = 2.0 }
+        return
+    }
+    let add = if p.star_active { 0.058f32 } else { health_good(p.difficulty) }
+    p.health += add * meter_scale(p.health)
+    if p.health > 2.0f32 { p.health = 2.0 }
+}
+
+/// GuitarFuncs::CrowdDecrease 0x2c60c0
+fn crowd_decrease(mut p: Play, now: f32) {
+    // Cheat_NoFail returns early in career/battle/co-op.
+    if !p.boss_mode && p.no_fail { return }
+    if now < p.invincible_ms && p.health <= 0.5f32 { return }
+    if p.boss_mode {
+        p.health += boss_health_bad(p.base_difficulty) * meter_scale(p.health)
+    } else {
+        p.health += health_bad(p.difficulty) * meter_scale(p.health)
+    }
+    if p.coop {
+        // Co-op: each player's health can go below zero; the song fails when
+        // the average of both healths is <= 0.
+        return
+    }
+    if p.health <= 0.0f32 && !p.failed {
+        p.health = 0.0
+        p.failed = true
+        emit(mut p, EV_FAILED, 0u32, p.cur)
+    }
+}
+
+/// The Death Drain loop calls CrowdDecrease on player 1 every 0.1 s.
+pub fn boss_death_tick(mut p: Play, now: f32) {
+    crowd_decrease(mut p, now)
+}
+
+/// Co-op song failure: CrowdDecrease broadcasts song_failed when the average
+/// of player 1 and player 2 health is <= 0.
+pub fn coop_step_failed(p1: Play, p2: Play) -> bool {
+    ((p1.health + p2.health) * 0.5f32) <= 0.0f32
+}
+
+pub fn fail_coop(mut p: Play, note: u32) {
+    if p.failed { return }
+    p.failed = true
+    emit(mut p, EV_FAILED, 0u32, note)
+}
+
+/// GuitarFuncs::increase_star_power 0x2b5ec0: nothing while it is in use.
+/// In co-op the gain is added to both players' meters; `gain_out` carries it
+/// for the partner and the caller mirrors it with `add_mirrored_power`.
+fn increase_star_power(mut p: Play, amount: f32) {
+    if p.boss_mode || p.star_active { return }
+    let before = p.star_power
+    p.star_power += amount
+    if p.star_power > 100.0f32 { p.star_power = 100.0 }
+    if p.coop { p.gain_out += amount }
+    if before < 50.0f32 && p.star_power >= 50.0f32 { emit(mut p, EV_STAR_READY, 0u32, p.cur) }
+}
+
+/// The partner's increase_star_power: add to this player's meter if it is
+/// not in use, without mirroring it back.
+pub fn add_mirrored_power(mut p: Play, amount: f32) {
+    if p.star_active || amount <= 0.0f32 { return }
+    let before = p.star_power
+    p.star_power += amount
+    if p.star_power > 100.0f32 { p.star_power = 100.0 }
+    if before < 50.0f32 && p.star_power >= 50.0f32 { emit(mut p, EV_STAR_READY, 0u32, p.cur) }
+}
+
+/// The phrase of note `i` can no longer be completed
+/// (GuitarFuncs::playline_next_star_sequence 0x2b6340).
+fn lose_phrase(mut p: Play, i: u32) {
+    let k = p.phrase_of[i.to_u64()]
+    if k == NO_PHRASE { return }
+    for n in i..p.note_count {
+        if p.phrase_of[n.to_u64()] != k { break }
+        p.in_star[n.to_u64()] = false
+    }
+    p.seq = 0u32
+}
+
+// --- judging ------------------------------------------------------------
+
+/// What GuitarFuncs::miss_note 0x2b6e68, note_miss 0x2b7b40 and
+/// ScriptGuitarEvent_MissedNote_CFunc do, apart from the note itself.
+fn penalty(mut p: Play, note: u32, now: f32) {
+    if note < p.note_count && p.in_star[note.to_u64()] { p.seq = 0u32 }
+    p.streak = 0u32
+    p.guitar_muted = true
+    set_multiplier(mut p)
+    crowd_decrease(mut p, now)
+}
+
+fn miss(mut p: Play, charts: [u8], i: u32, now: f32) {
+    p.note_state[i.to_u64()] = NOTE_MISSED
+    section_miss(mut p, charts, i)
+    emit(mut p, EV_MISS, judged_pattern(p, charts, i), i)
+    penalty(mut p, i, now)
+}
+
+/// GuitarFuncs::note_unnecessary 0x2b83d8, unnecessary_note 0x2b8158
+fn overstrum(mut p: Play, now: f32) {
+    emit(mut p, EV_OVERSTRUM, p.held, p.cur)
+    if p.note_count > 0u32 {
+        let prev = if p.cur > 0u32 { p.cur - 1u32 } else { 0u32 }
+        if p.in_star[prev.to_u64()] { lose_phrase(mut p, prev) }
+    }
+    for h in 0u64..4u64 {
+        if p.holds[h].active { drop_hold(mut p, h) }
+    }
+    p.streak = 0u32
+    p.guitar_muted = true
+    set_multiplier(mut p)
+    crowd_decrease(mut p, now)
+}
+
+/// GuitarFuncs::note_hit 0x2b7390, hit_note 0x2b4f00, star_power_hit_note 0x2b69b8
+fn hit(mut p: Play, charts: [u8], i: u32, now: f32) {
+    let pat = judged_pattern(p, charts, i)
+    p.note_state[i.to_u64()] = NOTE_HIT
+    p.streak += 1u32
+    if p.streak > p.best_streak { p.best_streak = p.streak }
+    set_multiplier(mut p)
+    p.score += POINTS_PER_NOTE * gems(pat) * p.multiplier.to_i32()
+    p.notes_hit += 1u32
+    section_hit(mut p, charts, i)
+    p.guitar_muted = false
+    emit(mut p, EV_HIT, pat, i)
+    crowd_increase(mut p)
+    let star = p.in_star[i.to_u64()]
+    if star {
+        let k = p.phrase_of[i.to_u64()]
+        if k != p.seq_phrase {
+            p.seq_phrase = k
+            p.seq = 0u32
+        }
+        p.seq += 1u32
+        let need = rd_u32(charts, p.phrases_at + k.to_u64() * 12u64 + 8u64)
+        if p.seq == need && !p.star_active {
+            p.phrases_hit += 1u32
+            emit(mut p, EV_PHRASE, pat, i)
+            increase_star_power(mut p, SEQUENCE_BONUS)
+        }
+    } else {
+        p.seq = 0u32
+    }
+    start_hold(mut p, charts, i, star, now)
+}
+
+/// GuitarFuncs::get_current_whammy_length 0x2b7210, ScriptCheckNoteHoldInit
+fn start_hold(mut p: Play, charts: [u8], i: u32, star: bool, now: f32) {
+    let len = note_length(p, charts, i)
+    let rest = len - WHAMMY_SHORTEN * p.first_beat_ms
+    if rest <= 0.0f32 || len <= 0.5f32 * p.first_beat_ms { return }
+    let max = hold_max(p, charts, i)
+    for h in 0u64..4u64 {
+        if !p.holds[h].active {
+            p.holds[h] = Hold {
+                active: true,
+                star: star && !p.star_active,
+                pattern: judged_pattern(p, charts, i),
+                note: i,
+                remaining_ms: rest,
+                total_ms: rest,
+                max: max,
+                last_ms: now,
+            }
+            p.note_state[i.to_u64()] = NOTE_HOLDING
+            return
+        }
+    }
+}
+
+/// GuitarFuncs::hold_note 0x2c8a00
+fn hold_points(mut p: Play, h: u64, now: f32, last: bool) {
+    let mult = multiplier_for(p.streak, p.star_active).to_i32()
+    if last {
+        p.score += (p.holds[h].max - p.holds[h].awarded) * mult
+        p.holds[h].awarded = p.holds[h].max
+        return
+    }
+    if p.holds[h].last_ms < now {
+        p.holds[h].acc += (now - p.holds[h].last_ms) / p.beat_ms * POINTS_PER_BEAT
+        p.holds[h].last_ms = now
+    }
+    let delta = p.holds[h].acc.to_i32() - p.holds[h].awarded
+    if delta >= 2i32 {
+        p.score += delta * mult
+        p.holds[h].awarded += delta
+    }
+}
+
+/// The dropped end of ScriptCheckNoteHoldPerFrame 0x2c8cd0: the guitar is
+/// muted unless almost all of the note was held.
+fn drop_hold(mut p: Play, h: u64) {
+    let hold = p.holds[h]
+    let least = if hold.total_ms < 750.0f32 { 35.0f32 } else { 10.0f32 }
+    if hold.remaining_ms / hold.total_ms * 100.0f32 > least {
+        p.guitar_muted = true
+        p.note_state[hold.note.to_u64()] = NOTE_DROPPED
+        emit(mut p, EV_SUSTAIN_DROP, hold.pattern, hold.note)
+    } else {
+        crowd_increase(mut p)
+        p.note_state[hold.note.to_u64()] = NOTE_HIT
+        emit(mut p, EV_SUSTAIN_END, hold.pattern, hold.note)
+    }
+    p.holds[h].active = false
+}
+
+/// ScriptCheckNoteHoldPerFrame 0x2c8cd0 and the star_power_whammy script.
+fn run_holds(mut p: Play, now: f32, dt: f32, whammy: f32) {
+    for h in 0u64..4u64 {
+        if !p.holds[h].active { continue }
+        let want = p.holds[h].pattern
+        if anchored(want, p.held) != want {
+            hold_points(mut p, h, now, false)
+            drop_hold(mut p, h)
+            continue
+        }
+        if p.holds[h].star {
+            let moved = if p.holds[h].last_whammy < 0.0f32 { 0.0f32 } else { whammy - p.holds[h].last_whammy }
+            if moved > 0.03f32 || moved < -0.03f32 { p.holds[h].whammy_ms = WHAMMY_HOLD_MS }
+            p.holds[h].last_whammy = whammy
+            if p.holds[h].whammy_ms > 0.0f32 {
+                increase_star_power(mut p, p.whammy_add * dt / p.beat_ms)
+                p.holds[h].whammy_ms -= dt
+            }
+        }
+        hold_points(mut p, h, now, false)
+        p.holds[h].remaining_ms -= dt
+        if p.holds[h].remaining_ms <= 0.0f32 {
+            hold_points(mut p, h, now, true)
+            crowd_increase(mut p)
+            p.note_state[p.holds[h].note.to_u64()] = NOTE_HIT
+            emit(mut p, EV_SUSTAIN_END, want, p.holds[h].note)
+            p.holds[h].active = false
+        }
+    }
+}
+
+/// Add each different, non-zero pattern held since `from`, newest first.
+fn gather(p: Play, from: f32, skip: u32, mut out: [u32; 16], mut n: u32) {
+    for i in 0u64..HISTORY {
+        if i > 0u64 && p.history_ms[i] < from { break }
+        let pat = p.history[i]
+        if pat == 0u32 || pat == skip { continue }
+        let seen = false
+        for k in 0u32..n {
+            if out[k.to_u64()] == pat { seen = true }
+        }
+        if !seen && n < 16u32 {
+            out[n.to_u64()] = pat
+            n += 1u32
+        }
+    }
+}
+
+/// ScriptGuitarInputLogicPerFrame 0x2b8fa8. At most one note (plus the ones it
+/// skips) is judged in a frame.
+fn input_logic(mut p: Play, charts: [u8], now: f32, dt: f32, strum: bool) {
+    p.ignore_ms -= dt
+    p.pending_ms -= dt
+    if p.cur >= p.note_count { return }
+    let rel = now + p.input_offset_ms
+    let at = p.cur
+    let t = note_time(p, charts, at)
+    let late = p.late_ms
+    let hammer_late = HAMMER_LATE_MS
+    if at + 1u32 < p.note_count {
+        let half = (note_time(p, charts, at + 1u32) - t) * 0.5f32
+        if half < late { late = half }
+        if half < hammer_late { hammer_late = half }
+    }
+    if t < rel - late {
+        miss(mut p, charts, at, now)
+        p.last_pattern = 0u32
+        if p.pending_ms >= 0.0f32 { overstrum(mut p, now) }
+        p.pending_ms = -1.0
+        p.cur += 1u32
+        return
+    }
+    // Held history, newest first.
+    for k in 1u64..HISTORY {
+        let i = HISTORY - k
+        p.history[i] = p.history[i - 1u64]
+        p.history_ms[i] = p.history_ms[i - 1u64]
+    }
+    p.history[0u64] = p.held
+    p.history_ms[0u64] = now
+
+    let formed = [0u32; 16]
+    let formed_count = 0u32
+    let hammer = 0u32
+    if strum {
+        let skip = if p.ignore_ms >= 0.0f32 { p.ignore_pattern } else { 0u32 }
+        gather(p, now - FORM_BEFORE_STRUMMING_MS, skip, mut formed, mut formed_count)
+        // A second strum while one is still waiting costs a miss.
+        if p.pending_ms >= 0.0f32 { penalty(mut p, at, now) }
+        if p.ignore_ms < 0.0f32 { p.pending_ms = STRUM_BEFORE_FORMING_MS }
+    } else {
+        if p.pending_ms >= 0.0f32 {
+            gather(p, now - (STRUM_BEFORE_FORMING_MS - p.pending_ms), 0u32, mut formed, mut formed_count)
+        }
+        if p.last_pattern != 0u32 {
+            let s = top_fret(p.held)
+            if s != p.last_pattern { hammer = s }
+        }
+    }
+    if formed_count == 0u32 && hammer == 0u32 && !strum { return }
+
+    let open_until = rel + p.early_ms
+    let j = at
+    loop {
+        if j >= p.note_count || note_time(p, charts, j) > open_until { break }
+        let want = judged_pattern(p, charts, j)
+        let found = false
+        let fake = false
+        if single_note(want) {
+            for k in 0u32..formed_count {
+                if top_fret(formed[k.to_u64()]) == want { found = true }
+            }
+            let tj = note_time(p, charts, j)
+            // The first note's flag decides for all of them.
+            if !found && p.hopo[at.to_u64()] && !in_double_window(p, charts, at) && hammer == want && tj <= rel + HAMMER_EARLY_MS && tj > rel - hammer_late {
+                found = true
+                fake = true
+            }
+        } else {
+            for k in 0u32..formed_count {
+                if formed[k.to_u64()] == want { found = true }
+            }
+        }
+        if found {
+            p.last_pattern = want
+            for k in at..j {
+                miss(mut p, charts, k, now)
+                p.last_pattern = 0u32
+            }
+            let ignore = note_time(p, charts, j) + late - rel
+            if j + 1u32 < p.note_count {
+                let next = note_time(p, charts, j + 1u32) - open_until
+                if next < ignore { ignore = next }
+            }
+            p.cur = j + 1u32
+            hit(mut p, charts, j, now)
+            p.pending_ms = -1.0
+            clear_history(mut p)
+            if fake {
+                p.ignore_pattern = want
+                p.ignore_ms = ignore
+            }
+            return
+        }
+        j += 1u32
+    }
+    // Strumming with no note in the window is an overstrum at once, unless it
+    // is a late strum for a note just hammered on.
+    if strum && t > open_until {
+        if (p.ignore_pattern & p.held) != 0u32 && p.ignore_ms >= 0.0f32 { return }
+        overstrum(mut p, now)
+        p.ignore_ms = -1.0
+        p.pending_ms = -1.0
+        p.last_pattern = 0u32
+    }
+}
+
+/// Scriptfretbar_update_tempo_CFunc
+fn update_tempo(mut p: Play, charts: [u8], now: f32) {
+    loop {
+        if p.next_fret + 1u32 >= p.fret_count || fret_time(p, charts, p.next_fret) > now { break }
+        p.beat_ms = beat_at(p, charts, p.next_fret)
+        let (num, _) = signature(p, charts, fret_time(p, charts, p.next_fret))
+        p.measure_ms = p.beat_ms * num.to_f32()
+        p.next_fret += 1u32
+    }
+}
+
+/// One frame. `whammy` is 0..1; `held` uses the chart's fret bits.
+pub fn step(mut p: Play, charts: [u8], now_ms: i32, dt_ms: f32, held: u32, strum: bool, whammy: f32, star: bool) {
+    p.event_count = 0u32
+    p.gain_out = 0.0f32
+    if p.failed { return }
+    let now = now_ms.to_f32()
+    p.held = held & 31u32
+    update_tempo(mut p, charts, now)
+    // Scriptcheck_for_star_power_CFunc 0x2ce108
+    if !p.boss_mode && star && !p.star_active && p.star_power >= 50.0f32 {
+        p.star_active = true
+        emit(mut p, EV_STAR_ON, 0u32, p.cur)
+        set_multiplier(mut p)
+    }
+    input_logic(mut p, charts, now, dt_ms, strum)
+    if p.failed { return }
+    run_holds(mut p, now, dt_ms, whammy)
+    // star_power_activate_and_drain
+    if !p.boss_mode && p.star_active {
+        p.star_power -= p.drain_per_measure * dt_ms / p.measure_ms
+        if p.star_power <= 0.0f32 {
+            p.star_power = 0.0
+            p.star_active = false
+            emit(mut p, EV_STAR_OFF, 0u32, p.cur)
+            set_multiplier(mut p)
+        }
+    }
+}
+
+/// All notes judged and the chart's last beat passed.
+pub fn finished(p: Play, now_ms: i32) -> bool {
+    // win_song: Song_Win_Delay after the end.
+    if p.cur < p.note_count || now_ms < p.length_ms + 2000i32 { return false }
+    for h in 0u64..4u64 {
+        if p.holds[h].active { return false }
+    }
+    true
+}
+
+/// Progression_SongWon
+pub fn stars(p: Play) -> u32 {
+    let ratio = p.score.to_f32()
+    let base = p.base_score.to_f32()
+    if ratio >= base * 2.8f32 { 5u32 } else if ratio >= base * 2.0f32 { 4u32 } else { 3u32 }
+}
+
+/// Total star power phrases in the loaded chart.
+pub fn sp_phrases_total(p: Play) -> u32 { p.phrase_count }
+
+/// Perfect input for this frame, for automatic play.
+pub fn bot_input(p: Play, charts: [u8], now_ms: i32) -> Input {
+    let input = Input {}
+    let holding = false
+    for h in 0u64..4u64 {
+        if p.holds[h].active {
+            holding = true
+            input.held = p.holds[h].pattern
+        }
+    }
+    if holding { input.whammy = if (now_ms / 16i32) % 2i32 == 0i32 { 0.0f32 } else { 1.0f32 } }
+    input.star = if p.boss_mode { false } else { p.star_power >= 50.0f32 }
+    if p.cur >= p.note_count { return input }
+    if note_time(p, charts, p.cur) <= now_ms.to_f32() + p.input_offset_ms {
+        let want = judged_pattern(p, charts, p.cur)
+        input.held = want
+        let hammered = p.hopo[p.cur.to_u64()] && single_note(want) && p.last_pattern != 0u32 && want != p.last_pattern
+        input.strum = !hammered
+    }
+    input
+}
+
+// --- tests --------------------------------------------------------------
+
+fn w32(mut d: Vec<u8>, v: u32) {
+    for i in 0u32..4u32 { d.push(((v >> (i * 8u32)) & 255u32).to_u8()) }
+}
+
+/// A one-song charts.bin in the real format. Notes are (time, length, mask),
+/// phrases (time, length, notes); beats are 500 ms in 4/4, `beats` of them.
+/// The same notes and phrases serve every difficulty.
+fn make_charts(notes: [u32], phrases: [u32], beats: u32) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    d.push('G')
+    d.push('H')
+    d.push('3')
+    d.push('C')
+    w32(mut d, 1u32)
+    let notes_at = 8u32 + 128u32
+    let phrases_at = notes_at + notes.len().to_u32() * 4u32
+    let frets_at = phrases_at + phrases.len().to_u32() * 4u32
+    let sigs_at = frets_at + beats * 4u32
+    let end = sigs_at + 12u32
+    w32(mut d, 0u32) // QbKey
+    w32(mut d, (beats - 1u32) * 500u32)
+    w32(mut d, 0u32)
+    w32(mut d, 0u32)
+    w32(mut d, 0u32)
+    w32(mut d, 0u32)
+    w32(mut d, std.f32.to_bits(2.95f32))
+    w32(mut d, 0u32)
+    for k in 0u32..4u32 {
+        w32(mut d, notes_at)
+        w32(mut d, notes.len().to_u32() / 3u32)
+    }
+    for k in 0u32..4u32 {
+        w32(mut d, phrases_at)
+        w32(mut d, phrases.len().to_u32() / 3u32)
+    }
+    w32(mut d, frets_at)
+    w32(mut d, beats)
+    w32(mut d, sigs_at)
+    w32(mut d, 1u32)
+    w32(mut d, 0u32)
+    w32(mut d, 0u32)
+    w32(mut d, 0u32)
+    w32(mut d, 0u32)
+    for v in notes { w32(mut d, v) }
+    for v in phrases { w32(mut d, v) }
+    for k in 0u32..beats { w32(mut d, k * 500u32) }
+    w32(mut d, 0u32)
+    w32(mut d, 4u32)
+    w32(mut d, 4u32)
+    d
+}
+
+/// `count` green/red/... single notes 500 ms apart from 2000 ms.
+fn row(count: u32) -> Vec<u32> {
+    let n = Vec.new<u32>()
+    for i in 0u32..count {
+        n.push(2000u32 + i * 500u32)
+        n.push(0u32)
+        n.push(1u32 << (i % 3u32))
+    }
+    n
+}
+
+/// Run frames from `from` to `to` (10 ms each) with the frets still.
+fn idle(mut p: Play, c: [u8], from: i32, to: i32, held: u32) {
+    let t = from
+    loop {
+        if t >= to { break }
+        step(mut p, c, t, 10.0, held, false, 0.0, false)
+        t += 10i32
+    }
+}
+
+fn strum_at(mut p: Play, c: [u8], t: i32, held: u32) { step(mut p, c, t, 10.0, held, true, 0.0, false) }
+
+fn auto(mut p: Play, c: [u8], from: i32, to: i32) {
+    let t = from
+    loop {
+        if t >= to { break }
+        let i = bot_input(p, c, t)
+        step(mut p, c, t, 10.0, i.held, i.strum, i.whammy, i.star)
+        t += 10i32
+    }
+}
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.001f32 && b - a < 0.001f32 }
+
+test "reads the charts.bin layout" {
+    let c = make_charts(row(3u32), [2000u32, 1001u32, 3u32], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    assert p.note_count == 3u32
+    assert p.notes_total == 3u32
+    assert p.base_score == 150i32
+    assert p.in_star[0u64] && p.in_star[2u64]
+    assert near(p.health, 1.0)
+    assert near(p.measure_ms, 2000.0)
+}
+
+test "fret helpers: highest fret, anchoring" {
+    assert top_fret(1u32 | 4u32) == 4u32
+    assert top_fret(0u32) == 0u32
+    assert anchored(4u32, 1u32 | 2u32 | 4u32) == 4u32
+    assert anchored(4u32, 4u32 | 8u32) == 12u32
+    assert anchored(6u32, 7u32) == 7u32
+}
+
+test "hit window: early edge and late edge" {
+    let c = make_charts([2000u32, 0u32, 1u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    idle(mut p, c, 1500i32, 1880i32, 1u32)
+    strum_at(mut p, c, 1880i32, 1u32) // 120 ms early: too soon
+    assert p.note_state[0u64] == NOTE_PENDING
+    let q = Play {}
+    start(mut q, c, 0u32, 3u32)
+    strum_at(mut q, c, 1890i32, 1u32)
+    assert q.note_state[0u64] == NOTE_HIT
+    let r = Play {}
+    start(mut r, c, 0u32, 3u32)
+    strum_at(mut r, c, 2099i32, 1u32)
+    assert r.note_state[0u64] == NOTE_HIT
+    let s = Play {}
+    start(mut s, c, 0u32, 3u32)
+    strum_at(mut s, c, 2101i32, 1u32)
+    assert s.note_state[0u64] == NOTE_MISSED
+}
+
+test "two notes in the window: a match further on misses the ones skipped" {
+    let c = make_charts([2000u32, 0u32, 1u32, 2080u32, 0u32, 2u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    strum_at(mut p, c, 2000i32, 2u32)
+    assert p.note_state[0u64] == NOTE_MISSED
+    assert p.note_state[1u64] == NOTE_HIT
+    assert p.streak == 1u32
+}
+
+test "the late window shrinks to half the gap to the next note" {
+    let c = make_charts([2000u32, 0u32, 1u32, 2080u32, 0u32, 2u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    idle(mut p, c, 1500i32, 2041i32, 0u32)
+    step(mut p, c, 2041i32, 10.0, 0u32, false, 0.0, false)
+    assert p.note_state[0u64] == NOTE_MISSED
+}
+
+test "strum just before the frets are formed still counts" {
+    let c = make_charts([2000u32, 0u32, 1u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    strum_at(mut p, c, 1980i32, 0u32)
+    step(mut p, c, 2000i32, 20.0, 1u32, false, 0.0, false)
+    assert p.note_state[0u64] == NOTE_HIT
+}
+
+test "frets released just before the strum still count" {
+    let c = make_charts([2000u32, 0u32, 1u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    step(mut p, c, 1980i32, 10.0, 1u32, false, 0.0, false)
+    strum_at(mut p, c, 2000i32, 0u32)
+    assert p.note_state[0u64] == NOTE_HIT
+}
+
+test "single notes anchor, chords must be exact" {
+    let c = make_charts([2000u32, 0u32, 4u32, 3000u32, 0u32, 6u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    strum_at(mut p, c, 2000i32, 7u32) // green and red under yellow
+    assert p.note_state[0u64] == NOTE_HIT
+    idle(mut p, c, 2010i32, 3000i32, 0u32)
+    strum_at(mut p, c, 3000i32, 7u32) // green under a red+yellow chord
+    assert p.note_state[1u64] == NOTE_PENDING
+    idle(mut p, c, 3010i32, 3050i32, 7u32)
+    strum_at(mut p, c, 3050i32, 6u32)
+    assert p.note_state[1u64] == NOTE_HIT
+}
+
+test "hammer-on by tempo, forced flag flips it, and the strum after is forgiven" {
+    // tolerance = 500 / 2.95 = 169 ms
+    let c = make_charts([2000u32, 0u32, 1u32, 2150u32, 0u32, 2u32, 2600u32, 0u32, 1u32, 2750u32, 0u32, 34u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    assert !p.hopo[0u64] && p.hopo[1u64] && !p.hopo[2u64]
+    assert !p.hopo[3u64] // in range, but bit 32 turns it off
+    strum_at(mut p, c, 2000i32, 1u32)
+    idle(mut p, c, 2010i32, 2150i32, 1u32)
+    step(mut p, c, 2150i32, 10.0, 3u32, false, 0.0, false)
+    assert p.note_state[1u64] == NOTE_HIT
+    strum_at(mut p, c, 2160i32, 3u32)
+    assert p.streak == 2u32
+}
+
+test "no hammer-on without a previous hit" {
+    let c = make_charts([2000u32, 0u32, 1u32, 2150u32, 0u32, 2u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    idle(mut p, c, 2110i32, 2180i32, 2u32)
+    assert p.note_state[1u64] == NOTE_PENDING
+}
+
+test "overstrum breaks the streak; a second strum in the window costs a miss" {
+    let c = make_charts([2000u32, 0u32, 1u32, 4000u32, 0u32, 1u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    strum_at(mut p, c, 2000i32, 1u32)
+    strum_at(mut p, c, 3000i32, 1u32)
+    assert p.streak == 0u32
+    assert near(p.health, 1.0 + 0.012 - 0.048)
+    let before = p.health
+    strum_at(mut p, c, 3950i32, 2u32) // wrong fret, note in window: held back
+    assert near(p.health, before)
+    strum_at(mut p, c, 3960i32, 2u32)
+    assert p.health < before
+    assert p.note_state[1u64] == NOTE_PENDING
+}
+
+test "points, chords and multiplier thresholds" {
+    assert multiplier_for(9u32, false) == 1u32
+    assert multiplier_for(10u32, false) == 2u32
+    assert multiplier_for(20u32, false) == 3u32
+    assert multiplier_for(30u32, false) == 4u32
+    assert multiplier_for(30u32, true) == 8u32
+    let c = make_charts(row(10u32), [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    auto(mut p, c, 1500i32, 7000i32)
+    assert p.score == 9i32 * 50i32 + 100i32
+    let d = make_charts([2000u32, 0u32, 7u32], [], 20u32)
+    start(mut p, d, 0u32, 3u32)
+    auto(mut p, d, 1500i32, 2500i32)
+    assert p.score == 150i32
+}
+
+test "sustain: 25 points a beat, a quarter beat short" {
+    // 1500 ms is 3 beats; the playable part is 2.75 beats.
+    let c = make_charts([2000u32, 1500u32, 1u32, 6000u32, 250u32, 1u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    assert p.base_score == 50i32 + 69i32 + 50i32
+    auto(mut p, c, 1500i32, 4000i32)
+    assert p.score == 119i32
+    assert p.note_state[0u64] == NOTE_HIT
+}
+
+test "sustain dropped early mutes; dropped at the very end does not" {
+    let c = make_charts([2000u32, 1500u32, 1u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    strum_at(mut p, c, 2000i32, 1u32)
+    assert p.note_state[0u64] == NOTE_HOLDING
+    idle(mut p, c, 2010i32, 2500i32, 1u32)
+    step(mut p, c, 2500i32, 10.0, 0u32, false, 0.0, false)
+    assert p.note_state[0u64] == NOTE_DROPPED
+    assert p.guitar_muted
+    assert p.score > 50i32 && p.score < 119i32
+    let q = Play {}
+    start(mut q, c, 0u32, 3u32)
+    strum_at(mut q, c, 2000i32, 1u32)
+    idle(mut q, c, 2010i32, 3300i32, 1u32)
+    step(mut q, c, 3300i32, 10.0, 0u32, false, 0.0, false)
+    assert q.note_state[0u64] == NOTE_HIT && !q.guitar_muted
+}
+
+test "star phrase gives 25, two give enough to use it, and it drains per measure" {
+    let c = make_charts(row(4u32), [2000u32, 501u32, 2u32, 3000u32, 501u32, 2u32], 40u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    auto(mut p, c, 1500i32, 2600i32)
+    assert near(p.star_power, 25.0) && !p.star_active
+    step(mut p, c, 2600i32, 10.0, 0u32, false, 0.0, true)
+    assert !p.star_active // below 50
+    auto(mut p, c, 2610i32, 3500i32)
+    strum_at(mut p, c, 3500i32, 1u32)
+    assert p.phrases_hit == 2u32
+    step(mut p, c, 3600i32, 0.0, 0u32, false, 0.0, true)
+    assert p.star_active && p.multiplier == 2u32
+    step(mut p, c, 3600i32, 2000.0, 0u32, false, 0.0, false) // one measure
+    assert near(p.star_power, 37.5)
+    step(mut p, c, 3600i32, 6000.0, 0u32, false, 0.0, false)
+    assert !p.star_active && p.multiplier == 1u32
+}
+
+test "a missed or overstrummed phrase gives nothing" {
+    let c = make_charts(row(3u32), [2000u32, 1001u32, 3u32], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    strum_at(mut p, c, 2000i32, 1u32)
+    strum_at(mut p, c, 2250i32, 1u32)
+    assert !p.in_star[1u64] && !p.in_star[2u64]
+    auto(mut p, c, 2260i32, 4000i32)
+    assert p.star_power == 0.0f32
+}
+
+test "whammy on a star sustain fills star power" {
+    let c = make_charts([2000u32, 3000u32, 1u32], [2000u32, 100u32, 9u32], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    auto(mut p, c, 1500i32, 6000i32)
+    // 2.75 s of whammy at 3.3333 a beat
+    assert p.star_power > 16.0f32 && p.star_power < 20.0f32
+}
+
+test "health by difficulty, red and green parts, and star power" {
+    let p = Play {}
+    p.difficulty = 1u32
+    p.health = 0.5
+    crowd_increase(mut p)
+    assert near(p.health, 0.5 + 0.0145 * 1.35)
+    p.health = 1.5
+    crowd_decrease(mut p, 0.0)
+    assert near(p.health, 1.5 - 0.0267 * 0.85)
+    p.health = 1.0
+    p.star_active = true
+    crowd_increase(mut p)
+    assert near(p.health, 1.058)
+    p.health = 1.99
+    crowd_increase(mut p)
+    assert near(p.health, 2.0)
+}
+
+test "easy cannot fail in the first fifth of a song" {
+    let p = Play {}
+    p.invincible_ms = 1000.0
+    p.health = 0.4
+    crowd_decrease(mut p, 500.0)
+    assert near(p.health, 0.4) && !p.failed
+    crowd_decrease(mut p, 1500.0)
+    assert p.health < 0.4f32
+}
+
+test "star rating thresholds" {
+    let p = Play {}
+    p.base_score = 1000i32
+    p.score = 1999i32
+    assert stars(p) == 3u32
+    p.score = 2000i32
+    assert stars(p) == 4u32
+    p.score = 2800i32
+    assert stars(p) == 5u32
+}
+
+test "a perfect run hits everything" {
+    let notes = Vec.new<u32>()
+    for i in 0u32..60u32 {
+        notes.push(2000u32 + i * 150u32 + (i / 8u32) * 600u32)
+        notes.push(if i % 8u32 == 7u32 { 600u32 } else { 0u32 })
+        notes.push(if i % 8u32 == 6u32 { 3u32 } else { 1u32 << (i % 5u32) })
+    }
+    let c = make_charts(notes, [2000u32, 601u32, 4u32], 60u32)
+    for d in 0u32..4u32 {
+        let p = Play {}
+        start(mut p, c, 0u32, d)
+        auto(mut p, c, 0i32, 29500i32)
+        assert p.notes_hit == 60u32 && p.best_streak == 60u32
+        assert !p.failed && p.length_ms == 29500i32
+        assert !finished(p, 31499i32) && finished(p, 31500i32)
+        assert p.score >= p.base_score
+    }
+}
+
+test "doing nothing fails the song" {
+    let c = make_charts(row(60u32), [], 80u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    idle(mut p, c, 0i32, 40000i32, 0u32)
+    assert p.failed && p.health == 0.0f32
+    assert p.notes_hit == 0u32 && p.cur < 60u32
+}
+
+test "starting again clears the last song" {
+    let c = make_charts(row(3u32), [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    auto(mut p, c, 1500i32, 4000i32)
+    start(mut p, c, 0u32, 3u32)
+    assert p.score == 0i32 && p.cur == 0u32 && p.note_state[0u64] == NOTE_PENDING
+}
+
+test "cheats: Easy Expert doubles and Precision halves the hit windows" {
+    let c = make_charts([2000u32, 0u32, 1u32], [], 20u32)
+    // 200 ms early is outside the default 116 ms window, inside Easy Expert
+    // (232 ms early, 200 ms late from check_time_early/late * 2).
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    apply_cheats(mut p, 232.0, 200.0, false)
+    assert p.early_ms == 232.0f32 && p.late_ms == 200.0f32
+    strum_at(mut p, c, 1800i32, 1u32)
+    assert p.note_state[0u64] == NOTE_HIT
+    // Easy Expert also accepts a 180 ms late strum (default late is 100 ms).
+    let q = Play {}
+    start(mut q, c, 0u32, 3u32)
+    apply_cheats(mut q, 232.0, 200.0, false)
+    step(mut q, c, 1800i32, 10.0, 0u32, false, 0.0, false)
+    strum_at(mut q, c, 2180i32, 1u32)
+    assert q.note_state[0u64] == NOTE_HIT
+    // Precision Mode: 58 ms early and 50 ms late (half the originals).
+    let r = Play {}
+    start(mut r, c, 0u32, 3u32)
+    apply_cheats(mut r, 58.0, 50.0, false)
+    assert r.early_ms == 58.0f32 && r.late_ms == 50.0f32
+    strum_at(mut r, c, 1941i32, 1u32)
+    assert r.note_state[0u64] == NOTE_PENDING
+    let s = Play {}
+    start(mut s, c, 0u32, 3u32)
+    apply_cheats(mut s, 58.0, 50.0, false)
+    strum_at(mut s, c, 1942i32, 1u32)
+    assert s.note_state[0u64] == NOTE_HIT
+    // Late precision side: 2049 is inside (50 ms - 1), 2051 past it.
+    let t = Play {}
+    start(mut t, c, 0u32, 3u32)
+    apply_cheats(mut t, 58.0, 50.0, false)
+    idle(mut t, c, 1500i32, 2049i32, 0u32)
+    strum_at(mut t, c, 2049i32, 1u32)
+    assert t.note_state[0u64] == NOTE_HIT
+    let u = Play {}
+    start(mut u, c, 0u32, 3u32)
+    apply_cheats(mut u, 58.0, 50.0, false)
+    idle(mut u, c, 1500i32, 2049i32, 0u32)
+    step(mut u, c, 2050i32, 10.0, 0u32, false, 0.0, false)
+    assert u.note_state[0u64] == NOTE_PENDING
+    step(mut u, c, 2051i32, 10.0, 0u32, false, 0.0, false)
+    assert u.note_state[0u64] == NOTE_MISSED
+}
+
+test "cheats: No Fail keeps health and prevents failing" {
+    let c = make_charts(row(60u32), [], 80u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    apply_cheats(mut p, 116.0, 100.0, true)
+    assert p.no_fail
+    idle(mut p, c, 0i32, 40000i32, 0u32)
+    assert !p.failed && p.health == 1.0f32
+    assert p.notes_hit == 0u32
+    // A normal miss still loses health when No Fail is off (existing test),
+    // and apply_cheats can switch it off again.
+    apply_cheats(mut p, 116.0, 100.0, false)
+    p.health = 0.1f32
+    crowd_decrease(mut p, 5000.0)
+    assert p.health < 0.1f32
+}
+
+test "lag calibration offset shifts the judging clock" {
+    let c = make_charts([2000u32, 0u32, 1u32], [], 20u32)
+    let p = Play {}
+    start(mut p, c, 0u32, 3u32)
+    // game.blood subtracts user_options.lag_calibration (ms) from this.
+    p.input_offset_ms -= 42.0f32
+    idle(mut p, c, 1500i32, 2101i32, 0u32)
+    assert p.note_state[0u64] == NOTE_PENDING
+    strum_at(mut p, c, 2101i32, 1u32)
+    assert p.note_state[0u64] == NOTE_HIT
+}
+
+fn charts_file() -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.read("assets/charts.bin")?
+}
+
+test "co-op charts: part 2/3 read the co-op guitar and rhythm arrays" {
+    let blob = provide { std.sys.Host } { charts_file()? }
+    assert gh3.songs.coop_notes(44u32)
+    assert !gh3.songs.coop_notes(59u32)
+    let g = Play {}
+    start_part(mut g, blob, 44u32, 0u32, 2u32)
+    assert g.part == 2u32 && g.note_count > 0u32 && g.phrase_count > 0u32
+    assert g.base_score > 0i32
+    let r = Play {}
+    start_part(mut r, blob, 44u32, 0u32, 3u32)
+    assert r.part == 3u32 && r.note_count > 0u32 && r.phrase_count > 0u32
+    assert r.base_score > 0i32
+    // The co-op charts are different charts from each other (and from guitar).
+    assert g.base_score != r.base_score || g.note_count != r.note_count
+    // Song 59 (slowride) has no co-op chart; the game maps it to guitar parts.
+    let s = Play {}
+    start_part(mut s, blob, 59u32, 0u32, 0u32)
+    assert s.note_count > 0u32
+}
+
+test "co-op star power is mirrored to the partner and cannot overfill" {
+    let a = Play {}
+    let b = Play {}
+    a.coop = true
+    b.coop = true
+    increase_star_power(mut a, 25.0)
+    assert near(a.star_power, 25.0) && near(a.gain_out, 25.0)
+    assert near(b.star_power, 0.0)
+    add_mirrored_power(mut b, a.gain_out)
+    assert near(b.star_power, 25.0) && near(b.gain_out, 0.0)
+    // The partner's mirror is not added again while star power is active.
+    b.star_active = true
+    add_mirrored_power(mut b, 10.0)
+    assert near(b.star_power, 25.0)
+    add_mirrored_power(mut b, 200.0)
+    b.star_active = false
+    add_mirrored_power(mut b, 200.0)
+    assert near(b.star_power, 100.0)
+    // A non-co-op play is unchanged: no gain_out.
+    let s = Play {}
+    increase_star_power(mut s, 12.0)
+    assert near(s.star_power, 12.0) && near(s.gain_out, 0.0)
+}
+
+test "co-op failure: health can go below zero and average health decides" {
+    let a = Play {}
+    let b = Play {}
+    a.coop = true
+    b.coop = true
+    a.invincible_ms = 0.0
+    b.invincible_ms = 0.0
+    a.health = 0.02
+    crowd_decrease(mut a, 5000.0)
+    assert a.health < 0.0 && !a.failed
+    b.health = 0.2
+    assert !coop_step_failed(a, b)
+    b.health = -0.5
+    assert coop_step_failed(a, b)
+    fail_coop(mut a, 7u32)
+    assert a.failed
+    assert a.event_count == 1u32 && a.events[0].kind == EV_FAILED
+}

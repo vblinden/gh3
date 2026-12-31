@@ -1,0 +1,135 @@
+namespace gh3.moviestest
+
+// Movie clock/state and the credits screen built from the disc scripts.
+
+const MDT: f32 = 1.0f32 / 60.0f32
+
+fn mkey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn mfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn mart_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn mopen_videos(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    for _ in 0u32..5u32 { assert gh3.qb.menu_step_options(mut st, blob, 1u32 << 10u32) == gh3.qb.OPT_NONE }
+    assert gh3.qb.menu_step_options(mut st, blob, 1u32 << 13u32) == gh3.qb.OPT_ACCEPT
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEOS)
+}
+
+test "movie: State clock, pause, seek, kill, preload and metadata" {
+    assert gh3.movies.COUNT == 25u32
+    for i in 0u32..gh3.movies.COUNT {
+        assert gh3.movies.DURATION_MS[i.to_u64()] > 4000u32
+        assert gh3.qb.qbkey(gh3.movies.NAMES[i.to_u64()]) != 0u32
+    }
+    let m = gh3.movie.State {}
+    assert !gh3.movie.active_slot(m, 0u32)
+    assert gh3.movie.start(mut m, 4i32, mkey("intro"), 0u32, gh3.movies.DURATION_MS[4u64].to_f32(), false)
+    assert m.active && m.index == 4i32 && m.serial == 1u32
+    assert gh3.movie.active_slot(m, 0u32) && !gh3.movie.active_slot(m, 1u32)
+    gh3.movie.advance(mut m, 1000.0f32)
+    assert m.ms >= 999.0f32 && m.ms <= 1001.0f32
+    gh3.movie.pause(mut m, 0u32)
+    assert m.paused
+    gh3.movie.advance(mut m, 500.0f32)
+    assert m.ms <= 1001.0f32
+    gh3.movie.resume(mut m, 0u32)
+    gh3.movie.advance(mut m, 500.0f32)
+    assert m.ms >= 1499.0f32
+    gh3.movie.seek(mut m, 0u32, 100.0f32)
+    assert m.ms >= 99.0f32 && m.ms <= 101.0f32
+    gh3.movie.seek(mut m, 0u32, -5.0f32)
+    assert m.ms == 0.0f32
+    gh3.movie.advance(mut m, m.duration_ms + 10.0f32)
+    assert !m.active && !m.aborted
+    // A started movie killed early records the abort.
+    assert gh3.movie.start(mut m, 5i32, mkey("singleplayer_01"), 0u32, 18352.0f32, false)
+    assert m.serial == 2u32
+    assert gh3.movie.kill(mut m, 0u32)
+    assert !m.active && m.aborted && !m.paused
+    assert !gh3.movie.kill(mut m, 0u32)
+    // Unknown movie starts inactive so IsMoviePlaying / PlayMovieAndWait exit.
+    assert !gh3.movie.start(mut m, -1i32, mkey("no_such_movie"), 0u32, 0.0f32, false)
+    assert !m.active
+    // Preload and start an end-credit style slot.
+    gh3.movie.preload(mut m, 1i32, mkey("brettmichaels"), 0u32)
+    assert m.preloaded && m.preload_index == 1i32
+    assert gh3.movie.start_preloaded(mut m, 0u32)
+    assert m.active && m.index == 1i32 && m.slot == 0u32
+}
+
+test "movie: credits builds the disc menu and draws with the white atlas" {
+    let blob = provide { std.sys.Host } { mfile("assets/qb.bin")? }
+    let art = mart_white()
+    let st = gh3.qb.MenuState {}
+    mopen_videos(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, 1u32 << 13u32) == gh3.qb.SUB_STEP_OPEN_CREDITS
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CREDITS)
+    assert st.sub_vm.error == gh3.qb.OK
+    // Let the first item fade in and scroll.
+    for _ in 0u32..90u32 {
+        gh3.qb.update(mut st.sub_vm, blob, 0.0, MDT)
+        assert st.sub_vm.error == gh3.qb.OK
+    }
+    assert gh3.qb.element_exists(st.sub_vm, mkey("credits_backdrop"))
+    assert gh3.qb.element(st.sub_vm, mkey("credits_backdrop")).texture == mkey("endcredits_BG")
+    assert gh3.qb.element_exists(st.sub_vm, mkey("item_5"))
+    assert gh3.qb.element(st.sub_vm, mkey("item_5")).alpha > 0.5f32
+    // All end-credit texture names resolve to art.bin entries.
+    assert gh3.art.ENDCREDITS_BG < gh3.art.IMAGE_COUNT
+    assert gh3.art.ENDCREDITS_PHOTO_01 < gh3.art.IMAGE_COUNT
+    assert gh3.art.ENDCREDITS_PHOTO_78 < gh3.art.IMAGE_COUNT
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    gh3.draw.clear(mut fb, 0u32)
+    let d = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert d.no_font == 0u32 && d.no_texture == 0u32
+    assert d.sprites >= 2u32 && d.texts >= 2u32
+    let painted = false
+    for i in 0u64..fb.len() { if fb[i] != 0u32 { painted = true; break } }
+    assert painted
+}
+
+test "movie: credits keeps scrolling past the old 16-thread table" {
+    let blob = provide { std.sys.Host } { mfile("assets/qb.bin")? }
+    let art = mart_white()
+    let st = gh3.qb.MenuState {}
+    mopen_videos(mut st, blob, art)
+    assert gh3.qb.menu_step_sub(mut st, blob, 1u32 << 13u32) == gh3.qb.SUB_STEP_OPEN_CREDITS
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CREDITS)
+    assert gh3.qb.element_exists(st.sub_vm, mkey("item_5"))
+    for _ in 0u32..1500u32 {
+        gh3.qb.update(mut st.sub_vm, blob, 0.0, MDT)
+        assert st.sub_vm.error == gh3.qb.OK
+        // The port starts the scroll without blocking an item thread and
+        // reaps it after the morph; there should never be many live threads.
+        assert gh3.qb.running(st.sub_vm) <= 16u32
+    }
+    assert gh3.qb.element_exists(st.sub_vm, mkey("credits_list_container"))
+    assert !gh3.qb.element_exists(st.sub_vm, mkey("item_5"))
+    // Some past item has been destroyed after its morph; a later one exists.
+    let seen = 0u32
+    for i in 0u32..gh3.qb.element_count(st.sub_vm) {
+        let e = gh3.qb.element_at(st.sub_vm, i)
+        if e.kind == gh3.qb.KIND_TEXTBLOCK && e.parent == mkey("credits_list_container") { seen += 1u32 }
+    }
+    assert seen >= 1u32 && seen <= 40u32
+}

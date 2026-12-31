@@ -1,0 +1,380 @@
+namespace gh3.menugame
+
+// Options > VIDEOS: the disc's create_bonus_videos_menu built and navigated in
+// MenuState.sub_vm (scripts/menu/menu_bonus_videos.qb.q).
+
+const VID_DT: f32 = 1.0f32 / 60.0f32
+const VID_UP: u32 = 1u32 << 9u32
+const VID_DOWN: u32 = 1u32 << 10u32
+const VID_ACCEPT: u32 = 1u32 << 13u32
+const VID_BACK: u32 = 1u32 << 14u32
+
+fn vkey(s: str) -> u32 { gh3.qb.qbkey(s) }
+fn vfile(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+fn vnear(a: f32, b: f32) -> bool { a - b < 0.02f32 && b - a < 0.02f32 }
+
+fn vid_art_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn vid_element(vm: gh3.qb.Vm, name: str) -> gh3.qb.Element {
+    gh3.qb.element(vm, vkey(name))
+}
+
+fn vid_text_is(vm: gh3.qb.Vm, blob: [u8], id: u32, text: str) -> bool {
+    let e = gh3.qb.element(vm, id)
+    let have = gh3.qb.text_of(vm, blob, e)
+    let want: [u8] = text
+    if have.len() != want.len() { return false }
+    for i in 0u64..have.len() { if have[i] != want[i] { return false } }
+    true
+}
+
+fn vid_has_text(vm: gh3.qb.Vm, blob: [u8], text: str) -> bool {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_TEXT && vid_text_is(vm, blob, e.id, text) { return true }
+    }
+    false
+}
+
+fn vid_half(r: u32, g: u32, b: u32) -> u32 {
+    (r >> 1u32) | ((g >> 1u32) << 8u32) | ((b >> 1u32) << 16u32) | (127u32 << 24u32)
+}
+
+fn vid_tag(vm: gh3.qb.Vm, section: str, key: str) -> f32 {
+    gh3.qb.number(gh3.qb.global_tag(vm, vkey(section), vkey(key)))
+}
+
+fn vid_open_from_options(mut st: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    assert gh3.qb.menu_build(mut st, blob, art)
+    let _ = gh3.qb.menu_focus_to(mut st, blob, 5u32)
+    assert gh3.qb.menu_enter_options(mut st, blob, art)
+    for _ in 0u32..5u32 {
+        assert gh3.qb.menu_step_options(mut st, blob, VID_DOWN) == gh3.qb.OPT_NONE
+    }
+    assert st.option == 5u32
+    assert gh3.qb.menu_step_options(mut st, blob, VID_ACCEPT) == gh3.qb.OPT_ACCEPT
+    assert st.hint_item == 0u32 && gh3.qb.option_sub_kind(st.option) == gh3.qb.SUB_VIDEOS
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEOS)
+}
+
+fn vid_children(vm: gh3.qb.Vm, parent_name: str) -> u32 {
+    let parent = vkey(parent_name)
+    let n = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent { n += 1u32 }
+    }
+    n
+}
+
+fn vid_texture_count(vm: gh3.qb.Vm, tex: str) -> u32 {
+    let t = vkey(tex)
+    let n = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_SPRITE && e.texture == t { n += 1u32 }
+    }
+    n
+}
+
+test "videos: options VIDEOS builds the real create_bonus_videos_menu" {
+    let blob = provide { std.sys.Host } { vfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    assert gh3.qb.menu_build(mut st, blob, art)
+    // Boot subset: setup_store_tags starts every store/bonus video locked.
+    assert gh3.qb.global_tag(st.vm, vkey("sexpistols"), vkey("unlocked")).kind == gh3.qb.INT
+    assert vid_tag(st.vm, "sexpistols", "unlocked") == 0.0
+    assert vid_tag(st.vm, "singleplayer_01", "unlocked") == 0.0
+    assert gh3.qb.global_tag(st.vm, vkey("intro"), vkey("unlocked")).kind == gh3.qb.NONE
+    assert gh3.qb.option_sub_kind(5u32) == gh3.qb.SUB_VIDEOS
+
+    vid_open_from_options(mut st, blob, art)
+    assert st.sub == gh3.qb.MENU_OPTION_SUB && st.sub_built && st.sub_kind == gh3.qb.SUB_VIDEOS
+    assert st.options_built && st.options_vm.error == gh3.qb.OK
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 59u32
+    assert gh3.qb.running(st.sub_vm) == 0u32
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 0.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_max_videos"))) == 21.0
+    // The create script unlocks INTRO (bv_text_array[5].id) itself.
+    assert vid_tag(st.sub_vm, "intro", "unlocked") == 1.0
+    assert st.sub_vm.tag_count >= st.vm.tag_count && st.sub_vm.tag_count >= 57u32
+
+    assert gh3.qb.element_exists(st.sub_vm, vkey("bv_container"))
+    assert gh3.qb.element_exists(st.sub_vm, vkey("menu_backdrop"))
+    assert vid_element(st.sub_vm, "menu_backdrop").texture == vkey("Venue_BG")
+    let hilite = vid_element(st.sub_vm, "bv_hilite")
+    assert hilite.kind == gh3.qb.KIND_SPRITE && hilite.texture == vkey("white")
+    assert vnear(hilite.x, 640.0) && vnear(hilite.y, 203.0)
+    assert vnear(hilite.dims_x, 700.0) && vnear(hilite.dims_y, 42.0)
+    assert vnear(hilite.rot_angle, 4.0)
+    assert hilite.rgba == vid_half(105u32, 130u32, 85u32)
+    assert vid_texture_count(st.sub_vm, "options_videos_poster") == 1u32
+    assert vid_texture_count(st.sub_vm, "white") == 2u32
+    assert vid_texture_count(st.sub_vm, "Toprockers_Tape_1") == 3u32
+    assert vid_texture_count(st.sub_vm, "Toprockers_Tape_2") == 1u32
+    assert vid_texture_count(st.sub_vm, "controller_2p_arrow") == 4u32
+    assert vid_texture_count(st.sub_vm, "Control_pill_body") == 3u32
+    assert vid_texture_count(st.sub_vm, "Control_pill_end") == 6u32
+
+    // The visible list is five displayText elements on bv_container, with the
+    // locked rows greyed by the script's own tag test (store videos locked,
+    // INTRO unlocked but not on screen yet, CREDITS never greyed).
+    let t0 = vid_element(st.sub_vm, "bv_text_0")
+    let t1 = vid_element(st.sub_vm, "bv_text_1")
+    let t4 = vid_element(st.sub_vm, "bv_text_4")
+    assert vid_text_is(st.sub_vm, blob, t0.id, "CREDITS")
+    assert vid_text_is(st.sub_vm, blob, t1.id, "SEX PISTOLS")
+    assert vid_text_is(st.sub_vm, blob, t4.id, "TOM MORELLO")
+    assert t0.rgba == vid_half(255u32, 245u32, 225u32)
+    assert t1.rgba == vid_half(140u32, 55u32, 60u32)
+    assert t4.rgba == vid_half(140u32, 55u32, 60u32)
+    assert vnear(t0.x, 455.0) && vnear(t0.y, 184.0)
+    assert vnear(t1.x, 453.0) && vnear(t1.y, 224.0) && vnear(t4.y, 344.0)
+    assert vnear(t0.scale_x, 1.16) && vnear(t0.rot_angle, 4.0)
+    assert t0.font == vkey("text_a4")   // text_a3 falls back as in SetFont
+    assert !t0.shadow
+
+    // 21 vmenu rows (empty focusable texts) and the scrolling menu.
+    let scroll = vid_element(st.sub_vm, "mbv_scroll")
+    let vmenu = vid_element(st.sub_vm, "mbv_vmenu")
+    assert scroll.kind == gh3.qb.KIND_VSCROLLINGMENU && vmenu.kind == gh3.qb.KIND_VMENU
+    assert vnear(scroll.x, 480.0) && vnear(scroll.y, 130.0)
+    assert vnear(vmenu.rot_angle, 1.0)
+    assert vid_children(st.sub_vm, "mbv_vmenu") == 21u32
+    assert vid_children(st.sub_vm, "bmv_never") == 0u32
+    assert gh3.qb.element_exists(st.sub_vm, vkey("venue_up_arrow"))
+    assert gh3.qb.element_exists(st.sub_vm, vkey("venue_down_arrow"))
+    assert vid_element(st.sub_vm, "venue_up_arrow").alpha == 0.0
+    assert vid_element(st.sub_vm, "venue_down_arrow").alpha == 1.0
+    // Helper pills and their labels (generated text ids).
+    assert vid_has_text(st.sub_vm, blob, "SELECT")
+    assert vid_has_text(st.sub_vm, blob, "BACK")
+    assert vid_has_text(st.sub_vm, blob, "UP/DOWN")
+}
+
+test "videos: the script's scroll handlers move the list, highlight and arrows" {
+    let blob = provide { std.sys.Host } { vfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    vid_open_from_options(mut st, blob, art)
+
+    // Down moves the highlight through the five positions and runs the
+    // script's bonus_videos_scroll_down (sound event included).
+    let ys: [f32; 5] = [203.0, 243.0, 283.0, 323.0, 363.0]
+    for step in 0u32..4u32 {
+        let s0 = st.sub_vm.sound_events
+        assert gh3.qb.menu_step_sub(mut st, blob, VID_DOWN) == gh3.qb.SUB_STEP_MOVE
+        assert st.sub_vm.error == gh3.qb.OK
+        assert st.sub_focus == step + 1u32
+        assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_id_index"))) == (step + 1u32).to_f32()
+        assert vnear(vid_element(st.sub_vm, "bv_hilite").y, ys[(step + 1u32).to_u64()])
+        assert st.sub_vm.sound_events > s0 && st.sub_vm.last_sound == vkey("ui_sfx_scroll_add")
+    }
+    // Still the first five rows.
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_0"), "CREDITS")
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_4"), "TOM MORELLO")
+
+    // One more down scrolls: CREDITS leaves, INTRO appears white (unlocked),
+    // the up arrows appear and the highlight stays on the bottom row.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 5.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_id_index"))) == 4.0
+    assert vnear(vid_element(st.sub_vm, "bv_hilite").y, 363.0)
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_0"), "SEX PISTOLS")
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_4"), "INTRO")
+    assert vid_element(st.sub_vm, "bv_text_0").rgba == vid_half(140u32, 55u32, 60u32)
+    assert vid_element(st.sub_vm, "bv_text_4").rgba == vid_half(255u32, 245u32, 225u32)
+    assert vid_element(st.sub_vm, "venue_up_arrow").alpha == 1.0
+    assert vid_element(st.sub_vm, "venue_down_arrow").alpha == 1.0
+
+    // Up at the bottom edge line steps back within the window.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 4.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_id_index"))) == 3.0
+    assert vnear(vid_element(st.sub_vm, "bv_hilite").y, 323.0)
+    // Up once more at the top of the window scrolls back to CREDITS at 0.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 3.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_id_index"))) == 2.0
+    // Moving within the five visible rows keeps the scrolled window.
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_0"), "SEX PISTOLS")
+    for _ in 0u32..2u32 { assert gh3.qb.menu_step_sub(mut st, blob, VID_UP) == gh3.qb.SUB_STEP_MOVE }
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 1.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_id_index"))) == 0.0
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_0"), "SEX PISTOLS")
+    // Up at the top of the window scrolls it back to CREDITS.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_UP) == gh3.qb.SUB_STEP_MOVE
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 0.0
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_0"), "CREDITS")
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_4"), "TOM MORELLO")
+    // Up at the very top does nothing and makes no sound.
+    let s_top = st.sub_vm.sound_events
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_UP) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_vm.sound_events == s_top
+    assert vid_element(st.sub_vm, "venue_down_arrow").alpha == 1.0
+
+    // Down to the last of the 21 rows: the down arrows hide, 20 is the end.
+    for _ in 0u32..20u32 { assert gh3.qb.menu_step_sub(mut st, blob, VID_DOWN) == gh3.qb.SUB_STEP_MOVE }
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 20.0
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_id_index"))) == 4.0
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_4"), "COOP CAREER 06")
+    assert vid_element(st.sub_vm, "venue_down_arrow").alpha == 0.0
+    assert vid_element(st.sub_vm, "venue_down_arrow2").alpha == 0.0
+    assert vid_element(st.sub_vm, "venue_up_arrow").alpha == 1.0
+    let s_end = st.sub_vm.sound_events
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_DOWN) == gh3.qb.SUB_STEP_NONE
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 20.0
+    assert st.sub_vm.sound_events == s_end
+}
+
+test "videos: Enter opens credits and plays unlocked movies" {
+    let blob = provide { std.sys.Host } { vfile("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let st = gh3.qb.MenuState {}
+    vid_open_from_options(mut st, blob, art)
+
+    // CREDITS (row 0, no id tag): select_credits -> options_credits_fs ->
+    // create_credits_menu. The caller (game.blood) enters SUB_CREDITS.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_ACCEPT) == gh3.qb.SUB_STEP_OPEN_CREDITS
+    assert st.hint_item == 0u32 && st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_CREDITS)
+    assert st.sub_built && st.sub_kind == gh3.qb.SUB_CREDITS && st.sub_vm.error == gh3.qb.OK
+    // create_credits_menu built the backdrop, menu, BACK helper and spawned
+    // scrolling_list_begin, which already made the first visible item.
+    let backdrop = vid_element(st.sub_vm, "credits_backdrop")
+    assert backdrop.kind == gh3.qb.KIND_SPRITE
+    assert backdrop.texture == vkey("endcredits_BG")
+    assert gh3.qb.element_exists(st.sub_vm, vkey("credits_list_container"))
+    assert vid_element(st.sub_vm, "credits_list_container").kind == gh3.qb.KIND_CONTAINER
+    assert gh3.qb.element_exists(st.sub_vm, vkey("mc_scroll"))
+    assert vid_has_text(st.sub_vm, blob, "BACK")
+    // Options credits skip the first five entries; item 5 is the heading.
+    let item = vid_element(st.sub_vm, "item_5")
+    assert item.kind == gh3.qb.KIND_TEXTBLOCK
+    assert vid_text_is(st.sub_vm, blob, item.id, "Developed by Budcat Creations")
+    assert vnear(item.internal_scale, 1.0f32)
+    // Advance a few frames: fade_in_credit_item raises alpha and the item morph
+    // moves it upward (domorph waits for the morph, queue_next adds the next).
+    let y0 = gh3.qb.placed(st.sub_vm, item.id).y
+    for _ in 0u32..80u32 {
+        gh3.qb.update(mut st.sub_vm, blob, 0.0, VID_DT)
+        assert st.sub_vm.error == gh3.qb.OK
+    }
+    assert gh3.qb.element_exists(st.sub_vm, vkey("item_5"))
+    let item_after = vid_element(st.sub_vm, "item_5")
+    assert item_after.alpha > 0.5f32
+    assert gh3.qb.placed(st.sub_vm, item.id).y < y0
+    // When the list ends the script destroys credits_list_container; Back
+    // leaves credits for VIDEOS in either case.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_BACK) == gh3.qb.SUB_STEP_BACK_CREDITS
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEOS)
+    assert st.sub_kind == gh3.qb.SUB_VIDEOS && st.sub_vm.error == gh3.qb.OK
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 0.0
+
+    // Down; SEX PISTOLS is locked (unlocked = 0), so menu_bonus_videos_play_video's
+    // bv_should_gray_out_selection is true and its pad_choose does nothing.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_DOWN) == gh3.qb.SUB_STEP_MOVE
+    assert st.hint_item == 0u32 && st.hint_ms == 0.0
+    let s_before = st.sub_vm.sound_events
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_ACCEPT) == gh3.qb.SUB_STEP_NONE
+    assert st.sub_vm.error == gh3.qb.OK && !st.sub_vm.movie.active
+    assert st.sub_vm.sound_events == s_before
+
+    // INTRO (row 5) is unlocked by create_bonus_videos_menu. Enter launches
+    // the row's pad_choose handler menu_bonus_videos_play_video, which calls
+    // PlayMovieAndWait -> PlayMovie: the movie clock is running in sub_vm.
+    for _ in 0u32..4u32 { assert gh3.qb.menu_step_sub(mut st, blob, VID_DOWN) == gh3.qb.SUB_STEP_MOVE }
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 5.0
+    assert vid_tag(st.sub_vm, "intro", "unlocked") == 1.0
+    let code = gh3.qb.menu_step_sub(mut st, blob, VID_ACCEPT)
+    assert st.sub_vm.error == gh3.qb.OK
+    assert code == gh3.qb.SUB_STEP_ACCEPT
+    assert st.hint_item == 0u32
+    assert st.sub_vm.movie.active && st.sub_vm.movie.slot == 0u32
+    assert st.sub_vm.movie.index == 4i32
+    assert st.sub_vm.movie.key == vkey("intro")
+    assert vnear(st.sub_vm.movie.duration_ms, gh3.movies.DURATION_MS[4u64].to_f32())
+    assert st.sub_vm.movie.serial == 1u32
+    // PauseFullScreenMovie / UnPauseFullScreenMovie use IsMoviePlaying,
+    // PauseMovie and ResumeMovie on the same sub_vm.
+    gh3.qb.spawn(mut st.sub_vm, blob, vkey("PauseFullScreenMovie"))
+    assert st.sub_vm.error == gh3.qb.OK && st.sub_vm.movie.paused
+    gh3.qb.spawn(mut st.sub_vm, blob, vkey("UnPauseFullScreenMovie"))
+    assert st.sub_vm.error == gh3.qb.OK && !st.sub_vm.movie.paused
+    // The tag passes back to the main menu VM.
+    gh3.qb.menu_sync_sub_tags(mut st)
+    assert vid_tag(st.vm, "intro", "unlocked") == 1.0
+
+    // Wait two game frames, release, then press Start/A to skip: the script's
+    // NotHeld logic kills the movie and restores the menu.
+    st.sub_vm.input_bits = 0u32
+    for _ in 0u32..4u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, VID_DT) }
+    assert st.sub_vm.movie.active && st.sub_vm.movie.ms > 0.0f32
+    st.sub_vm.input_bits = VID_ACCEPT
+    for _ in 0u32..4u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, VID_DT) }
+    st.sub_vm.input_bits = 0u32
+    for _ in 0u32..6u32 { gh3.qb.update(mut st.sub_vm, blob, 0.0, VID_DT) }
+    assert st.sub_vm.error == gh3.qb.OK
+    assert !st.sub_vm.movie.active && st.sub_vm.movie.aborted
+    // The videos menu was never destroyed and still has its row visible.
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_4"), "INTRO")
+    assert gh3.qb.element_exists(st.sub_vm, vkey("mbv_vmenu"))
+
+    // Back leaves to options with its focus and menu intact.
+    assert gh3.qb.menu_step_sub(mut st, blob, VID_BACK) == gh3.qb.SUB_STEP_BACK
+    gh3.qb.menu_exit_sub(mut st)
+    assert st.sub == gh3.qb.MENU_OPTIONS && st.options_built && !st.sub_built
+    assert st.sub_kind == gh3.qb.SUB_NONE && st.option == 5u32
+    assert gh3.qb.element_exists(st.options_vm, vkey("om_black_bg"))
+    assert gh3.qb.element(st.options_vm, vkey("om_text_6")).rgba ==
+        (110u32 | (110u32 << 8u32) | (110u32 << 16u32) | (127u32 << 24u32))
+
+    // Re-entering rebuilds the video screen from its create script at row 0.
+    assert gh3.qb.menu_enter_sub(mut st, blob, art, gh3.qb.SUB_VIDEOS)
+    assert st.sub_vm.error == gh3.qb.OK && gh3.qb.element_count(st.sub_vm) == 59u32
+    assert gh3.qb.number(gh3.qb.global_value(st.sub_vm, vkey("bv_index"))) == 0.0
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_0"), "CREDITS")
+}
+
+test "videos: drawing uses the white atlas with every texture and no missing font" {
+    let blob = provide { std.sys.Host } { vfile("assets/qb.bin")? }
+    let art = vid_art_white()
+    let st = gh3.qb.MenuState {}
+    vid_open_from_options(mut st, blob, art)
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    gh3.draw.clear(mut fb, 0u32)
+    let a = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert a.no_font == 0u32 && a.no_texture == 0u32
+    // 5 visible list lines + 3 helper labels + 3 button glyphs.
+    assert a.texts == 11u32
+    // 21 helper/text/arrow/tape sprites minus the two alpha-0 up arrows;
+    // 21 empty vmenu rows and the two up arrows are unseen.
+    assert a.sprites == 19u32 && a.unseen == 23u32
+    let painted = false
+    for i in 0u64..fb.len() { if fb[i] != 0u32 { painted = true; break } }
+    assert painted
+    // After scrolling to INTRO, the line changes text and stays drawable.
+    for _ in 0u32..5u32 { assert gh3.qb.menu_step_sub(mut st, blob, VID_DOWN) == gh3.qb.SUB_STEP_MOVE }
+    assert vid_text_is(st.sub_vm, blob, vkey("bv_text_4"), "INTRO")
+    gh3.draw.clear(mut fb, 0u32)
+    let b = gh3.menuscript.draw(mut fb, st.sub_vm, blob, art, false)
+    assert b.no_font == 0u32 && b.no_texture == 0u32 && b.texts == 11u32
+}

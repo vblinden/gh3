@@ -1,0 +1,346 @@
+namespace gh3.save
+
+// The PS2 memory-card dialogs (ps2_trcs_menu.qb.q / ps2_trcs.qb.q /
+// localize_ps2_strings.qb.q) run in a dedicated dialog VM while the hosts keep
+// writing/reading the port save file through gh_save_* / gh_load_*.
+// docs/PERSISTENCE.md describes the state machine and timings.
+
+pub const KIND_SAVE: u32 = 1u32
+pub const KIND_LOAD: u32 = 2u32
+
+pub const DIALOG_IDLE: u32 = 0u32
+pub const DIALOG_CHECKING: u32 = 1u32
+pub const DIALOG_WRITING: u32 = 2u32
+pub const DIALOG_SUCCESS: u32 = 3u32
+pub const DIALOG_FAILED: u32 = 4u32
+pub const DIALOG_LEAVING: u32 = 5u32
+
+pub const ACK_NONE: u32 = 0u32
+pub const ACK_OK: u32 = 1u32
+pub const ACK_FAIL: u32 = 2u32
+
+/// Reference video: CHECKING... 707.43 -> 709.43 s (2.00 s; the script's
+/// ps2_memcard_save_check_status waits 5 game frames and the PS2 card check
+/// takes the rest). ps2_memcard_load_check_status waits 3 seconds itself.
+pub const CHECK_SAVE_MS: f32 = 2000.0f32
+pub const CHECK_LOAD_MS: f32 = 3000.0f32
+/// Reference video: SAVING... 709.43 -> 712.73 s (3.30 s; the script's
+/// ps2_memcard_save waits 5 game frames, the card write takes the rest). The
+/// load body uses the same visible length (a guess; no load clip was given).
+pub const IO_MS: f32 = 3300.0f32
+/// ps2_memcard_saveload_complete waits 1 second; ps2_leave_saveload_flow
+/// waits 5 game frames before destroying the screen.
+pub const SUCCESS_MS: f32 = 1000.0f32
+pub const LEAVE_FRAMES: u32 = 5u32
+
+const INPUT_START: u32 = 1u32 << 8u32
+const INPUT_UP: u32 = 1u32 << 9u32
+const INPUT_DOWN: u32 = 1u32 << 10u32
+const INPUT_ACCEPT: u32 = 1u32 << 13u32
+const INPUT_BACK: u32 = 1u32 << 14u32
+
+const ACTION_NONE: u32 = 0u32
+const ACTION_RETRY: u32 = 1u32
+const ACTION_CLOSE: u32 = 2u32
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+/// State and dialog VM for the save/load presentation (one Vm in Game).
+@repr(C)
+pub struct Dialog {
+    pub vm: gh3.qb.Vm = gh3.qb.Vm {},
+    pub active: bool = false,
+    pub phase: u32 = DIALOG_IDLE,
+    pub kind: u32 = KIND_SAVE,
+    pub autosave: bool = false,
+    pub timer_ms: f32 = 0.0f32,
+    pub leave_frames: u32 = 0u32,
+    pub host_pending: bool = false,
+    pub acked: u32 = ACK_NONE,
+    pub option: u32 = 0u32,
+    pub screen: u32 = 0u32,
+}
+
+pub fn dialog_active(d: Dialog) -> bool { d.active }
+
+fn header_global(d: Dialog, name: str) -> gh3.qb.Value {
+    gh3.qb.global_value(d.vm, key(name))
+}
+
+fn init_vm(mut d: Dialog, blob: [u8], art: [u8]) -> bool {
+    if blob.len() == 0u64 { return false }
+    gh3.qb.init(mut d.vm, blob)
+    if d.vm.error != gh3.qb.OK { return false }
+    gh3.menuscript.add_textures(mut d.vm, art)
+    gh3.qb.add_element(mut d.vm, key("root_window"))
+    let _ = gh3.qb.set_global(mut d.vm, key("isMenuMusicOn"), gh3.qb.int(0i32))
+    let _ = gh3.qb.set_global(mut d.vm, key("restartMenuMusic"), gh3.qb.int(0i32))
+    true
+}
+
+/// create_ps2_saveload_screen <header> <message>: CHECKING..., SAVING...,
+/// LOADING..., SAVE SUCCESSFUL, LOAD SUCCESSFUL (no option prompts).
+fn build_save_screen(mut d: Dialog, blob: [u8], art: [u8], header: str, message: str) {
+    d.screen = 0u32
+    if !init_vm(mut d, blob, art) { return }
+    let hv = header_global(d, header)
+    if hv.kind == gh3.qb.NONE { return }
+    gh3.qb.arg(mut d.vm, key("header"), hv)
+    gh3.qb.arg(mut d.vm, key("message"), gh3.qb.name(key(message)))
+    gh3.qb.spawn(mut d.vm, blob, key("create_ps2_saveload_screen"))
+    if d.vm.error == gh3.qb.OK { d.screen = 1u32 }
+}
+
+/// create_ps2_trc_menu <header> <message> <option1_text> <option2_text>:
+/// the ERROR screen with RETRY/CONTINUE (save) or CANCEL/RETRY (load), and
+/// the SELECT / UP-DOWN helper pills.
+fn build_error_screen(mut d: Dialog, blob: [u8], art: [u8], info: u32) {
+    d.screen = 0u32
+    if !init_vm(mut d, blob, art) { return }
+    let hv = header_global(d, "string_ps2_MEMORY_CARD_ERROR")
+    let o1 = if d.kind == KIND_SAVE {
+        header_global(d, "string_ps2_RETRY")
+    } else {
+        header_global(d, "string_ps2_CANCEL")
+    }
+    let o2 = if d.kind == KIND_SAVE {
+        header_global(d, "string_ps2_CONTINUE")
+    } else {
+        header_global(d, "string_ps2_RETRY")
+    }
+    let msg = if d.kind == KIND_SAVE {
+        if info == 0u32 { "save_failed" } else { "overwrite_failed" }
+    } else {
+        "load_failed"
+    }
+    if hv.kind == gh3.qb.NONE || o1.kind == gh3.qb.NONE || o2.kind == gh3.qb.NONE { return }
+    gh3.qb.arg(mut d.vm, key("header"), hv)
+    gh3.qb.arg(mut d.vm, key("message"), gh3.qb.name(key(msg)))
+    gh3.qb.arg(mut d.vm, key("option1_text"), o1)
+    gh3.qb.arg(mut d.vm, key("option2_text"), o2)
+    gh3.qb.spawn(mut d.vm, blob, key("create_ps2_trc_menu"))
+    if d.vm.error == gh3.qb.OK { d.screen = 2u32 }
+}
+
+/// Start the CHECKING... phase for `kind` (save/load). Keeps `autosave` for
+/// the SAVING... body ("Autosaving data..." vs "Saving data...").
+pub fn dialog_begin(mut d: Dialog, kind: u32, autosave: bool, blob: [u8], art: [u8]) {
+    d.active = true
+    d.phase = DIALOG_CHECKING
+    d.kind = kind
+    d.autosave = autosave
+    d.timer_ms = 0.0f32
+    d.leave_frames = 0u32
+    d.host_pending = false
+    d.acked = ACK_NONE
+    d.option = 0u32
+    build_save_screen(mut d, blob, art, "string_ps2_CHECKING", "check_memcard")
+}
+
+/// Leave the dialog without changing the caller's underlying screen.
+pub fn dialog_close(mut d: Dialog) {
+    d.active = false
+    d.phase = DIALOG_IDLE
+    d.host_pending = false
+    d.acked = ACK_NONE
+    d.timer_ms = 0.0f32
+    d.leave_frames = 0u32
+    d.option = 0u32
+    d.screen = 0u32
+}
+
+/// 1 while the host should write the save file (and until gh_save_ack).
+pub fn dialog_save_request(d: Dialog) -> bool {
+    d.active && d.kind == KIND_SAVE && d.phase == DIALOG_WRITING && d.host_pending
+}
+
+/// 1 while the host should read/restore the save file (and until gh_load_ack).
+pub fn dialog_load_request(d: Dialog) -> bool {
+    d.active && d.kind == KIND_LOAD && d.phase == DIALOG_WRITING && d.host_pending
+}
+
+/// Host acknowledgement. The state machine records it and keeps the
+/// CHECKING/SAVING screen up until its own display time has passed.
+pub fn dialog_ack(mut d: Dialog, kind: u32, ok: bool) {
+    if !d.active || d.kind != kind || d.phase != DIALOG_WRITING || !d.host_pending { return }
+    d.host_pending = false
+    d.acked = if ok { ACK_OK } else { ACK_FAIL }
+}
+
+fn start_checking(mut d: Dialog, blob: [u8], art: [u8]) {
+    d.phase = DIALOG_CHECKING
+    d.timer_ms = 0.0f32
+    d.leave_frames = 0u32
+    d.host_pending = false
+    d.acked = ACK_NONE
+    d.option = 0u32
+    build_save_screen(mut d, blob, art, "string_ps2_CHECKING", "check_memcard")
+}
+
+fn start_writing(mut d: Dialog, blob: [u8], art: [u8]) {
+    d.phase = DIALOG_WRITING
+    d.timer_ms = 0.0f32
+    d.host_pending = true
+    d.acked = ACK_NONE
+    if d.kind == KIND_SAVE {
+        if d.autosave {
+            build_save_screen(mut d, blob, art, "string_ps2_SAVING", "autosaving")
+        } else {
+            build_save_screen(mut d, blob, art, "string_ps2_SAVING", "saving")
+        }
+    } else {
+        build_save_screen(mut d, blob, art, "string_ps2_LOADING", "loading")
+    }
+}
+
+fn start_success(mut d: Dialog, blob: [u8], art: [u8]) {
+    d.phase = DIALOG_SUCCESS
+    d.timer_ms = 0.0f32
+    d.leave_frames = 0u32
+    d.host_pending = false
+    if d.kind == KIND_SAVE {
+        build_save_screen(mut d, blob, art, "string_ps2_SAVE_SUCCESSFUL", "save_successful")
+    } else {
+        build_save_screen(mut d, blob, art, "string_ps2_LOAD_SUCCESSFUL", "load_successful")
+    }
+}
+
+fn start_failed(mut d: Dialog, blob: [u8], art: [u8]) {
+    d.phase = DIALOG_FAILED
+    d.timer_ms = 0.0f32
+    d.host_pending = false
+    d.option = 0u32
+    build_error_screen(mut d, blob, art, 0u32)
+}
+
+fn error_options_ready(d: Dialog) -> bool {
+    d.phase == DIALOG_FAILED && d.screen == 2u32 &&
+        gh3.qb.element_exists(d.vm, key("trc_option_yes")) &&
+        gh3.qb.element_exists(d.vm, key("trc_option_no"))
+}
+
+fn set_failed_focus(mut d: Dialog, blob: [u8], to: u32) {
+    if !error_options_ready(d) || d.option == to { return }
+    let old = if d.option == 0u32 { key("trc_option_yes") } else { key("trc_option_no") }
+    let target = if to == 0u32 { key("trc_option_yes") } else { key("trc_option_no") }
+    gh3.qb.menu_launch_event(mut d.vm, blob, "unfocus", old)
+    gh3.qb.menu_launch_event(mut d.vm, blob, "focus", target)
+    d.option = to
+}
+
+/// Move focus/choose on the ERROR screen. Returns ACTION_RETRY or
+/// ACTION_CLOSE. Up/Down move the Dialog_Highlight like the script's
+/// menu_ps2_trc_highlight_yes/no handlers.
+fn failed_input(mut d: Dialog, blob: [u8], press: u32) -> u32 {
+    if !error_options_ready(d) { return ACTION_NONE }
+    let back = (press & INPUT_BACK) != 0u32
+    let accept = (press & INPUT_ACCEPT) != 0u32 || ((press & INPUT_START) != 0u32 && !back)
+    if (press & INPUT_UP) != 0u32 || (press & INPUT_DOWN) != 0u32 {
+        set_failed_focus(mut d, blob, 1u32 - d.option)
+    }
+    if back { return ACTION_CLOSE }
+    if accept {
+        if d.kind == KIND_SAVE {
+            if d.option == 0u32 { return ACTION_RETRY } else { return ACTION_CLOSE }
+        } else {
+            if d.option == 1u32 { return ACTION_RETRY } else { return ACTION_CLOSE }
+        }
+    }
+    ACTION_NONE
+}
+
+fn dialog_advance(mut d: Dialog, blob: [u8], art: [u8], dt_ms: f32, press: u32) {
+    let is_failed = d.phase == DIALOG_FAILED
+    if is_failed {
+        let act = failed_input(mut d, blob, press)
+        if act == ACTION_RETRY {
+            start_checking(mut d, blob, art)
+        } else if act == ACTION_CLOSE {
+            dialog_close(mut d)
+        }
+        if d.active { gh3.qb.update(mut d.vm, blob, 0.0, dt_ms / 1000.0) }
+        return
+    }
+    if d.phase == DIALOG_CHECKING {
+        d.timer_ms += dt_ms
+        let need = if d.kind == KIND_LOAD { CHECK_LOAD_MS } else { CHECK_SAVE_MS }
+        if d.timer_ms >= need { start_writing(mut d, blob, art) }
+    } else if d.phase == DIALOG_WRITING {
+        d.timer_ms += dt_ms
+        if d.timer_ms >= IO_MS && d.acked != ACK_NONE {
+            if d.acked == ACK_OK { start_success(mut d, blob, art) }
+            else { start_failed(mut d, blob, art) }
+        }
+    } else if d.phase == DIALOG_SUCCESS {
+        d.timer_ms += dt_ms
+        if d.timer_ms >= SUCCESS_MS {
+            d.phase = DIALOG_LEAVING
+            d.timer_ms = 0.0f32
+            d.leave_frames = LEAVE_FRAMES
+        }
+    } else if d.phase == DIALOG_LEAVING {
+        if d.leave_frames > 0u32 { d.leave_frames -= 1u32 }
+        if d.leave_frames == 0u32 { dialog_close(mut d) }
+    }
+    if d.active { gh3.qb.update(mut d.vm, blob, 0.0, dt_ms / 1000.0) }
+}
+
+/// Advance the dialog one frame (also used by tests). `press` is the host's
+/// edge-detected pad bits; only the ERROR option screen consumes it.
+pub fn dialog_tick(mut d: Dialog, blob: [u8], art: [u8], dt_ms: f32, press: u32) {
+    if d.active { dialog_advance(mut d, blob, art, dt_ms, press) }
+}
+
+/// Flows call this to ask for a manual (autosave = false) or automatic
+/// (autosave = true) save; the dialog starts on the next gh_tick.
+pub fn request_save(mut g: gh3.Game, autosave: bool) {
+    g.save_req = true
+    g.save_req_autosave = autosave
+}
+
+/// Quickplay/career/co-op result flows: an automatic save.
+pub fn request_autosave(mut g: gh3.Game) {
+    g.save_req = true
+    g.save_req_autosave = true
+}
+
+/// DATA LOAD GAME: read and restore the host save on the next gh_tick.
+pub fn request_load(mut g: gh3.Game) {
+    g.load_req = true
+}
+
+/// True while the modal dialog owns input (any phase or the ERROR options).
+pub fn busy(g: gh3.Game) -> bool { g.save_ui.active }
+
+/// Per-frame state machine and dialog VM update, called at the top of
+/// gh_tick. Returns true when the dialog consumes this frame's input.
+pub fn ui_tick(mut g: gh3.Game, blob: [u8], art: [u8], song_ms: i32, dt_ms: f32, press: u32) -> bool {
+    let was_active = g.save_ui.active
+    if !g.save_ui.active {
+        if g.load_req {
+            g.load_req = false
+            dialog_begin(mut g.save_ui, KIND_LOAD, false, blob, art)
+        } else if g.save_req {
+            let autosave = g.save_req_autosave
+            g.save_req = false
+            g.save_req_autosave = true
+            dialog_begin(mut g.save_ui, KIND_SAVE, autosave, blob, art)
+        }
+    }
+    if g.save_ui.active {
+        dialog_tick(mut g.save_ui, blob, art, dt_ms, press)
+    }
+    let _ = song_ms
+    was_active || g.save_ui.active
+}
+
+/// Draw the modal dialog over whatever the phase drew.
+pub fn draw(mut fb: [u32], d: Dialog, blob: [u8], art: [u8]) -> gh3.menuscript.Drawn {
+    let none = gh3.menuscript.Drawn { sprites: 0u32, texts: 0u32, unseen: 0u32, no_texture: 0u32, no_font: 0u32 }
+    if !d.active { return none }
+    gh3.draw.clear(mut fb, 0xff000000u32)
+    if d.screen != 0u32 && blob.len() != 0u64 {
+        return gh3.menuscript.draw(mut fb, d.vm, blob, art, false)
+    }
+    none
+}

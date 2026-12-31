@@ -1,0 +1,1669 @@
+namespace gh3.qb
+
+// The screen elements the scripts create, change and morph: the state and the
+// tweening of `Front::CScreenElement`. Nothing is drawn here. docs/SCRIPT.md
+// says what is left out.
+
+pub const KIND_CONTAINER: u32 = 0u32
+pub const KIND_SPRITE: u32 = 1u32
+pub const KIND_TEXT: u32 = 2u32
+pub const KIND_TEXTBLOCK: u32 = 3u32
+pub const KIND_WINDOW: u32 = 4u32
+pub const KIND_VMENU: u32 = 5u32
+pub const KIND_HMENU: u32 = 6u32
+pub const KIND_VSCROLLINGMENU: u32 = 7u32
+pub const KIND_HSCROLLINGMENU: u32 = 8u32
+pub const KIND_ELEMENT3D: u32 = 9u32
+pub const KIND_VIEWPORT: u32 = 10u32
+
+/// Obj::CStandardMorphTimer's `motion`, as RefreshFromStructure numbers it.
+pub const LINEAR: u32 = 0u32
+pub const SMOOTH: u32 = 1u32
+pub const EASE_IN: u32 = 2u32
+pub const EASE_OUT: u32 = 3u32
+
+const MAX_ELEMENTS: u32 = 512u32
+const MAX_TAGS: u32 = 7u32
+/// Element tags live in a small shared pool, not a fixed array per element:
+/// 512 elements x 7 fields was 57 KB of every VM for the few elements that
+/// use SetTags. `next` links the tags of one element in insertion order.
+const TAG_POOL: u32 = 256u32
+const NO_PARENT: u32 = 0xffffffffu32
+const FIRST_GENERATED_ID: u32 = 0x80000001u32
+/// The factor SetRotate (0x139c18) stores angles with.
+const RADIANS: f32 = 0.0174533f32
+/// Red, green, blue and alpha, each 128 (CScreenElement::CScreenElement).
+const WHITE: u32 = 0x80808080u32
+
+/// What a morph interpolates.
+@repr(C) @derive(Copy)
+pub struct Props {
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub alpha: f32 = 1.0f32,
+    pub sx: f32 = 1.0f32,
+    pub sy: f32 = 1.0f32,
+    /// Radians.
+    pub rot: f32 = 0.0f32,
+    /// r in the low byte; 128 is full.
+    pub rgba: u32 = 0x80808080u32,
+}
+
+@repr(C) @derive(Copy)
+struct ElemTag {
+    field: Field = Field {},
+    next: u32 = 0u32,
+}
+
+@repr(C) @derive(Copy)
+struct Elem {
+    id: u32 = 0u32,
+    kind: u32 = 0u32,
+    parent: u32 = 0u32,
+    local_id: u32 = 0u32,
+    current: Props = Props {},
+    start: Props = Props {},
+    target: Props = Props {},
+    /// The scale `relative_scale` multiplies.
+    base_sx: f32 = 1.0f32,
+    base_sy: f32 = 1.0f32,
+    morphing: bool = false,
+    motion: u32 = 0u32,
+    start_ms: u32 = 0u32,
+    duration_ms: u32 = 0u32,
+    elapsed_ms: u32 = 0u32,
+    morphs: u32 = 0u32,
+    just_x: f32 = 0.0f32,
+    just_y: f32 = 0.0f32,
+    has_just: bool = false,
+    dims_x: f32 = 0.0f32,
+    dims_y: f32 = 0.0f32,
+    z_priority: f32 = 0.0f32,
+    /// Set by `z_priority`; without it a child is one above its parent.
+    z_set: bool = false,
+    hidden: bool = false,
+    flip_h: bool = false,
+    flip_v: bool = false,
+    shadow: bool = false,
+    shadow_x: f32 = 0.0f32,
+    shadow_y: f32 = 0.0f32,
+    shadow_rgba: u32 = 0x80000000u32,
+    /// CTextElement::CTextElement sets 1.
+    font_spacing: u32 = 1u32,
+    tag_count: u32 = 0u32,
+    /// Index + 1 of the first entry in Screen.tag_pool, 0 for none.
+    tag_head: u32 = 0u32,
+    /// A STRING value of the blob, or NONE.
+    text_kind: u32 = 0u32,
+    text_a: u32 = 0u32,
+    text_b: u32 = 0u32,
+    texture: u32 = 0u32,
+    font: u32 = 0u32,
+    /// The `event_handlers` array, in the blob or the pool.
+    handlers: Value = Value {},
+    internal_just_x: f32 = 0.0f32,
+    internal_just_y: f32 = 0.0f32,
+    exclusive_device: i32 = -1i32,
+    focusable: bool = true,
+    blend: u32 = 0u32,
+    spacing_between: f32 = 0.0f32,
+    /// CBaseMenu fields (padding_scale 0x260 defaults to 1, regular_space
+    /// 0x25c to 0, spacing_between 0x264 to 0).
+    padding_scale: f32 = 1.0f32,
+    regular_space: f32 = 0.0f32,
+    /// CScreenElement::SetChildLockState 0x139ee0 (SetScreenElementLock).
+    child_lock: bool = false,
+    /// CBaseMenu's selected child (0x244) and focused flag (0x248).
+    menu_child: u32 = 0u32,
+    menu_focused: bool = false,
+    /// Line spacing of a text block (store descriptions).
+    line_spacing: f32 = 1.0f32,
+    /// Text-block spacing of spaces and internal type scale (calibration screens).
+    space_spacing: u32 = 0u32,
+    internal_scale: f32 = 1.0f32,
+    /// SetScreenElementProps block_events / unblock_events.
+    events_blocked: bool = false,
+    /// dims were set by a script (do not auto-size a vmenu in layout_menu).
+    dims_set: bool = false,
+    /// The script's z3d depth hint (store price tags; docs/STORE3D.md).
+    has_z3d: bool = false,
+    z3d: f32 = 1.0f32,
+}
+
+/// What hosts, drawing and tests see of an element.
+@repr(C) @derive(Copy)
+pub struct Element {
+    pub id: u32 = 0u32,
+    pub kind: u32 = 0u32,
+    pub parent: u32 = 0u32,
+    pub local_id: u32 = 0u32,
+    /// Where the element is now.
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub alpha: f32 = 0.0f32,
+    pub scale_x: f32 = 0.0f32,
+    pub scale_y: f32 = 0.0f32,
+    /// Degrees.
+    pub rot_angle: f32 = 0.0f32,
+    pub rgba: u32 = 0u32,
+    /// Where the last morph or property set takes it.
+    pub target_x: f32 = 0.0f32,
+    pub target_y: f32 = 0.0f32,
+    pub target_rot_angle: f32 = 0.0f32,
+    /// Seconds of the last morph.
+    pub time: f32 = 0.0f32,
+    pub morphs: u32 = 0u32,
+    pub morphing: bool = false,
+    pub motion: u32 = 0u32,
+    pub hidden: bool = false,
+    pub just_x: f32 = 0.0f32,
+    pub just_y: f32 = 0.0f32,
+    pub dims_x: f32 = 0.0f32,
+    pub dims_y: f32 = 0.0f32,
+    pub z_priority: f32 = 0.0f32,
+    pub flip_h: bool = false,
+    pub flip_v: bool = false,
+    pub shadow: bool = false,
+    pub shadow_x: f32 = 0.0f32,
+    pub shadow_y: f32 = 0.0f32,
+    pub shadow_rgba: u32 = 0u32,
+    pub font_spacing: u32 = 0u32,
+    pub text_kind: u32 = 0u32,
+    /// Where the text is in the blob's strings, and its length in bytes.
+    pub text_len: u32 = 0u32,
+    pub text: u32 = 0u32,
+    pub texture: u32 = 0u32,
+    pub font: u32 = 0u32,
+    pub child_lock: bool = false,
+    pub internal_just_x: f32 = 0.0f32,
+    pub internal_just_y: f32 = 0.0f32,
+    pub line_spacing: f32 = 1.0f32,
+    pub space_spacing: u32 = 0u32,
+    pub has_z3d: bool = false,
+    pub z3d: f32 = 0.0f32,
+    /// Internal type scale of a text block (credits, calibration).
+    pub internal_scale: f32 = 1.0f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Screen {
+    count: u32 = 0u32,
+    next_id: u32 = 0u32,
+    elements: [Elem; 512] = [Elem {}; 512],
+    tag_pool: [ElemTag; 256] = [ElemTag {}; 256],
+    tag_used: u32 = 0u32,
+    /// Index + 1 of the first free pool entry, 0 when none was freed.
+    tag_free: u32 = 0u32,
+    /// Runtime text for text elements: TEXT_SLOT bytes per element slot.
+    text_store: [u8; 32768] = [0u8; 32768],
+    /// A text block made from an array of strings (`text = [ 'a' 'b' ]`):
+    /// one at a time, joined with newlines. Keeps the 64-byte per-element
+    /// slots small; only the delete-band warning uses this.
+    block_text: [u8; 256] = [0u8; 256],
+}
+
+/// Runtime text lives in `Screen.text_store` at TEXT_SLOT bytes per element.
+pub const TEXT_SLOT: u32 = 64u32
+pub const TEXT_STORE_SIZE: u32 = 32768u32
+/// Text in Screen.block_text (a text block's array of lines).
+pub const TEXT_BLOCK: u32 = 12u32
+/// A run-time string too long for the 64-byte element slot: text_a is the
+/// RSTRING slot in Vm.rstr_buf.
+pub const TEXT_REF: u32 = 13u32
+
+/// Text formatted by FormatText or by a gameplay command is in the slot.
+pub const TEXT_RUNTIME: u32 = 11u32
+
+// --- curves -------------------------------------------------------------
+
+/// Obj::CStandardMorphTimer::calculate_percent_from_elapsed_time 0x1e2920
+pub fn morph_percent(motion: u32, elapsed_ms: u32, duration_ms: u32) -> f32 {
+    let p = if duration_ms < elapsed_ms || duration_ms == 0u32 { 1.0f32 }
+        else { elapsed_ms.to_f32() / duration_ms.to_f32() }
+    if motion == SMOOTH { p * (p * -2.0) * (p - 1.5) }
+    else if motion == EASE_IN { p * p }
+    else if motion == EASE_OUT { p + p - p * p }
+    else { p }
+}
+
+fn mix(a: f32, b: f32, p: f32) -> f32 { a + (b - a) * p }
+
+fn mix_rgba(a: u32, b: u32, p: f32) -> u32 {
+    let out = 0u32
+    for i in 0u32..4u32 {
+        let x = ((a >> (i * 8u32)) & 255u32).to_f32()
+        let y = ((b >> (i * 8u32)) & 255u32).to_f32()
+        let c = mix(x, y, p).to_i32()
+        out |= (c.cast_unsigned() & 255u32) << (i * 8u32)
+    }
+    out
+}
+
+// --- elements -----------------------------------------------------------
+
+fn element_index(vm: Vm, id: u32) -> u32 {
+    for i in 0u32..vm.screen.count {
+        if vm.screen.elements[i.to_u64()].id == id { return i }
+    }
+    vm.screen.count
+}
+
+pub fn element_exists(vm: Vm, id: u32) -> bool { element_index(vm, id) != vm.screen.count }
+
+/// The disc's co-op outfit style and guitar finish submenus create their rows
+/// with `hide` and never unhide them (only the single-player branch leaves
+/// them visible). Show the hidden focusable children of `parent` when none are
+/// visible so those co-op submenus are usable; returns true if any changed.
+pub fn show_hidden_menu_children(mut vm: Vm, parent: u32) -> bool {
+    let changed = false
+    for i in 0u32..vm.screen.count {
+        let e = vm.screen.elements[i.to_u64()]
+        if e.parent == parent && e.focusable && e.hidden {
+            vm.screen.elements[i.to_u64()].hidden = false
+            changed = true
+        }
+    }
+    changed
+}
+
+/// For hosts/tests: change an element's focusable flag (the controller
+/// settings Calibrate Whammy row is created not focusable without a guitar
+/// controller; the port's keyboard/pad whammy fallback makes it focusable).
+pub fn set_focusable(mut vm: Vm, id: u32, on: bool) {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return }
+    vm.screen.elements[i.to_u64()].focusable = on
+}
+
+/// Whether a menu element currently holds focus (CBaseMenu+0x248).
+pub fn menu_is_focused(vm: Vm, id: u32) -> bool {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return false }
+    vm.screen.elements[i.to_u64()].menu_focused
+}
+
+/// Whether SetEventHandlers stored an event array on the element.
+pub fn has_handlers(vm: Vm, id: u32) -> bool {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return false }
+    vm.screen.elements[i.to_u64()].handlers.kind == ARRAY
+}
+
+/// Whether the element can take focus: focusable and not hidden.
+pub fn focusable(vm: Vm, id: u32) -> bool {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return false }
+    let e = vm.screen.elements[i.to_u64()]
+    e.focusable && !e.hidden
+}
+
+fn put_element(mut vm: Vm, id: u32, kind: u32, parent: u32) -> u32 {
+    let i = element_index(vm, id)
+    if i == vm.screen.count {
+        if i == MAX_ELEMENTS {
+            fail_with(mut vm, ERR_FULL, id)
+            return i
+        }
+        vm.screen.count += 1u32
+    } else {
+        free_tag_list(mut vm, vm.screen.elements[i.to_u64()].tag_head)
+    }
+    vm.screen.elements[i.to_u64()] = Elem { id: id, kind: kind, parent: parent }
+    i
+}
+
+/// For hosts and tests: an element with the constructor's properties.
+pub fn add_element(mut vm: Vm, id: u32) { let _ = put_element(mut vm, id, KIND_CONTAINER, 0u32) }
+
+/// For hosts and tests: an element under another.
+pub fn add_child(mut vm: Vm, id: u32, parent: u32) { let _ = put_element(mut vm, id, KIND_CONTAINER, parent) }
+
+/// The bytes of an element's text in the blob's strings.
+pub fn text_of(vm: Vm, blob: [u8], e: Element) -> [u8] {
+    if e.text_kind == TEXT_RUNTIME {
+        let at = e.text.to_u64()
+        let end = at + e.text_len.to_u64()
+        if end > TEXT_STORE_SIZE.to_u64() { return blob[0u64..0u64] }
+        return vm.screen.text_store[at..end]
+    }
+    if e.text_kind == TEXT_BLOCK {
+        let end = if e.text_len > 256u32 { 256u64 } else { e.text_len.to_u64() }
+        return vm.screen.block_text[0..end]
+    }
+    if e.text_kind == TEXT_REF {
+        let at = e.text.to_u64() * RSTRING_SLOT.to_u64()
+        let end = at + e.text_len.to_u64()
+        if end > vm.rstr_buf.len() { return blob[0u64..0u64] }
+        return vm.rstr_buf[at..end]
+    }
+    let at = vm.layout.strings + e.text.to_u64()
+    let t = blob[at..at + e.text_len.to_u64()]
+    // The newspaper's "notes hit" strings start with a `\uN` code the port
+    // does not implement; hide it (a guess: it only formats the text).
+    if t.len() >= 3u64 && t[0u64] == '\\' && t[1u64] == 'u' { return t[3u64..t.len()] }
+    t
+}
+
+/// Rewrite the difficulty screen's "<n> OF <m> SONGS" labels, in creation
+/// order (easy to expert). get_diff_completion_text reads each difficulty's
+/// tags with progression_pop_current, which the port does not run, so the
+/// script counts the current difficulty four times.
+pub fn set_completion_counts(mut vm: Vm, blob: [u8], counts: [u32; 4]) {
+    let next = 0u32
+    for i in 0u32..vm.screen.count {
+        let e = element(vm, vm.screen.elements[i.to_u64()].id)
+        let label: [u8; 16] = [0u8; 16]
+        let n = 0u64
+        let of = 0u64
+        {
+            let t = text_of(vm, blob, e)
+            n = t.len()
+            if n < 11u64 || n > 14u64 { continue }
+            for k in 0u64..n { label[k] = t[k] }
+        }
+        for k in 1u64..3u64 {
+            if label[k] == ' ' && label[k + 1u64] == 'O' && label[k + 2u64] == 'F' { of = k }
+        }
+        if of == 0u64 || label[n - 1u64] != 'S' || label[n - 6u64] != ' ' || next > 3u32 { continue }
+        let count = counts[next.to_u64()]
+        next += 1u32
+        let slot = i * TEXT_SLOT
+        let len = 0u32
+        if count > 9u32 {
+            vm.screen.text_store[slot.to_u64()] = '0' + ((count / 10u32) % 10u32).to_u8()
+            len = 1u32
+        }
+        vm.screen.text_store[(slot + len).to_u64()] = '0' + (count % 10u32).to_u8()
+        len += 1u32
+        for k in of..n {
+            vm.screen.text_store[(slot + len).to_u64()] = label[k]
+            len += 1u32
+        }
+        let elem = vm.screen.elements[i.to_u64()]
+        elem.text_kind = TEXT_RUNTIME
+        elem.text_a = slot
+        elem.text_b = len
+        vm.screen.elements[i.to_u64()] = elem
+    }
+}
+
+/// The element, or one with id 0.
+pub fn element(vm: Vm, id: u32) -> Element {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return Element {} }
+    let e = vm.screen.elements[i.to_u64()]
+    Element {
+        id: e.id, kind: e.kind, parent: e.parent, local_id: e.local_id,
+        x: e.current.x, y: e.current.y, alpha: e.current.alpha,
+        scale_x: e.current.sx, scale_y: e.current.sy,
+        rot_angle: e.current.rot / RADIANS, rgba: e.current.rgba,
+        target_x: e.target.x, target_y: e.target.y, target_rot_angle: e.target.rot / RADIANS,
+        time: e.duration_ms.to_f32() * 0.001, morphs: e.morphs, morphing: e.morphing, motion: e.motion,
+        hidden: e.hidden, just_x: e.just_x, just_y: e.just_y, dims_x: e.dims_x, dims_y: e.dims_y,
+        z_priority: e.z_priority, flip_h: e.flip_h, flip_v: e.flip_v, shadow: e.shadow,
+        shadow_x: e.shadow_x, shadow_y: e.shadow_y, shadow_rgba: e.shadow_rgba, font_spacing: e.font_spacing,
+        text_kind: e.text_kind, text_len: e.text_b, text: e.text_a, texture: e.texture, font: e.font,
+        child_lock: e.child_lock, internal_just_x: e.internal_just_x, internal_just_y: e.internal_just_y,
+        line_spacing: e.line_spacing, space_spacing: e.space_spacing,
+        has_z3d: e.has_z3d, z3d: e.z3d, internal_scale: e.internal_scale,
+    }
+}
+
+pub fn element_count(vm: Vm) -> u32 { vm.screen.count }
+
+/// Elements in the order they were made.
+pub fn element_at(vm: Vm, i: u32) -> Element { element(vm, vm.screen.elements[i.to_u64()].id) }
+
+fn alloc_tag(mut vm: Vm) -> u32 {
+    if vm.screen.tag_free != 0u32 {
+        let idx = vm.screen.tag_free - 1u32
+        vm.screen.tag_free = vm.screen.tag_pool[idx.to_u64()].next
+        return idx + 1u32
+    }
+    if vm.screen.tag_used == TAG_POOL { return 0u32 }
+    let idx = vm.screen.tag_used
+    vm.screen.tag_used += 1u32
+    idx + 1u32
+}
+
+fn free_tag_list(mut vm: Vm, head: u32) {
+    let cur = head
+    while cur != 0u32 {
+        let idx = (cur - 1u32).to_u64()
+        let next = vm.screen.tag_pool[idx].next
+        vm.screen.tag_pool[idx] = ElemTag { next: vm.screen.tag_free }
+        vm.screen.tag_free = cur
+        cur = next
+    }
+}
+
+fn find_tag(vm: Vm, head: u32, key: u32) -> u32 {
+    let cur = head
+    while cur != 0u32 {
+        let idx = (cur - 1u32).to_u64()
+        if vm.screen.tag_pool[idx].field.key == key { return cur }
+        cur = vm.screen.tag_pool[idx].next
+    }
+    0u32
+}
+
+/// Set or replace a tag on an element. False only when the element already
+/// has MAX_TAGS other tags (the SetTags limit) or the pool is full.
+fn write_tag(mut vm: Vm, index: u32, key: u32, value: Value) -> bool {
+    let at = index.to_u64()
+    let found = find_tag(vm, vm.screen.elements[at].tag_head, key)
+    if found != 0u32 {
+        vm.screen.tag_pool[(found - 1u32).to_u64()].field.value = value
+        return true
+    }
+    if vm.screen.elements[at].tag_count == MAX_TAGS { return false }
+    let slot = alloc_tag(mut vm)
+    if slot == 0u32 { return false }
+    let si = (slot - 1u32).to_u64()
+    vm.screen.tag_pool[si] = ElemTag { field: Field { key: key, value: value }, next: 0u32 }
+    let head = vm.screen.elements[at].tag_head
+    if head == 0u32 {
+        vm.screen.elements[at].tag_head = slot
+    } else {
+        let cur = head
+        while vm.screen.tag_pool[(cur - 1u32).to_u64()].next != 0u32 {
+            cur = vm.screen.tag_pool[(cur - 1u32).to_u64()].next
+        }
+        vm.screen.tag_pool[(cur - 1u32).to_u64()].next = slot
+    }
+    vm.screen.elements[at].tag_count += 1u32
+    true
+}
+
+/// Remove one tag, keeping the remaining list in order.
+fn remove_tag(mut vm: Vm, index: u32, key: u32) {
+    let at = index.to_u64()
+    let prev = 0u32
+    let cur = vm.screen.elements[at].tag_head
+    while cur != 0u32 {
+        let idx = (cur - 1u32).to_u64()
+        let next = vm.screen.tag_pool[idx].next
+        if vm.screen.tag_pool[idx].field.key == key {
+            if prev == 0u32 {
+                vm.screen.elements[at].tag_head = next
+            } else {
+                vm.screen.tag_pool[(prev - 1u32).to_u64()].next = next
+            }
+            vm.screen.tag_pool[idx] = ElemTag { next: vm.screen.tag_free }
+            vm.screen.tag_free = cur
+            vm.screen.elements[at].tag_count -= 1u32
+            return
+        }
+        prev = cur
+        cur = next
+    }
+}
+
+/// Number of tags on an element.
+pub fn tag_count(vm: Vm, id: u32) -> u32 {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return 0u32 }
+    vm.screen.elements[i.to_u64()].tag_count
+}
+
+/// One of an element's tags in the order SetTags stored them.
+pub fn tag_at(vm: Vm, id: u32, k: u32) -> Field {
+    let i = element_index(vm, id)
+    if i == vm.screen.count || k >= vm.screen.elements[i.to_u64()].tag_count { return Field {} }
+    let cur = vm.screen.elements[i.to_u64()].tag_head
+    let n = 0u32
+    while cur != 0u32 {
+        let idx = (cur - 1u32).to_u64()
+        if n == k { return vm.screen.tag_pool[idx].field }
+        cur = vm.screen.tag_pool[idx].next
+        n += 1u32
+    }
+    Field {}
+}
+
+/// A tag `SetTags` gave the element, or NONE.
+pub fn tag(vm: Vm, id: u32, key: u32) -> Value {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return Value {} }
+    let cur = find_tag(vm, vm.screen.elements[i.to_u64()].tag_head, key)
+    if cur == 0u32 { return Value {} }
+    vm.screen.tag_pool[(cur - 1u32).to_u64()].field.value
+}
+
+/// Where an element ends up on the screen.
+@repr(C) @derive(Copy)
+pub struct Placed {
+    /// The point `just` names, and the upper left corner.
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub ul_x: f32 = 0.0f32,
+    pub ul_y: f32 = 0.0f32,
+    pub sx: f32 = 1.0f32,
+    pub sy: f32 = 1.0f32,
+    /// Radians.
+    pub rot: f32 = 0.0f32,
+    pub alpha: f32 = 1.0f32,
+    pub hidden: bool = false,
+}
+
+/// CScreenElement::calculate_summed_props 0x13be78 and compute_ul_pos
+/// 0x13c550: a child's position is scaled and turned by its parent and counted
+/// from the parent's upper left corner; scales multiply, angles add, alpha
+/// multiplies. Colour is not inherited. IsHidden 0x13d000 looks at every
+/// ancestor.
+pub fn placed(vm: Vm, id: u32) -> Placed { place(vm, id, 0u32) }
+
+fn place(vm: Vm, id: u32, depth: u32) -> Placed {
+    let i = element_index(vm, id)
+    if i == vm.screen.count || depth > 8u32 { return Placed {} }
+    let e = vm.screen.elements[i.to_u64()]
+    let out = Placed {
+        x: e.current.x, y: e.current.y, sx: e.current.sx, sy: e.current.sy, rot: e.current.rot,
+        alpha: e.current.alpha, hidden: e.hidden,
+    }
+    if e.parent != 0u32 && element_index(vm, e.parent) != vm.screen.count {
+        let p = place(vm, e.parent, depth + 1u32)
+        let (ox, oy) = turned(e.current.x * p.sx, e.current.y * p.sy, p.rot)
+        out.x = p.ul_x + ox
+        out.y = p.ul_y + oy
+        out.sx = e.current.sx * p.sx
+        out.sy = e.current.sy * p.sy
+        out.rot = e.current.rot + p.rot
+        out.alpha = e.current.alpha * p.alpha
+        out.hidden = e.hidden || p.hidden
+    }
+    let (ux, uy) = turned((e.just_x + 1.0) * 0.5 * e.dims_x * out.sx, (e.just_y + 1.0) * 0.5 * e.dims_y * out.sy,
+        out.rot)
+    out.ul_x = out.x - ux
+    out.ul_y = out.y - uy
+    out
+}
+
+/// CScreenElement::ConcatProps::RotatePoint 0x139510
+fn turned(x: f32, y: f32, angle: f32) -> (f32, f32) {
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    (x * c - y * s, x * s + y * c)
+}
+
+/// The size GetScreenElementDims gives: dims times the element's own scale,
+/// cut to whole numbers. A sprite without a known texture has its given dims.
+fn scaled_dims(vm: Vm, i: u32) -> (i32, i32) {
+    let e = vm.screen.elements[i.to_u64()]
+    ((e.dims_x * e.current.sx).to_i32(), (e.dims_y * e.current.sy).to_i32())
+}
+
+/// Obj::CObject::SetTagsFromScript 0x1cf0d0, for numbers, names and pairs.
+fn set_tags(mut vm: Vm, index: u32, base: u32) {
+    let at = index.to_u64()
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        let key0 = f.key
+        let v = f.value
+        // A bare flag (`settags waiting_to_die`) is a tag of that name.
+        let key = if key0 == 0u32 && v.kind == NAME { v.a } else { key0 }
+        if key0 == 0u32 && v.kind == NAME { v = int(1i32) }
+        // Store tags keep any component the original CObject keeps: the store
+        // stores its item arrays (guitar_array, character_array) in element
+        // tags and reads them back with gettags.
+        if key == 0u32 || (v.kind != INT && v.kind != FLOAT && v.kind != NAME && v.kind != PAIR &&
+            v.kind != ARRAY && v.kind != STRUCT && v.kind != STRING && v.kind != WSTRING &&
+            v.kind != GLOBALREF) {
+            fail_with(mut vm, ERR_TYPE, key)
+            return
+        }
+        if !write_tag(mut vm, index, key, v) {
+            fail_with(mut vm, ERR_FULL, key)
+            return
+        }
+    }
+}
+
+/// CScreenElementManager::DestroyElement: with `preserve_parent` only the
+/// descendants go. Without `recurse` the children stay, with no parent.
+fn destroy_element(mut vm: Vm, id: u32, recurse: bool, preserve: bool) {
+    let again = true
+    while again {
+        again = false
+        for i in 0u32..vm.screen.count {
+            if vm.screen.elements[i.to_u64()].parent != id { continue }
+            if recurse {
+                let child = vm.screen.elements[i.to_u64()].id
+                destroy_element(mut vm, child, true, false)
+                again = true
+                break
+            }
+            vm.screen.elements[i.to_u64()].parent = 0u32
+        }
+    }
+    if preserve { return }
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return }
+    free_tag_list(mut vm, vm.screen.elements[i.to_u64()].tag_head)
+    vm.screen.count -= 1u32
+    for k in i..vm.screen.count {
+        let next = vm.screen.elements[(k + 1u32).to_u64()]
+        vm.screen.elements[k.to_u64()] = next
+    }
+}
+
+// --- the setters --------------------------------------------------------
+
+// CScreenElement::SetPos 0x1395d8, SetScale 0x139ae8, SetRotate 0x139c18,
+// SetAlpha 0x139ce8, SetRGBA 0x139d50: a changed target takes the value of now
+// as its start; `now` moves the element there at once.
+
+fn set_pos(mut e: Elem, x: f32, y: f32, now: bool) {
+    if e.target.x != x || e.target.y != y {
+        e.start.x = e.current.x
+        e.start.y = e.current.y
+        e.target.x = x
+        e.target.y = y
+        e.morphing = true
+    }
+    if now {
+        e.current.x = x
+        e.current.y = y
+        e.start.x = x
+        e.start.y = y
+    }
+}
+
+fn set_scale(mut e: Elem, x: f32, y: f32, relative: bool, now: bool) {
+    let sx = x
+    let sy = y
+    if relative {
+        sx *= e.base_sx
+        sy *= e.base_sy
+    }
+    if e.target.sx != x || e.target.sy != y || relative {
+        e.start.sx = e.current.sx
+        e.start.sy = e.current.sy
+        if !relative {
+            e.base_sx = x
+            e.base_sy = y
+        }
+        e.target.sx = sx
+        e.target.sy = sy
+        e.morphing = true
+    }
+    if now {
+        e.current.sx = sx
+        e.current.sy = sy
+        e.start.sx = sx
+        e.start.sy = sy
+    }
+}
+
+fn set_rot(mut e: Elem, degrees: f32, relative: bool, now: bool) {
+    let d = degrees
+    if relative { d += e.target.rot / RADIANS }
+    let r = d * RADIANS
+    if e.target.rot != r {
+        e.start.rot = e.current.rot
+        e.target.rot = r
+        e.morphing = true
+    }
+    if now {
+        e.current.rot = r
+        e.start.rot = r
+    }
+}
+
+fn set_alpha(mut e: Elem, a: f32, now: bool) {
+    if e.target.alpha != a {
+        e.start.alpha = e.current.alpha
+        e.target.alpha = a
+        e.morphing = true
+    }
+    if now {
+        e.current.alpha = a
+        e.start.alpha = a
+    }
+}
+
+fn set_rgba(mut e: Elem, c: u32, now: bool) {
+    if e.target.rgba != c {
+        e.start.rgba = e.current.rgba
+        e.target.rgba = c
+        e.morphing = true
+    }
+    if now {
+        e.current.rgba = c
+        e.start.rgba = c
+    }
+}
+
+// --- arguments ----------------------------------------------------------
+
+/// `[r g b a]`, each halved (CScreenElement::resolve_rgba 0x13cb18).
+fn rgba_value(mut vm: Vm, blob: [u8], v: Value, key: u32) -> u32 {
+    if v.kind != ARRAY || v.b < 3u32 {
+        fail_with(mut vm, ERR_TYPE, key)
+        return WHITE
+    }
+    let out = 0u32
+    for i in 0u32..4u32 {
+        if i >= v.b { break }
+        let c = item(vm, blob, v.a + i).value
+        if c.kind != INT {
+            fail_with(mut vm, ERR_TYPE, key)
+            return WHITE
+        }
+        out |= ((c.a & 255u32) >> 1u32) << (i * 8u32)
+    }
+    out
+}
+
+/// `just`: an array of two floats or of `left top right bottom center`
+/// (CScreenElement::resolve_just 0x13c948).
+fn resolve_just(mut vm: Vm, blob: [u8], v: Value, key: u32) -> (f32, f32) {
+    // CScreenElement::resolve_just 0x13c948 returns false (the property is
+    // left unchanged) for anything else, e.g. character select's `just = 0`.
+    if v.kind != ARRAY || v.b != 2u32 { return (0.0f32, 0.0f32) }
+    let out = [0.0f32, 0.0f32]
+    for i in 0u32..2u32 {
+        let c = item(vm, blob, v.a + i).value
+        let n = 0.0f32
+        if is_number(c) {
+            n = number(c)
+        } else if c.kind == NAME && (c.a == K_LEFT || c.a == K_TOP) {
+            n = -1.0
+        } else if c.kind == NAME && (c.a == K_RIGHT || c.a == K_BOTTOM) {
+            n = 1.0
+        }
+        out[i.to_u64()] = n
+    }
+    let _ = key
+    (out[0u64], out[1u64])
+}
+
+fn set_just(mut vm: Vm, blob: [u8], mut e: Elem, v: Value) {
+    let (x, y) = resolve_just(mut vm, blob, v, K_JUST)
+    e.just_x = x
+    e.just_y = y
+    e.has_just = true
+}
+
+/// CScreenElement::resolve_pos 0x13c6e0: a pair, a vector, or a struct whose
+/// anonymous or `pos` field is a pair, optionally with a `relative` flag. Its
+/// proportional/absolute forms are not ported.
+fn pos_value(mut vm: Vm, blob: [u8], e: Elem, v: Value) -> (f32, f32) {
+    if v.kind == PAIR { return (pair_x(v), pair_y(v)) }
+    if v.kind == VECTOR {
+        return (number(item(vm, blob, v.a).value), number(item(vm, blob, v.a + 1u32).value))
+    }
+    if v.kind == STRUCT {
+        let rel = has_item(vm, blob, v, K_RELATIVE)
+        // `{ <pair> relative }`: an unnamed pair field (key 0).
+        for i in 0u32..v.b {
+            let f = item(vm, blob, v.a + i)
+            if f.key == 0u32 && f.value.kind == PAIR {
+                let (x, y) = (pair_x(f.value), pair_y(f.value))
+                if rel { return (e.target.x + x, e.target.y + y) }
+                return (x, y)
+            }
+        }
+        let (found, p) = field_of(vm, blob, v, K_POS)
+        if found && p.kind == PAIR {
+            if rel { return (e.target.x + pair_x(p), e.target.y + pair_y(p)) }
+            return (pair_x(p), pair_y(p))
+        }
+    }
+    fail_with(mut vm, ERR_UNSUPPORTED, K_POS)
+    (e.target.x, e.target.y)
+}
+
+fn number_arg(mut vm: Vm, f: Field) -> f32 {
+    if !is_number(f.value) {
+        fail_with(mut vm, ERR_TYPE, f.key)
+        return 0.0f32
+    }
+    number(f.value)
+}
+
+/// The argument of this name since `base`, or `arg_count`.
+fn arg_since(vm: Vm, base: u32, key: u32) -> u32 {
+    for i in base..vm.arg_count {
+        if vm.args[i.to_u64()].key == key { return i }
+    }
+    vm.arg_count
+}
+
+fn flag_since(vm: Vm, base: u32, key: u32) -> bool {
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key == 0u32 && f.value.kind == NAME && f.value.a == key { return true }
+    }
+    false
+}
+
+
+/// Front::CTextElement::SetFont 0x13d730 maps the Xenon button font names to
+/// buttonsps2. A font that is not loaded falls back to the `missing_font`
+/// script global (guitar.qb.q:206: `missing_font = text_a4`) and, if that is
+/// not defined, to the literal `text_a4` checksum at 0x13d7b8. The disc only
+/// has text_a4/fontgrid_title_gh3/num_a7/num_a9/buttonsps2, so names such as
+/// text_a5 and text_A11_Large draw in text_a4 here just as they do in the
+/// original when those fonts are not loaded. A missing font property (0)
+/// stays 0 (no font).
+fn normalize_font(key: u32) -> u32 {
+    if key == 0u32 { return 0u32 }
+    let ps2 = if key == qbkey("buttonsxenon") || key == 0x0a77f6aeu32 { qbkey("buttonsps2") } else { key }
+    if ps2 == qbkey("num_a7") || ps2 == qbkey("num_a9") || ps2 == qbkey("text_a4") ||
+        ps2 == qbkey("fontgrid_title_gh3") || ps2 == qbkey("buttonsps2") { return ps2 }
+    qbkey("text_a4")
+}
+
+fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10u32 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10u32 }
+    else { 32u32 }
+}
+
+/// Width and height of one line in the fonts art.bin has, matching the glyph
+/// metrics hud_script.blood draws with. Unknown fonts measure as zero (font
+/// names are already mapped to text_a4 by normalize_font unless none was set).
+fn known_font(font: u32) -> bool {
+    font == qbkey("num_a7") || font == qbkey("num_a9") || font == qbkey("text_a4") ||
+        font == qbkey("fontgrid_title_gh3") || font == qbkey("buttonsps2")
+}
+
+fn font_height(font: u32) -> f32 {
+    if font == qbkey("num_a7") { gh3.art.FONT_NUM_A7_HEIGHT.to_f32() }
+    else if font == qbkey("num_a9") { gh3.art.FONT_NUM_A9_HEIGHT.to_f32() }
+    else if font == qbkey("fontgrid_title_gh3") { gh3.art.FONT_FONTGRID_TITLE_GH3_HEIGHT.to_f32() }
+    else if font == qbkey("buttonsps2") { gh3.art.FONT_BUTTONSPS2_HEIGHT.to_f32() }
+    else { gh3.art.FONT_TEXT_A4_HEIGHT.to_f32() }
+}
+
+/// Advance of one character (or one `\bN` button, with `len` = 1 or 3).
+fn char_width(font: u32, t: [u8], i: u64) -> (f32, u64) {
+    let c = t[i].to_u64()
+    let is_a4 = font == qbkey("text_a4")
+    let is_title = font == qbkey("fontgrid_title_gh3")
+    let is_buttons = font == qbkey("buttonsps2")
+    if is_buttons && t[i] == '\\' && i + 2u64 < t.len() && t[i + 1u64] == 'b' {
+        let b = hex_value(t[i + 2u64])
+        if b < 32u32 {
+            let k = gh3.art.FONT_BUTTONSPS2_BUTTONS[b.to_u64()].to_u64()
+            return (gh3.art.FONT_BUTTONSPS2_W[k].to_f32(), 3u64)
+        }
+    }
+    if t[i] == ' ' && is_a4 { return (gh3.art.FONT_TEXT_A4_SPACE.to_f32(), 1u64) }
+    if t[i] == ' ' && is_title { return (gh3.art.FONT_FONTGRID_TITLE_GH3_SPACE.to_f32(), 1u64) }
+    if t[i] == ' ' && is_buttons { return (gh3.art.FONT_BUTTONSPS2_SPACE.to_f32(), 1u64) }
+    if font == qbkey("num_a7") {
+        let k = gh3.art.FONT_NUM_A7_CHARS[c].to_u64()
+        return (gh3.art.FONT_NUM_A7_W[k].to_f32(), 1u64)
+    }
+    if font == qbkey("num_a9") {
+        let k = gh3.art.FONT_NUM_A9_CHARS[c].to_u64()
+        return (gh3.art.FONT_NUM_A9_W[k].to_f32(), 1u64)
+    }
+    if is_title {
+        let k = gh3.art.FONT_FONTGRID_TITLE_GH3_CHARS[c].to_u64()
+        return (gh3.art.FONT_FONTGRID_TITLE_GH3_W[k].to_f32(), 1u64)
+    }
+    if is_buttons {
+        let k = gh3.art.FONT_BUTTONSPS2_CHARS[c].to_u64()
+        return (gh3.art.FONT_BUTTONSPS2_W[k].to_f32(), 1u64)
+    }
+    let k = gh3.art.FONT_TEXT_A4_CHARS[c].to_u64()
+    (gh3.art.FONT_TEXT_A4_W[k].to_f32(), 1u64)
+}
+
+fn measure_range(font: u32, t: [u8], from: u64, to: u64, spacing: u32) -> f32 {
+    if !known_font(font) { return 0.0f32 }
+    let w = 0.0f32
+    let units = 0u32
+    let i = from
+    while i < to {
+        if t[i] == '^' { i += 1u64; continue }
+        let (cw, step) = char_width(font, t, i)
+        w += cw
+        units += 1u32
+        if units > 1u32 { w += spacing.to_f32() }
+        i += step
+    }
+    w
+}
+
+fn measure_text(font: u32, t: [u8], spacing: u32) -> (f32, f32) {
+    if !known_font(font) { return (0.0f32, 0.0f32) }
+    (measure_range(font, t, 0u64, t.len(), spacing), font_height(font))
+}
+
+fn is_newline(t: [u8], i: u64) -> bool {
+    if t[i] == '\n' { return true }
+    t[i] == '\\' && i + 1u64 < t.len() && t[i + 1u64] == 'n'
+}
+
+/// Number of wrapped lines of a text block (used for its height).
+fn block_lines(font: u32, t: [u8], width: f32, spacing: u32, internal_scale: f32) -> u32 {
+    if !known_font(font) || t.len() == 0u64 { return 0u32 }
+    let scale = if internal_scale > 0.0f32 { internal_scale } else { 1.0f32 }
+    let limit = if width <= 1.0f32 { 100000.0f32 } else { width / scale }
+    let lines = 1u32
+    let start = 0u64
+    let i = 0u64
+    while i < t.len() {
+        if is_newline(t, i) {
+            lines += 1u32
+            i += if t[i] == '\\' { 2u64 } else { 1u64 }
+            start = i
+            continue
+        }
+        // Find the next word end; if the line would exceed the width and has
+        // a space to break at, wrap there.
+        let j = i
+        while j < t.len() && !is_newline(t, j) && t[j] != ' ' { j += 1u64 }
+        if j > start && measure_range(font, t, start, j, spacing) > limit {
+            if i > start {
+                lines += 1u32
+                start = i
+            }
+        }
+        while j < t.len() && t[j] == ' ' { j += 1u64 }
+        i = j
+    }
+    lines
+}
+
+fn update_text_dims(mut e: Elem, vm: Vm, blob: [u8]) {
+    if e.kind != KIND_TEXT && e.kind != KIND_TEXTBLOCK { return }
+    if e.text_b == 0u32 { return }
+    if e.kind == KIND_TEXTBLOCK {
+        let n = 0u32
+        // CTextBlockElement::read_in_text_line 0x13ffe8 compares the line's
+        // font width x internal_scale with dims_x. The element's own scale
+        // is not part of it: it scales the box and its lines together.
+        let wlim = e.dims_x
+        if e.text_kind == TEXT_RUNTIME {
+            let at = e.text_a.to_u64()
+            let end = at + e.text_b.to_u64()
+            if end <= TEXT_STORE_SIZE.to_u64() {
+                n = block_lines(e.font, vm.screen.text_store[at..end], wlim, e.font_spacing, e.internal_scale)
+            }
+        } else if e.text_kind == TEXT_BLOCK {
+            let end = if e.text_b > 256u32 { 256u64 } else { e.text_b.to_u64() }
+            n = block_lines(e.font, vm.screen.block_text[0..end], wlim, e.font_spacing, e.internal_scale)
+        } else if e.text_kind == TEXT_REF {
+            let at = e.text_a.to_u64() * RSTRING_SLOT.to_u64()
+            let end = at + e.text_b.to_u64()
+            if end <= vm.rstr_buf.len() {
+                n = block_lines(e.font, vm.rstr_buf[at..end], wlim, e.font_spacing, e.internal_scale)
+            }
+        } else if e.text_kind == STRING || e.text_kind == WSTRING {
+            let at = vm.layout.strings + e.text_a.to_u64()
+            n = block_lines(e.font, blob[at..at + e.text_b.to_u64()], wlim, e.font_spacing, e.internal_scale)
+        }
+        let sc = if e.internal_scale > 0.0f32 { e.internal_scale } else { 1.0f32 }
+        if n > 0u32 { e.dims_y = n.to_f32() * font_height(e.font) * e.line_spacing * sc }
+        return
+    }
+    if e.text_kind == TEXT_RUNTIME {
+        let at = e.text_a.to_u64()
+        let end = at + e.text_b.to_u64()
+        if end > TEXT_STORE_SIZE.to_u64() { return }
+        let (w, h) = measure_text(e.font, vm.screen.text_store[at..end], e.font_spacing)
+        if w > 0.0 || h > 0.0 {
+            e.dims_x = w
+            e.dims_y = h
+        }
+    } else if e.text_kind == TEXT_REF {
+        let at = e.text_a.to_u64() * RSTRING_SLOT.to_u64()
+        let end = at + e.text_b.to_u64()
+        if end > vm.rstr_buf.len() { return }
+        let (w, h) = measure_text(e.font, vm.rstr_buf[at..end], e.font_spacing)
+        if w > 0.0 || h > 0.0 {
+            e.dims_x = w
+            e.dims_y = h
+        }
+    } else if e.text_kind == STRING || e.text_kind == WSTRING {
+        let at = vm.layout.strings + e.text_a.to_u64()
+        let (w, h) = measure_text(e.font, blob[at..at + e.text_b.to_u64()], e.font_spacing)
+        if w > 0.0 || h > 0.0 {
+            e.dims_x = w
+            e.dims_y = h
+        }
+    }
+}
+
+/// Apply one named property. False if the element has no such property here.
+fn property(mut vm: Vm, blob: [u8], mut e: Elem, base: u32, f: Field, now: bool) -> bool {
+    let k = f.key
+    let v = f.value
+    if k == K_POS {
+        // CScreenElementProps::SetFromCComponent only takes a pair or vector;
+        // a `{ pair relative }`/proportional/absolute struct is left to SetMorph.
+        if v.kind != PAIR && v.kind != VECTOR { return false }
+        let (x, y) = pos_value(mut vm, blob, e, v)
+        set_pos(mut e, x, y, now)
+    } else if k == K_ALPHA {
+        let a = number_arg(mut vm, f)
+        set_alpha(mut e, a, now)
+    } else if k == K_SCALE {
+        let relative = flag_since(vm, base, K_RELATIVE_SCALE)
+        if v.kind == PAIR {
+            set_scale(mut e, pair_x(v), pair_y(v), relative, now)
+        } else {
+            let s = number_arg(mut vm, f)
+            set_scale(mut e, s, s, relative, now)
+        }
+    } else if k == K_ROT_ANGLE {
+        let d = number_arg(mut vm, f)
+        set_rot(mut e, d, flag_since(vm, base, K_RELATIVE_ROT_ANGLE), now)
+    } else if k == K_RGBA {
+        let c = rgba_value(mut vm, blob, v, k)
+        set_rgba(mut e, c, now)
+    } else {
+        return false
+    }
+    true
+}
+
+// --- commands -----------------------------------------------------------
+
+/// CScreenElement::SetMorph 0x13b2c8. The start of the morph is where the
+/// element is now; what is not given keeps its target. `motion` stays from the
+/// morph before. Arguments it does not know are errors here, `just` excepted,
+/// which the original does not read.
+fn set_morph(mut vm: Vm, blob: [u8], index: u32, base: u32, strict: bool) {
+    let at = index.to_u64()
+    let e = vm.screen.elements[at]
+    e.start = e.current
+    let seconds = 0.0f32
+    let rel_pos = false
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        if f.key != 0u32 && f.value.kind == STRUCT && f.value.b == 0u32 { continue }
+        if f.key == K_POS {
+            let is_rel = f.value.kind == STRUCT && has_item(vm, blob, f.value, K_RELATIVE)
+            // create_song_ended_menu gives its title `pos = { <off> relative }`
+            // and then a plain `pos = (0, -10)` nudge in the same literal. The
+            // plain nudge is the base target SetProperties already read; the
+            // relative pos adds the offset to it and the later plain pos must
+            // not overwrite the placed title.
+            if is_rel { rel_pos = true }
+            if is_rel || !rel_pos || f.value.kind == STRUCT {
+                let (x, y) = pos_value(mut vm, blob, e, f.value)
+                set_pos(mut e, x, y, false)
+            }
+        } else if f.key == K_DIMS && f.value.kind == PAIR && strict && e.kind != KIND_TEXTBLOCK {
+            let dx = pair_x(f.value)
+            let dy = pair_y(f.value)
+            let (tw, th) = if e.kind == KIND_SPRITE { texture_size(vm, e.texture) } else { (0.0f32, 0.0f32) }
+            if tw > 0.0 && th > 0.0 {
+                set_scale(mut e, dx / tw, dy / th, false, false)
+            } else {
+                e.dims_x = dx
+                e.dims_y = dy
+            }
+        } else if f.key == K_TIME {
+            seconds = number_arg(mut vm, f)
+        } else if f.key == K_MOTION {
+            let m = f.value.a
+            if f.value.kind == NAME && m == K_LINEAR { e.motion = LINEAR }
+            else if f.value.kind == NAME && m == K_SMOOTH { e.motion = SMOOTH }
+            else if f.value.kind == NAME && m == K_EASE_IN { e.motion = EASE_IN }
+            else if f.value.kind == NAME && m == K_EASE_OUT { e.motion = EASE_OUT }
+        } else if f.key == 0u32 {
+            let known = f.value.kind == NAME && (f.value.a == K_RELATIVE_SCALE || f.value.a == K_RELATIVE_ROT_ANGLE)
+            if strict && !known { fail_with(mut vm, ERR_UNSUPPORTED, f.value.a) }
+        } else if !property(mut vm, blob, mut e, base, f, false) {
+            if strict && f.key != K_ID && f.key != K_JUST { fail_with(mut vm, ERR_UNSUPPORTED, f.key) }
+        }
+    }
+    e.duration_ms = if seconds > 0.0 { (seconds * 1000.0).to_u32() } else { 0u32 }
+    e.start_ms = vm.game_ms
+    e.elapsed_ms = 0u32
+    if e.duration_ms == 0u32 { e.current = e.target }
+    e.morphing = true
+    e.morphs += 1u32
+    vm.screen.elements[at] = e
+}
+
+/// Put a run-time string value in an element's text (64-byte slot, or a
+/// TEXT_REF to the RSTRING table for longer text).
+fn set_rstring_text(mut vm: Vm, mut e: Elem, index: u32, v: Value) {
+    if v.b > TEXT_SLOT {
+        e.text_kind = TEXT_REF
+        e.text_a = v.a
+        e.text_b = v.b
+    } else {
+        let slot = index * TEXT_SLOT
+        let n = if v.b > TEXT_SLOT { TEXT_SLOT } else { v.b }
+        for c in 0u32..n {
+            vm.screen.text_store[(slot + c).to_u64()] = vm.rstr_buf[((v.a * RSTRING_SLOT) + c).to_u64()]
+        }
+        e.text_kind = TEXT_RUNTIME
+        e.text_a = slot
+        e.text_b = n
+    }
+}
+
+/// Front::CScreenElement::SetProperties 0x13a288, with CSpriteElement's
+/// (0x140d40) and CTextElement's (0x13d3e0): everything moves at once. The
+/// original ignores what it does not read; here only the listed ones are.
+fn set_properties(mut vm: Vm, blob: [u8], index: u32, base: u32, creating: bool) {
+    let at = index.to_u64()
+    let e = vm.screen.elements[at]
+    let sized = false
+    let dx = 0.0f32
+    let dy = 0.0f32
+    let textured = false
+    let replace = flag_since(vm, base, K_REPLACE_HANDLERS)
+    // 0x13a564: a change that does not repeat a flip clears it, unless it
+    // says preserve_flip.
+    if !flag_since(vm, base, qbkey("preserve_flip")) {
+        e.flip_h = false
+        e.flip_v = false
+    }
+    for i in base..vm.arg_count {
+        let f = vm.args[i.to_u64()]
+        let k = f.key
+        let v = f.value
+        // An empty struct is what the menu scripts pass for an optional
+        // property they do not have (`dims = {}`, `scale = {}`, `blend = {}`).
+        // The original's Get*FromComponent returns false for it.
+        if k != 0u32 && v.kind == STRUCT && v.b == 0u32 { continue }
+        if k == 0u32 {
+            let flag = if v.kind == NAME { v.a } else { 0u32 }
+            if flag == K_HIDE { e.hidden = true }
+            else if flag == K_UNHIDE { e.hidden = false }
+            else if flag == K_FLIP_H && e.kind == KIND_SPRITE { e.flip_h = true }
+            else if flag == K_FLIP_V && e.kind == KIND_SPRITE { e.flip_v = true }
+            // displayText and the store text_params pass no_shadow even when
+            // a later `type` overrides the element to a container; the flag
+            // only means anything on a text element.
+            else if flag == K_SHADOW { if e.kind == KIND_TEXT || e.kind == KIND_TEXTBLOCK { e.shadow = true } }
+            else if flag == K_NO_SHADOW { if e.kind == KIND_TEXT || e.kind == KIND_TEXTBLOCK { e.shadow = false } }
+            // `noshadow` (one word) is what displayText passes; the original does not read it.
+            else if flag == K_NOSHADOW && e.kind == KIND_TEXT {}
+            else if flag == qbkey("no_zwrite") {}
+            else if flag == K_NOT_FOCUSABLE { e.focusable = false }
+            else if flag == K_FOCUSABLE { e.focusable = true }
+            // displayText says `noshadow`, which the original does not read,
+            // and `shadow_rgba [..]` without `=`: a flag and a bare array.
+            else if flag == K_SHADOW_RGBA && e.kind == KIND_TEXT {}
+            else if v.kind == ARRAY && e.kind == KIND_TEXT {}
+            else if flag == qbkey("allow_expansion") {}
+            else if flag == qbkey("block_events") { e.events_blocked = true }
+            else if flag == qbkey("unblock_events") { e.events_blocked = false }
+            else if flag == qbkey("preserve_flip") {}
+            else if flag != K_RELATIVE_SCALE && flag != K_RELATIVE_ROT_ANGLE && flag != K_REPLACE_HANDLERS &&
+                flag != K_DONT_ALLOW_WRAP && flag != K_ALLOW_WRAP && flag != K_ENABLE_PAD_HANDLING &&
+                flag != K_DISABLE_PAD_HANDLING { fail_with(mut vm, ERR_UNSUPPORTED, flag) }
+        } else if property(mut vm, blob, mut e, base, f, true) {
+        } else if k == K_JUST {
+            set_just(mut vm, blob, mut e, v)
+        } else if k == K_POS && v.kind == STRUCT {
+            // Resolved by SetMorph below, not by SetProperties.
+        } else if k == K_INTERNAL_JUST {
+            let (x, y) = resolve_just(mut vm, blob, v, k)
+            e.internal_just_x = x
+            e.internal_just_y = y
+        } else if k == K_EXCLUSIVE_DEVICE {
+            if is_number(v) { e.exclusive_device = number(v).to_i32() }
+            else if v.kind == NAME && v.a == qbkey("none") { e.exclusive_device = -1i32 }
+        } else if k == K_BLEND {
+            if v.kind == NAME { e.blend = v.a }
+        } else if k == K_SPACING_BETWEEN {
+            e.spacing_between = number_arg(mut vm, f)
+        } else if k == K_PADDING_SCALE {
+            e.padding_scale = number_arg(mut vm, f)
+        } else if k == K_REGULAR_SPACE_AMOUNT {
+            e.regular_space = number_arg(mut vm, f)
+        } else if k == K_EVENT_HANDLERS && v.kind == ARRAY {
+            set_event_handlers(mut vm, blob, index, v, replace)
+            e.handlers = vm.screen.elements[at].handlers
+        } else if k == K_DIMS && v.kind == PAIR {
+            sized = true
+            dx = pair_x(v)
+            dy = pair_y(v)
+            e.dims_set = true
+            // a textblock wraps in its dims width at creation
+            if e.kind == KIND_TEXTBLOCK { e.dims_x = dx }
+        } else if k == K_Z_PRIORITY || k == qbkey("z") {
+            e.z_priority = number_arg(mut vm, f)
+            e.z_set = true
+        } else if k == K_LOCAL_ID && v.kind == NAME {
+            e.local_id = v.a
+        } else if k == K_TEXT && (v.kind == STRING || v.kind == WSTRING) {
+            e.text_kind = v.kind
+            e.text_a = v.a
+            e.text_b = v.b
+        } else if k == K_TEXT && v.kind == NAME {
+            // A checksum made by FormatText checksumname, e.g. cash reward's
+            // `review_string_<stars>`, names a global string (the original
+            // resolves the string global here).
+            let gv = gh3.qb.global_value(vm, v.a)
+            if gv.kind == STRING || gv.kind == WSTRING {
+                e.text_kind = gv.kind
+                e.text_a = gv.a
+                e.text_b = gv.b
+            } else if gv.kind == RSTRING {
+                set_rstring_text(mut vm, mut e, index, gv)
+            } else {
+                fail_with(mut vm, ERR_UNSUPPORTED, K_TEXT)
+            }
+        } else if k == K_TEXT && v.kind == RSTRING {
+            set_rstring_text(mut vm, mut e, index, v)
+        } else if k == K_TEXT && v.kind == ARRAY {
+            // A text block's `text = [ 'line' 'line' ... ]`: one line per
+            // item, joined with '\n' into the block_text store (256 bytes).
+            let n = 0u32
+            for c in 0u32..v.b {
+                if c > 0u32 && n < 256u32 {
+                    vm.screen.block_text[n.to_u64()] = '\n'
+                    n += 1u32
+                }
+                let iv = deref(mut vm, item(vm, blob, v.a + c).value)
+                let len = if iv.kind == STRING || iv.kind == WSTRING || iv.kind == RSTRING { iv.b } else { 0u32 }
+                let d = 0u32
+                while d < len && n < 256u32 && vm.error == OK {
+                    let ch = if iv.kind == RSTRING {
+                        vm.rstr_buf[((iv.a * RSTRING_SLOT) + d).to_u64()]
+                    } else if iv.kind == WSTRING {
+                        blob[vm.layout.strings + iv.a.to_u64() + d.to_u64() * 2u64]
+                    } else {
+                        blob[vm.layout.strings + iv.a.to_u64() + d.to_u64()]
+                    }
+                    vm.screen.block_text[n.to_u64()] = ch
+                    n += 1u32
+                    d += 1u32
+                }
+            }
+            e.text_kind = TEXT_BLOCK
+            e.text_a = 0u32
+            e.text_b = n
+        } else if k == K_TEXTURE && v.kind == NAME {
+            e.texture = v.a
+            textured = true
+        } else if k == K_FONT && v.kind == NAME {
+            e.font = normalize_font(v.a)
+        } else if k == K_FONT_SPACING && is_number(v) && number(v) >= 0.0 {
+            e.font_spacing = (number(v) + 0.5).to_u32()
+        } else if k == K_SHADOW_OFFS && v.kind == PAIR {
+            e.shadow_x = pair_x(v)
+            e.shadow_y = pair_y(v)
+        } else if k == K_SHADOW_RGBA {
+            e.shadow_rgba = rgba_value(mut vm, blob, v, k)
+        } else if k == K_YOFF {
+            // An entry of hud_screen_elements; only the script reads it.
+        } else if k == qbkey("material") && v.kind == NAME {
+            // A 3D material name (battle-helper gem bullets); the 2D port
+            // leaves the sprite without a texture from art.bin.
+        } else if k == qbkey("materialprops") || k == qbkey("use_animated_uvs") ||
+            k == qbkey("num_uv_frames") || k == qbkey("frame_length") {
+            // Sprite material parameters of the battle-helper gem sprites.
+        } else if k == qbkey("line_spacing") {
+            e.line_spacing = number_arg(mut vm, f)
+        } else if k == qbkey("space_spacing") {
+            e.space_spacing = number_arg(mut vm, f).to_u32()
+        } else if k == qbkey("internal_scale") {
+            e.internal_scale = number_arg(mut vm, f)
+        } else if k == qbkey("z3d") {
+            e.z3d = number_arg(mut vm, f)
+            e.has_z3d = true
+        } else if k == qbkey("func") {
+            // The popup option struct `{ func = handler text = '...' }` is
+            // spread into its text element; the original ignores `func` on
+            // the element and keeps it for the event handler array.
+        } else if k != K_ID && !(creating && (k == K_TYPE || k == K_PARENT || k == K_TIME || k == K_MOTION)) {
+            fail_with(mut vm, ERR_UNSUPPORTED, k)
+        }
+    }
+    update_text_dims(mut e, vm, blob)
+    apply_size(vm, mut e, sized, dx, dy, textured)
+    vm.screen.elements[at] = e
+}
+
+/// CSpriteElement::SetTexture 0x141498: a sprite's dims are its texture's, and
+/// `dims` asked for become a scale that replaces any `scale` given with them.
+/// Without a known texture they are kept as given.
+fn apply_size(vm: Vm, mut e: Elem, sized: bool, dx: f32, dy: f32, textured: bool) {
+    let (tw, th) = if e.kind == KIND_SPRITE { texture_size(vm, e.texture) } else { (0.0f32, 0.0f32) }
+    if tw > 0.0 && th > 0.0 {
+        if sized {
+            set_scale(mut e, dx / tw, dy / th, false, false)
+            e.dims_x = tw
+            e.dims_y = th
+        } else if textured {
+            e.dims_x = tw
+            e.dims_y = th
+        }
+    } else if sized {
+        e.dims_x = dx
+        if !(e.kind == KIND_TEXTBLOCK && e.dims_y > 0.0) { e.dims_y = dy }
+    }
+}
+
+/// CScreenElementManager::ResolveComplexID 0x145b80: an id is either a name,
+/// `{ <base> child = <selector> }`, or a nested child path. A selector is a
+/// direct child index (INT), a child by id or local_id (NAME), or another
+/// nested `{ <selector> child = <selector> }` descriptor. The popup focus
+/// handlers use `{ <id> child = { 0 child = text } }`: first child of the row
+/// container (its hmenu), then the child local_id text.
+fn child_by_selector(mut vm: Vm, blob: [u8], parent: u32, sel: Value) -> u32 {
+    if sel.kind == INT {
+        let seen = 0u32
+        for k in 0u32..vm.screen.count {
+            let e = vm.screen.elements[k.to_u64()]
+            if e.parent != parent { continue }
+            if seen == sel.a { return k }
+            seen += 1u32
+        }
+        return vm.screen.count
+    }
+    if sel.kind == NAME {
+        for k in 0u32..vm.screen.count {
+            let e = vm.screen.elements[k.to_u64()]
+            if e.parent == parent && (e.id == sel.a || e.local_id == sel.a) { return k }
+        }
+        return vm.screen.count
+    }
+    if sel.kind == STRUCT {
+        return resolve_descriptor(mut vm, blob, sel, parent, true)
+    }
+    vm.screen.count
+}
+
+fn resolve_descriptor(mut vm: Vm, blob: [u8], d: Value, parent: u32, has_parent: bool) -> u32 {
+    if d.kind != STRUCT { return vm.screen.count }
+    let first = Value {}
+    let has_first = false
+    let child = Value {}
+    let has_child = false
+    for k in 0u32..d.b {
+        let f = item(vm, blob, d.a + k)
+        if f.key == 0u32 || f.key == K_ID {
+            if !has_first {
+                first = deref(mut vm, f.value)
+                has_first = true
+            }
+        } else if f.key == qbkey("child") {
+            child = deref(mut vm, f.value)
+            has_child = true
+        }
+    }
+    let current = vm.screen.count
+    if has_parent {
+        if !has_first { current = element_index(vm, parent) }
+        else { current = child_by_selector(mut vm, blob, parent, first) }
+    } else {
+        if has_first && first.kind == NAME { current = element_index(vm, first.a) }
+        else { return vm.screen.count }
+    }
+    if current == vm.screen.count { return current }
+    if !has_child || child.kind == NONE { return current }
+    let id = vm.screen.elements[current.to_u64()].id
+    child_by_selector(mut vm, blob, id, child)
+}
+
+fn id_element(mut vm: Vm, blob: [u8], base: u32) -> u32 {
+    let i = arg_since(vm, base, K_ID)
+    if i == vm.arg_count { return vm.screen.count }
+    let v = vm.args[i.to_u64()].value
+    if v.kind == GLOBALREF {
+        let gi = global_index(vm, v.a)
+        if gi < vm.global_count { v = vm.globals[gi.to_u64()].value } else { return vm.screen.count }
+    }
+    if v.kind == NAME { return element_index(vm, v.a) }
+    if v.kind != STRUCT { return vm.screen.count }
+    resolve_descriptor(mut vm, blob, v, 0u32, false)
+}
+
+fn element_kind(key: u32) -> u32 {
+    if key == qbkey("containerelement") { KIND_CONTAINER }
+    else if key == qbkey("spriteelement") { KIND_SPRITE }
+    else if key == qbkey("textelement") { KIND_TEXT }
+    else if key == qbkey("textblockelement") { KIND_TEXTBLOCK }
+    else if key == qbkey("windowelement") { KIND_WINDOW }
+    else if key == qbkey("vmenu") { KIND_VMENU }
+    else if key == qbkey("hmenu") { KIND_HMENU }
+    else if key == qbkey("vscrollingmenu") { KIND_VSCROLLINGMENU }
+    else if key == qbkey("hscrollingmenu") { KIND_HSCROLLINGMENU }
+    else if key == qbkey("element3d") { KIND_ELEMENT3D }
+    else if key == qbkey("viewportelement") { KIND_VIEWPORT }
+    else { NO_PARENT }
+}
+
+/// Front::ScriptCreateScreenElement 0x146fe0 and CreateElement 0x144c30: the
+/// properties are set, then the same arguments morph. Returns the id, which the
+/// caller gets as `id`, or 0.
+fn create_element(mut vm: Vm, blob: [u8], base: u32) -> u32 {
+    let t = arg_since(vm, base, K_TYPE)
+    let kind = if t < vm.arg_count && vm.args[t.to_u64()].value.kind == NAME {
+        element_kind(vm.args[t.to_u64()].value.a)
+    } else { NO_PARENT }
+    if kind == NO_PARENT {
+        fail_with(mut vm, ERR_UNSUPPORTED, K_TYPE)
+        return 0u32
+    }
+    let parent = 0u32
+    let p = arg_since(vm, base, K_PARENT)
+    if p < vm.arg_count {
+        let v = vm.args[p.to_u64()].value
+        if v.kind != NAME || !element_exists(vm, v.a) {
+            fail_with(mut vm, ERR_NO_ELEMENT, v.a)
+            return 0u32
+        }
+        parent = v.a
+    }
+    let id = 0u32
+    let i = arg_since(vm, base, K_ID)
+    if i < vm.arg_count && vm.args[i.to_u64()].value.kind == NAME {
+        id = vm.args[i.to_u64()].value.a
+    } else {
+        // The original's generated ids are its own; only uniqueness is kept.
+        if vm.screen.next_id == 0u32 { vm.screen.next_id = FIRST_GENERATED_ID }
+        id = vm.screen.next_id
+        vm.screen.next_id += 1u32
+    }
+    let at = put_element(mut vm, id, kind, parent)
+    if at == MAX_ELEMENTS { return 0u32 }
+    // CWindowElement::CWindowElement 0x1482c8 sets just [-1 -1] and dims
+    // (640, 448) before the script's properties are applied.
+    if kind == KIND_WINDOW {
+        vm.screen.elements[at.to_u64()].just_x = -1.0
+        vm.screen.elements[at.to_u64()].just_y = -1.0
+        vm.screen.elements[at.to_u64()].has_just = true
+        vm.screen.elements[at.to_u64()].dims_x = 640.0
+        vm.screen.elements[at.to_u64()].dims_y = 448.0
+    }
+    // auto_set_z_priorities_recursive 0x13c5f8, from set_parent.
+    let up = element_index(vm, parent)
+    if parent != 0u32 && up != vm.screen.count {
+        let z = vm.screen.elements[up.to_u64()].z_priority + 1.0
+        vm.screen.elements[at.to_u64()].z_priority = z
+    }
+    set_properties(mut vm, blob, at, base, true)
+    set_morph(mut vm, blob, at, base, false)
+    vm.screen.elements[at.to_u64()].morphs = 0u32
+    // A child added to a vmenu/hmenu is laid out by CBaseMenu::reposition.
+    // Scripts such as create_battle_helper_menu never focus their inner menu,
+    // so waiting for a menu event leaves every child on top of the first.
+    if parent != 0u32 {
+        let pi = element_index(vm, parent)
+        if pi != vm.screen.count {
+            let pk = vm.screen.elements[pi.to_u64()].kind
+            if pk == KIND_VMENU || pk == KIND_HMENU || pk == KIND_VSCROLLINGMENU || pk == KIND_HSCROLLINGMENU {
+                layout_menu(mut vm, parent)
+            }
+        }
+    }
+    id
+}
+
+/// CBaseMenu::reposition 0x1490b8, for a vmenu (vertical) or hmenu
+/// (horizontal): position the direct children one after another, centred on
+/// the menu's internal_just axis, with spacing_between and padding_scale.
+/// The menu's own auto dimensions are left at zero here (the menus this runs
+/// on have internal_just left/top or centre/top). regular_space_amount and
+/// explicit dims are not used by any script on this path.
+pub fn layout_menu(mut vm: Vm, menu_id: u32) {
+    let mi = element_index(vm, menu_id)
+    if mi == vm.screen.count { return }
+    let menu = vm.screen.elements[mi.to_u64()]
+    if menu.kind != KIND_VMENU && menu.kind != KIND_HMENU { return }
+    let vertical = menu.kind == KIND_VMENU
+    let spacing = menu.spacing_between
+    let pad = menu.padding_scale
+    let list: [u32; 256] = [0u32; 256]
+    let n = 0u32
+    for i in 0u32..vm.screen.count {
+        if vm.screen.elements[i.to_u64()].parent == menu_id {
+            if n < 256u32 { list[n.to_u64()] = i }
+            n += 1u32
+        }
+    }
+    if n == 0u32 { return }
+    // Total length and start offset along the layout axis. The original
+    // auto-sizes the menu to its widest child and its total height, then
+    // places each child on the internal_just axis inside that box: text_left
+    // puts the left edge at 0, centre centres inside the widest row, and
+    // text_right puts the right edge at the box width.
+    let total = 0.0f32
+    let cross_max = 0.0f32
+    for k in 0u32..n {
+        let e = vm.screen.elements[list[k.to_u64()].to_u64()]
+        let axis = if vertical { e.dims_y * e.current.sy } else { e.dims_x * e.current.sx }
+        let cross = if vertical { e.dims_x * e.current.sx } else { e.dims_y * e.current.sy }
+        total += axis * pad + spacing
+        if cross > cross_max { cross_max = cross }
+    }
+    total -= spacing
+    let just_axis = if vertical { menu.internal_just_y } else { menu.internal_just_x }
+    let just_cross = if vertical { menu.internal_just_x } else { menu.internal_just_y }
+    // Auto-size the menu to its children on every reposition (the original's
+    // CBaseMenu::reposition does this; menu scripts never set dims on a vmenu).
+    if !menu.dims_set {
+        if vertical {
+            menu.dims_x = cross_max
+            menu.dims_y = total
+        } else {
+            menu.dims_x = total
+            menu.dims_y = cross_max
+        }
+    }
+    vm.screen.elements[mi.to_u64()] = menu
+    let axis_size = if vertical { menu.dims_y } else { menu.dims_x }
+    let cross_size = if vertical { menu.dims_x } else { menu.dims_y }
+    let run = (just_axis + 1.0) * (axis_size - total) * 0.5
+    let cross_pos = (just_cross + 1.0) * 0.5 * cross_size
+    for k in 0u32..n {
+        let ci = list[k.to_u64()].to_u64()
+        let e = vm.screen.elements[ci]
+        let half = if vertical { e.dims_y * e.current.sy * pad * 0.5 } else { e.dims_x * e.current.sx * pad * 0.5 }
+        run += half
+        let x = if vertical { cross_pos } else { run }
+        let y = if vertical { run } else { cross_pos }
+        // CBaseMenu::SetJust(child, internal_just_x, 0) or (0, internal_just_y).
+        // A container row (data settings) holds its label at pos 0,0 and is
+        // placed left/top so that label sits on the row's centre.
+        if (e.kind == KIND_CONTAINER && e.dims_y > 0.0f32) || e.kind == KIND_SPRITE {
+            e.just_x = -1.0
+            e.just_y = -1.0
+        } else if vertical {
+            e.just_x = just_cross
+            e.just_y = 0.0
+        } else {
+            e.just_x = 0.0
+            e.just_y = just_cross
+        }
+        e.has_just = true
+        set_pos(mut e, x, y, true)
+        vm.screen.elements[ci] = e
+        run += half + spacing
+    }
+}
+
+/// Shift the directly parented children of `parent_id` down by `dy` (used by
+/// the store hub; see options_store.blood for why).
+pub fn shift_children_y(mut vm: Vm, parent_id: u32, dy: f32) {
+    for i in 0u32..vm.screen.count {
+        let at = i.to_u64()
+        if vm.screen.elements[at].parent != parent_id { continue }
+        let e = vm.screen.elements[at]
+        e.current.y += dy
+        e.target.y += dy
+        e.start.y += dy
+        vm.screen.elements[at] = e
+    }
+}
+
+/// Shift a menu's children down by half its first row's scaled height (the
+/// store menus need this; see options_store.blood).
+pub fn shift_first_child_half_y(mut vm: Vm, parent_id: u32) {
+    let first = 0u32
+    for i in 0u32..vm.screen.count {
+        if vm.screen.elements[i.to_u64()].parent == parent_id {
+            first = vm.screen.elements[i.to_u64()].id
+            break
+        }
+    }
+    if first == 0u32 { return }
+    let row = element(vm, first)
+    let dy = row.dims_y * row.scale_y * 0.5
+    if dy > 0.0f32 { shift_children_y(mut vm, parent_id, dy) }
+}
+
+/// CScreenElement::calculate_local_props 0x13ba48, for every element. A morph
+/// that has reached its end is finished at the update after.
+fn update_screen(mut vm: Vm) {
+    for i in 0u32..vm.screen.count {
+        let at = i.to_u64()
+        if !vm.screen.elements[at].morphing { continue }
+        let e = vm.screen.elements[at]
+        if e.duration_ms == 0u32 || e.elapsed_ms >= e.duration_ms {
+            e.current = e.target
+            e.morphing = false
+        } else {
+            e.elapsed_ms = vm.game_ms - e.start_ms
+            let p = morph_percent(e.motion, e.elapsed_ms, e.duration_ms)
+            e.current = Props {
+                x: mix(e.start.x, e.target.x, p),
+                y: mix(e.start.y, e.target.y, p),
+                alpha: mix(e.start.alpha, e.target.alpha, p),
+                sx: mix(e.start.sx, e.target.sx, p),
+                sy: mix(e.start.sy, e.target.sy, p),
+                rot: mix(e.start.rot, e.target.rot, p),
+                rgba: mix_rgba(e.start.rgba, e.target.rgba, p),
+            }
+        }
+        vm.screen.elements[at] = e
+    }
+}
+
+/// The disc's scrolling_list_move_item blocks in domorph and then destroys
+/// the item. The port's version of that script (tools/build_qb.py) starts the
+/// scroll with the non-blocking DoScreenElementMorph instead, because ~24
+/// live 14-second item threads would fill the 16-thread VM; once the morph is
+/// complete the item is destroyed here, like the disc script.
+pub fn destroy_finished_credits_items(mut vm: Vm) {
+    let parent = qbkey("credits_list_container")
+    let again = true
+    while again {
+        again = false
+        for i in 0u32..vm.screen.count {
+            let e = vm.screen.elements[i.to_u64()]
+            if e.parent == parent && e.kind == KIND_TEXTBLOCK && !e.morphing {
+                let id = e.id
+                destroy_element(mut vm, id, true, false)
+                again = true
+                break
+            }
+        }
+    }
+}
+
+/// Obj::CStandardMorphTimer::IsComplete 0x1e2de8, or the element is gone.
+fn morph_complete(vm: Vm, id: u32) -> bool {
+    let i = element_index(vm, id)
+    if i == vm.screen.count { return true }
+    let e = vm.screen.elements[i.to_u64()]
+    e.duration_ms == 0u32 || e.elapsed_ms >= e.duration_ms
+}

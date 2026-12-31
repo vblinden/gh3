@@ -1,0 +1,342 @@
+namespace gh3.quickplay
+
+// Quickplay rules, state and the global tags its original menu/result scripts
+// read and write (guitar_globaltags.qb.q setup_setlisttags / setup_songtags /
+// setup_venuetags / setup_unlocks and guitar_progression.qb.q
+// Progression_SongWon). docs/QUICKPLAY.md lists what runs and what is a port
+// boundary.
+
+/// Quickplay's menu/result/play state (MenuState.quickplay).
+@repr(C)
+pub struct QuickplayState {
+    pub active: bool = false,
+    pub in_song: bool = false,
+    /// Selected difficulty 0..3 (EASY..EXPERT).
+    pub difficulty: u32 = 0u32,
+    /// Setlist cursor: tier 0..7 in GH3_General_Songs (or 0 in the bonus
+    /// list), slot within the tier, tab 0 setlist / 1 bonus.
+    pub tier: u32 = 0u32,
+    pub slot: u32 = 0u32,
+    pub tab: u32 = 0u32,
+    /// The selected song index in gh3.songs and the current venue level key.
+    pub song: u32 = 0u32,
+    pub level: u32 = 0u32,
+    /// The random character/instrument quickplay_start_song picked.
+    pub character: u32 = 0u32,
+    pub instrument: u32 = 0u32,
+    pub outfit: i32 = 1i32,
+    pub style: i32 = 1i32,
+    /// Flow state and focused child of the quickplay flow VM.
+    pub flow_state: u32 = 0u32,
+    pub flow_focus: u32 = 0u32,
+    pub flow_ui: u32 = 0u32,
+    /// Last song result, for the newspaper, detailed stats and top rockers.
+    pub won: bool = false,
+    pub failed: bool = false,
+    pub last_score: i32 = 0i32,
+    pub last_base_score: i32 = 0i32,
+    pub last_stars: u32 = 0u32,
+    pub last_notes_hit: u32 = 0u32,
+    pub last_notes_total: u32 = 0u32,
+    pub last_best_run: u32 = 0u32,
+    pub last_health: f32 = 1.0f32,
+    pub last_sp_phrases_hit: u32 = 0u32,
+    pub last_sp_phrases_total: u32 = 0u32,
+    pub last_section_count: u32 = 0u32,
+    pub last_section_hits: [u32; 48] = [0u32; 48],
+    pub last_section_max: [u32; 48] = [0u32; 48],
+    pub last_failed_ms: i32 = 0i32,
+    /// Song length from charts.bin (get_song_end_time on this port).
+    pub last_song_end_ms: i32 = 0i32,
+    /// A newspaper/autosave retry is waiting for the flow to reach
+    /// quickplay_play_song_fs.
+    pub pending_restart: bool = false,
+    /// The setlist's loading-screen transition to play_song is in progress.
+    pub pending_start: bool = false,
+}
+
+pub fn init(mut q: QuickplayState) {
+    q.active = false
+    q.in_song = false
+    q.difficulty = 0u32
+    q.tier = 0u32
+    q.slot = 0u32
+    q.tab = 0u32
+    q.song = 0u32
+    q.level = 0u32
+    q.character = 0u32
+    q.instrument = 0u32
+    q.outfit = 1i32
+    q.style = 1i32
+    q.flow_state = 0u32
+    q.flow_focus = 0u32
+    q.flow_ui = 0u32
+    q.won = false
+    q.failed = false
+    q.last_score = 0i32
+    q.last_base_score = 0i32
+    q.last_stars = 0u32
+    q.last_notes_hit = 0u32
+    q.last_notes_total = 0u32
+    q.last_best_run = 0u32
+    q.last_health = 1.0f32
+    q.last_sp_phrases_hit = 0u32
+    q.last_sp_phrases_total = 0u32
+    q.last_section_count = 0u32
+    for i in 0u64..48u64 {
+        q.last_section_hits[i] = 0u32
+        q.last_section_max[i] = 0u32
+    }
+    q.last_failed_ms = 0i32
+    q.last_song_end_ms = 0i32
+    q.pending_restart = false
+    q.pending_start = false
+}
+
+/// Open QUICKPLAY at the difficulty screen. The script's first-time
+/// difficulty menu highlights EASY, so the selected difficulty starts at 0.
+pub fn open(mut q: QuickplayState, vm: gh3.qb.Vm) {
+    init(mut q)
+    q.active = true
+    q.difficulty = 0u32
+    q.level = venue_level(0u32)
+    q.song = setlist_song(0u32, 0u32, 0u32)
+    let _ = vm
+}
+
+pub fn close(mut q: QuickplayState) {
+    q.active = false
+    q.in_song = false
+    q.flow_state = 0u32
+    q.flow_focus = 0u32
+    q.flow_ui = 0u32
+    q.pending_restart = false
+    q.pending_start = false
+}
+
+pub fn mark_song_start(mut q: QuickplayState) {
+    q.in_song = true
+    q.won = false
+    q.failed = false
+    q.pending_restart = false
+    q.pending_start = false
+    q.last_score = 0i32
+    q.last_base_score = 0i32
+    q.last_stars = 0u32
+    q.last_notes_hit = 0u32
+    q.last_notes_total = 0u32
+    q.last_best_run = 0u32
+    q.last_health = 1.0f32
+    q.last_sp_phrases_hit = 0u32
+    q.last_sp_phrases_total = 0u32
+    q.last_section_count = 0u32
+    for i in 0u64..48u64 {
+        q.last_section_hits[i] = 0u32
+        q.last_section_max[i] = 0u32
+    }
+    q.last_failed_ms = 0i32
+}
+
+// --- key builders (same FormatText checksumname strings as the scripts) ---
+
+fn append_digits(c: u32, v: u32) -> u32 {
+    let digits: [u8; 10] = [0u8; 10]
+    let n = 0u64
+    let r = v
+    loop {
+        digits[9u64 - n] = '0' + (r % 10u32).to_u8()
+        n += 1u64
+        r = r / 10u32
+        if r == 0u32 { break }
+    }
+    gh3.qb.extend_crc(c, digits[10u64 - n..10u64])
+}
+
+fn append_text(c: u32, s: str) -> u32 {
+    let b: [u8] = s
+    gh3.qb.extend_crc(c, b)
+}
+
+fn diff_str(d: u32) -> str {
+    if d == 0u32 { "easy" } else if d == 1u32 { "medium" } else if d == 2u32 { "hard" } else { "expert" }
+}
+
+pub fn tier_section_key(prefix: str, tier: u32) -> u32 {
+    let c = append_text(gh3.qb.qbkey(prefix), "tier")
+    append_digits(c, tier + 1u32)
+}
+
+pub fn song_entry_key(prefix: str, slot: u32, tier: u32) -> u32 {
+    let c = append_text(gh3.qb.qbkey(prefix), "_song")
+    let c = append_digits(c, slot + 1u32)
+    let c = append_text(c, "_tier")
+    append_digits(c, tier + 1u32)
+}
+
+pub fn song_diff_section_key(song: u32, d: u32) -> u32 {
+    let c = append_text(gh3.qb.qbkey(gh3.songs.name(song)), "_")
+    append_text(c, diff_str(d))
+}
+
+fn venue_key(zone: str) -> u32 {
+    let c = append_text(gh3.qb.qbkey("venue_"), zone)
+    c
+}
+
+fn put_tag(mut vm: gh3.qb.Vm, section: u32, key: u32, v: gh3.qb.Value) {
+    gh3.qb.set_global_tag(mut vm, section, key, v)
+}
+
+fn seed_tag(mut vm: gh3.qb.Vm, section: u32, key: u32, v: gh3.qb.Value) {
+    if gh3.qb.global_tag(vm, section, key).kind == gh3.qb.NONE {
+        gh3.qb.set_global_tag(mut vm, section, key, v)
+    }
+}
+
+/// setup_setlisttags / setup_songtags / setup_venuetags / setup_unlocks for
+/// the quickplay list, the bonus list, the venues and the secret guitars the
+/// quickplay_start_song script reads. Only missing tags are written, so a
+/// loaded save and career/quickplay unlocks are kept.
+pub fn ensure_tags(mut vm: gh3.qb.Vm) {
+    // GH3_General_Songs: 8 tiers, tiers 1 and 2 defaultunlocked = 4.
+    for t in 0u32..8u32 {
+        let ci = gh3.campaign.tier(gh3.campaign.SETLIST_QUICKPLAY, t)
+        let open = gh3.campaign.TIER_DEFAULT_UNLOCKED[ci.to_u64()]
+        let tier_sec = tier_section_key("general", t)
+        seed_tag(mut vm, tier_sec, gh3.qb.qbkey("unlocked"), gh3.qb.int(if open > 0u32 { 1i32 } else { 0i32 }))
+        let n = gh3.campaign.tier_size(ci)
+        for k in 0u32..n {
+            let sec = song_entry_key("general", k, t)
+            let unlocked = if k < open { 1i32 } else { 0i32 }
+            seed_tag(mut vm, sec, gh3.qb.qbkey("unlocked"), gh3.qb.int(unlocked))
+        }
+    }
+    // GH3_Bonus_Songs: one tier, defaultunlocked = 0; bonus songs are opened
+    // by the store (the song section's unlocked tag) and the last by beating
+    // the career.
+    seed_tag(mut vm, tier_section_key("bonus", 0u32), gh3.qb.qbkey("unlocked"), gh3.qb.int(1i32))
+    let bonus_ci = gh3.campaign.tier(gh3.campaign.SETLIST_BONUS, 0u32)
+    let bonus_n = gh3.campaign.tier_size(bonus_ci)
+    for k in 0u32..bonus_n {
+        seed_tag(mut vm, song_entry_key("bonus", k, 0u32), gh3.qb.qbkey("unlocked"), gh3.qb.int(0i32))
+        let song = gh3.campaign.tier_song(bonus_ci, k)
+        seed_tag(mut vm, gh3.qb.qbkey(gh3.songs.name(song)), gh3.qb.qbkey("unlocked"), gh3.qb.int(0i32))
+    }
+    // setup_generalvenuetags / setup_venuetags: only the tier 1 venue is open.
+    for i in 0u32..gh3.campaign.VENUES {
+        let zone = gh3.campaign.VENUE_ZONE[i.to_u64()]
+        let unlocked = if zone == "z_party" { 1i32 } else { 0i32 }
+        seed_tag(mut vm, venue_key(zone), gh3.qb.qbkey("unlocked"), gh3.qb.int(unlocked))
+    }
+    // setup_unlocks: Secret_Guitars start with unlocked_for_purchase = 0.
+    // quickplay_start_song reads it before adding a guitar to its random list.
+    for i in 0u32..gh3.campaign.ITEMS {
+        if gh3.campaign.ITEM_KIND[i.to_u64()] == gh3.campaign.KIND_SECRET_GUITAR {
+            let sec = gh3.qb.qbkey(gh3.campaign.ITEM_ID[i.to_u64()])
+            seed_tag(mut vm, sec, gh3.qb.qbkey("unlocked_for_purchase"),
+                gh3.qb.int(gh3.campaign.ITEM_FOR_SALE[i.to_u64()].cast_signed()))
+        }
+    }
+}
+
+/// Progression_UnlockTier calls Progression_UnlockSong for GH3_General_Songs
+/// too; mirror a career unlock into the quickplay song/tier tags (by song, as
+/// the two lists differ).
+pub fn unlock_in_quickplay(mut vm: gh3.qb.Vm, song: u32) {
+    for t in 0u32..8u32 {
+        let ci = gh3.campaign.tier(gh3.campaign.SETLIST_QUICKPLAY, t)
+        let n = gh3.campaign.tier_size(ci)
+        for k in 0u32..n {
+            if gh3.campaign.tier_song(ci, k) == song {
+                put_tag(mut vm, song_entry_key("general", k, t), gh3.qb.qbkey("unlocked"), gh3.qb.int(1i32))
+                put_tag(mut vm, tier_section_key("general", t), gh3.qb.qbkey("unlocked"), gh3.qb.int(1i32))
+                return
+            }
+        }
+    }
+}
+
+/// The selected song of a quickplay cursor (GH3_General_Songs or bonus list).
+pub fn setlist_song(tier: u32, slot: u32, tab: u32) -> u32 {
+    if tab == 1u32 {
+        let ci = gh3.campaign.tier(gh3.campaign.SETLIST_BONUS, 0u32)
+        if slot < gh3.campaign.tier_size(ci) { return gh3.campaign.tier_song(ci, slot) }
+        return 0u32
+    }
+    if tier >= 8u32 { return 0u32 }
+    let ci = gh3.campaign.tier(gh3.campaign.SETLIST_QUICKPLAY, tier)
+    if slot < gh3.campaign.tier_size(ci) { gh3.campaign.tier_song(ci, slot) } else { 0u32 }
+}
+
+/// `load_z_party` ... for a quickplay tier (same venues as the career list).
+pub fn venue_level(tier: u32) -> u32 {
+    if tier >= 8u32 { return gh3.qb.qbkey("load_z_party") }
+    let ci = gh3.campaign.tier(gh3.campaign.SETLIST_QUICKPLAY, tier)
+    let vi = gh3.campaign.TIER_VENUE[ci.to_u64()]
+    if vi == 1u32 { gh3.qb.qbkey("load_z_dive") } else if vi == 2u32 { gh3.qb.qbkey("load_z_video") }
+    else if vi == 3u32 { gh3.qb.qbkey("load_z_artdeco") } else if vi == 4u32 { gh3.qb.qbkey("load_z_prison") }
+    else if vi == 5u32 { gh3.qb.qbkey("load_z_wikker") } else if vi == 6u32 { gh3.qb.qbkey("load_z_budokan") }
+    else if vi == 7u32 { gh3.qb.qbkey("load_z_hell") } else { gh3.qb.qbkey("load_z_party") }
+}
+
+pub fn song_index_from_name(name_key: u32) -> u32 {
+    for i in 0u32..gh3.songs.COUNT {
+        if gh3.qb.qbkey(gh3.songs.name(i)) == name_key { return i }
+    }
+    0u32
+}
+
+/// Progression_SongWon's quickplay part, after a won song. Writes the
+/// quickplay percent/gold-star tags on <song>_<difficulty> and records the
+/// performance for the result screens. Best score/top-5 tags are written by
+/// the original menu_newspaper / menu_top_rockers scripts in the flow VM.
+pub fn record_win(mut vm: gh3.qb.Vm, mut q: QuickplayState, score: i32, base: i32,
+                  notes_hit: u32, notes_total: u32, best_run: u32, health: f32,
+                  sp_hit: u32, sp_total: u32, section_count: u32,
+                  hits: [u32; 48], maxs: [u32; 48]) {
+    let stars = gh3.campaign.song_stars(score, base)
+    q.won = true
+    q.failed = false
+    q.last_score = score
+    q.last_base_score = base
+    q.last_stars = stars
+    q.last_notes_hit = notes_hit
+    q.last_notes_total = notes_total
+    q.last_best_run = best_run
+    q.last_health = health
+    q.last_sp_phrases_hit = sp_hit
+    q.last_sp_phrases_total = sp_total
+    q.last_section_count = section_count
+    for i in 0u64..48u64 {
+        q.last_section_hits[i] = hits[i]
+        q.last_section_max[i] = maxs[i]
+    }
+    let sec = song_diff_section_key(q.song, q.difficulty)
+    if notes_total > 0u32 && notes_hit == notes_total {
+        put_tag(mut vm, sec, gh3.qb.qbkey("percent100"), gh3.qb.int(1i32))
+        put_tag(mut vm, sec, gh3.qb.qbkey("achievement_gold_star"), gh3.qb.int(1i32))
+    }
+}
+
+pub fn record_failure(mut q: QuickplayState, score: i32, base: i32,
+                      notes_hit: u32, notes_total: u32, best_run: u32, health: f32,
+                      sp_hit: u32, sp_total: u32, section_count: u32,
+                      hits: [u32; 48], maxs: [u32; 48], failed_ms: i32) {
+    q.won = false
+    q.failed = true
+    q.last_score = score
+    q.last_base_score = base
+    q.last_stars = 0u32
+    q.last_notes_hit = notes_hit
+    q.last_notes_total = notes_total
+    q.last_best_run = best_run
+    q.last_health = health
+    q.last_sp_phrases_hit = sp_hit
+    q.last_sp_phrases_total = sp_total
+    q.last_section_count = section_count
+    for i in 0u64..48u64 {
+        q.last_section_hits[i] = hits[i]
+        q.last_section_max[i] = maxs[i]
+    }
+    q.last_failed_ms = failed_ms
+}

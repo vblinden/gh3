@@ -1,0 +1,680 @@
+namespace gh3.menuscript
+
+// tools/career_preview.sh builds this with the game's sources. It runs one of
+// the career/reward create scripts in a fresh VM and writes career.bmp plus an
+// element report. The case is read from `case.txt` (difficulty, setlist,
+// song_ended, fail, newspaper, cash, encore, boss, battle, and the co-op
+// cases coop-diff, coop-chars, coop-hub, coop-outfit, coop-style, coop-guitar,
+// coop-gufinish, coop-bass, coop-venue, coop-setlist, coop-choose, coop-pause,
+// coop-ds).
+
+fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { std.sys.IoError { .. } => {} }
+}
+
+fn bmp(fb: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(54u64 + fb.len() * 4u64)
+    out.push(66u8); out.push(77u8)
+    out.push_u32_le(54u32 + 960u32 * 540u32 * 4u32)
+    out.push_u32_le(0u32); out.push_u32_le(54u32); out.push_u32_le(40u32)
+    out.push_u32_le(960u32); out.push_u32_le(540u32)
+    out.push_u32_le(1u32 | (32u32 << 16u32))
+    for _ in 0u32..6u32 { out.push_u32_le(0u32) }
+    for row in 0u32..540u32 {
+        let start = (539u32 - row) * 960u32
+        for x in 0u32..960u32 {
+            let c = fb[(start + x).to_u64()]
+            out.push_u32_le((c & 0xff00ff00u32) | ((c & 255u32) << 16u32) | ((c >> 16u32) & 255u32))
+        }
+    }
+    out
+}
+
+fn setg(mut vm: gh3.qb.Vm, name: str, v: gh3.qb.Value) {
+    let _ = gh3.qb.set_global(mut vm, gh3.qb.qbkey(name), v)
+}
+
+fn report(vm: gh3.qb.Vm, blob: [u8], art: [u8]) needs { std.sys.Stdio } {
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        let p = gh3.qb.placed(vm, e.id)
+        let a = opacity(e.rgba, p.alpha)
+        let shown = !p.hidden && a > 0.0
+        let what = if e.kind == gh3.qb.KIND_SPRITE { image(art, e.texture) }
+            else if e.kind == gh3.qb.KIND_TEXT { e.font } else { 0u32 }
+        say("E ${e.kind} ${e.id} ${e.parent} ${p.x} ${p.y} ${p.ul_x} ${p.ul_y} ${e.dims_x * p.sx} ${e.dims_y * p.sy} ${p.sx} ${p.sy} ${p.rot / 0.0174533} ${e.z_priority} ${a} $shown $what")
+        if e.kind == gh3.qb.KIND_TEXT && e.text_len > 0u32 {
+            std.sys.Stdio.write_out(std.bytes.of_str("T ${e.id} ")) catch { std.sys.IoError { .. } => {} }
+            std.sys.Stdio.write_out(gh3.qb.text_of(vm, blob, e)) catch { std.sys.IoError { .. } => {} }
+            std.sys.Stdio.write_out(std.bytes.of_str("\n")) catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+fn eq(mut vm: gh3.qb.Vm, blob: [u8], section: str, key: str, value: i32) {
+    gh3.qb.set_global_tag(mut vm, gh3.qb.qbkey(section), gh3.qb.qbkey(key), gh3.qb.int(value))
+}
+
+
+fn report_state(mut s: gh3.qb.MenuState, blob: [u8], tag: str) needs { std.sys.Stdio } {
+    let arr = gh3.qb.global_value(s.sub_vm, gh3.qb.qbkey("ui_flow_manager_state"))
+    let st = gh3.qb.array_item(s.sub_vm, blob, arr, 0u32)
+    say("$tag flow ${st.a} sub ${s.sub} built ${s.sub_built} kind ${s.sub_kind} error ${s.sub_vm.error} key ${s.sub_vm.error_key} elements ${gh3.qb.element_count(s.sub_vm)} tier ${s.career.tier} slot ${s.career.slot} diff ${s.career.difficulty} in_song ${s.career.in_song} cash ${s.career.result.cash} stars ${s.career.result.stars} movies ${s.vm.movie_plays} lastmovie ${s.vm.last_movie}")
+}
+
+fn cupdate_flow(mut s: gh3.qb.MenuState, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+}
+
+fn starts_with(name: [u8], text: str) -> bool {
+    let t: [u8] = text
+    if name.len() < t.len() { return false }
+    for i in 0u64..t.len() {
+        if name[i] != t[i] { return false }
+    }
+    true
+}
+
+fn finish_demo(mut s: gh3.qb.MenuState, blob: [u8], art: [u8], tag: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    report_state(mut s, blob, tag)
+    report(s.sub_vm, blob, art)
+    let fbvec = std.Vec.filled(518400u64, 0xff000000u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = draw(mut fb, s.sub_vm, blob, art, false)
+    say("draw sprites ${done.sprites} texts ${done.texts} unseen ${done.unseen} no texture ${done.no_texture} no font ${done.no_font}")
+    std.sys.Fs.write("career.bmp", bmp(fb)) catch { std.sys.IoError { .. } => { return 1u8 } }
+    0u8
+}
+
+fn seed_band_name(mut s: gh3.qb.MenuState, blob: [u8], band: str, first_play: i32) {
+    let tag = if band == "2" { "band2_info_p1_career" } else { "band1_info_p1_career" }
+    let name = gh3.qb.string_const(s.vm, blob, "OPTIONS")
+    gh3.qb.set_global_tag(mut s.vm, gh3.qb.qbkey(tag), gh3.qb.qbkey("name"), name)
+    gh3.qb.set_global_tag(mut s.vm, gh3.qb.qbkey(tag), gh3.qb.qbkey("first_play"), gh3.qb.int(first_play))
+}
+
+fn flow_demo(blob: [u8], art: [u8], name: [u8]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let s = gh3.qb.MenuState {}
+    say("build ${gh3.qb.menu_build(mut s, blob, art)}")
+    let accept = 1u32 << 13u32
+    let down = 1u32 << 10u32
+    let up = 1u32 << 9u32
+    let right = 1u32 << 12u32
+    let back = 1u32 << 14u32
+    // New career entry/pause/practice/store capture cases.
+    if starts_with(name, "flowband") {
+        let ok = gh3.qb.menu_enter_career_flow(mut s, blob, art)
+        say("enter career flow $ok")
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        return finish_demo(mut s, blob, art, "band")
+    }
+    if starts_with(name, "flowchoose") {
+        seed_band_name(mut s, blob, "1", 1i32)
+        seed_band_name(mut s, blob, "2", 0i32)
+        let ok = gh3.qb.menu_enter_career_flow(mut s, blob, art)
+        say("enter career flow $ok")
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        return finish_demo(mut s, blob, art, "choose")
+    }
+    if starts_with(name, "flownoband") {
+        let ok = gh3.qb.menu_enter_career_flow(mut s, blob, art)
+        say("enter career flow $ok")
+        for _ in 0u32..10u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        gh3.qb.arg(mut s.sub_vm, gh3.qb.qbkey("action"), gh3.qb.name(gh3.qb.qbkey("enter_no_band")))
+        gh3.qb.spawn(mut s.sub_vm, blob, gh3.qb.qbkey("ui_flow_manager_respond_to_action"))
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        return finish_demo(mut s, blob, art, "noband")
+    }
+    if starts_with(name, "flowpause") || starts_with(name, "flowaudio") || starts_with(name, "flowpractice") {
+        seed_band_name(mut s, blob, "1", 1i32)
+        let ok = gh3.qb.menu_enter_career_flow(mut s, blob, art)
+        say("enter career flow $ok")
+        for _ in 0u32..10u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..10u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        s.career.tier = 0u32
+        s.career.slot = 1u32
+        s.career.in_song = true
+        gh3.qb.career_flow_on_pause(mut s, blob, art)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        if starts_with(name, "flowaudio") {
+            for _ in 0u32..3u32 { let _ = gh3.qb.career_flow_step(mut s, blob, art, down) }
+            let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+            for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+            let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+            for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        } else if starts_with(name, "flowpractice") {
+            for _ in 0u32..2u32 { let _ = gh3.qb.career_flow_step(mut s, blob, art, down) }
+            let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+            for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+            let _ = gh3.qb.career_flow_step(mut s, blob, art, down)
+        } else if starts_with(name, "flowpauseop") {
+            for _ in 0u32..3u32 { let _ = gh3.qb.career_flow_step(mut s, blob, art, down) }
+            let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+            for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        }
+        return finish_demo(mut s, blob, art, "pause")
+    }
+    if starts_with(name, "flowstore") {
+        seed_band_name(mut s, blob, "1", 0i32)
+        let ok = gh3.qb.menu_enter_career_flow(mut s, blob, art)
+        say("enter career flow $ok")
+        for _ in 0u32..10u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..10u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..45u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        report_state(mut s, blob, "hub")
+        for _ in 0u32..4u32 { let _ = gh3.qb.career_flow_step(mut s, blob, art, down) }
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        return finish_demo(mut s, blob, art, "store")
+    }
+    seed_band_name(mut s, blob, "1", 1i32)
+    let ok = gh3.qb.menu_enter_career_flow(mut s, blob, art)
+    say("enter career flow $ok")
+    for _ in 0u32..10u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+    let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+    for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+    report_state(mut s, blob, "open")
+    let key = gh3.qb.qbkey("flowdiff")
+    if name.len() > 4u64 && name[4] == 'a' { key = gh3.qb.qbkey("flowdiffaccept") }
+    if name.len() > 4u64 && name[4] == 'm' { key = gh3.qb.qbkey("flowdiffmove") }
+    if name.len() > 4u64 && name[4] == 's' { key = gh3.qb.qbkey("flowset") }
+    if name.len() > 4u64 && name[4] == 'w' { key = gh3.qb.qbkey("flowwin") }
+    if name.len() > 5u64 && name[4] == 'e' && name[5] == 'n' { key = gh3.qb.qbkey("flowencore") }
+    if name.len() > 5u64 && name[4] == 'b' && name[5] == 'o' { key = gh3.qb.qbkey("flowbosshelp") }
+    if name.len() > 5u64 && name[4] == 'f' && name[5] == 'a' { key = gh3.qb.qbkey("flowfail") }
+    if name.len() > 6u64 && name[4] == 'q' && name[5] == 'u' { key = gh3.qb.qbkey("flowended") }
+    if name.len() > 7u64 && name[4] == 'c' && name[5] == 'a' && name[6] == 'p' {
+        let m = name[7]
+        if m == 'n' || m == 'c' {
+            s.career.tier = 0u32
+            s.career.slot = 0u32
+            s.career.last_score = 88238i32
+            s.career.last_base_score = 30000i32
+            s.career.last_notes_hit = 500u32
+            s.career.last_notes_total = 500u32
+            s.career.last_best_run = 120u32
+            let r = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 0u32, 88238i32, 30000i32, 500u32, 500u32)
+            s.career.result = r
+            s.career.won = true
+            if m == 'c' { s.career.result.movie_unlocked = true }
+            gh3.qb.career_flow_on_won(mut s, blob, art)
+            cupdate_flow(mut s, blob, 30u32)
+            if m == 'c' {
+                let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+                cupdate_flow(mut s, blob, 30u32)
+            }
+        } else if m == 'f' {
+            s.career.tier = 0u32
+            s.career.slot = 1u32
+            s.career.in_song = true
+            gh3.qb.career_flow_on_failed(mut s, blob, art)
+            cupdate_flow(mut s, blob, 30u32)
+        } else if m == 'q' {
+            s.career.tier = 0u32
+            s.career.slot = 1u32
+            s.career.in_song = true
+            gh3.qb.career_flow_on_song_ended(mut s, blob, art)
+            cupdate_flow(mut s, blob, 30u32)
+        } else if m == 'e' {
+            s.career.tier = 0u32
+            s.career.slot = 2u32
+            let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 0u32, 1500i32, 1000i32, 100u32, 100u32)
+            let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 1u32, 1500i32, 1000i32, 100u32, 100u32)
+            let r = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 2u32, 1500i32, 1000i32, 100u32, 100u32)
+            s.career.result = r
+            s.career.last_score = 1500i32
+            s.career.last_base_score = 1000i32
+            s.career.last_notes_hit = 100u32
+            s.career.last_notes_total = 100u32
+            gh3.qb.career_flow_on_won(mut s, blob, art)
+            cupdate_flow(mut s, blob, 320u32)
+        } else if m == 'b' {
+            for k in 0u32..5u32 {
+                if gh3.career.song_unlocked(s.vm, 0u32, k) {
+                    let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, k, 1500i32, 1000i32, 100u32, 100u32)
+                }
+            }
+            let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 1u32, 0u32, 1500i32, 1000i32, 100u32, 100u32)
+            let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 1u32, 1u32, 1500i32, 1000i32, 100u32, 100u32)
+            let r = gh3.career.song_won(mut s.vm, 1u32, 0u32, 1u32, 2u32, 1500i32, 1000i32, 100u32, 100u32)
+            s.career.tier = 1u32
+            s.career.slot = 2u32
+            s.career.result = r
+            s.career.last_score = 1500i32
+            s.career.last_base_score = 1000i32
+            s.career.last_notes_hit = 100u32
+            s.career.last_notes_total = 100u32
+            gh3.qb.career_flow_on_won(mut s, blob, art)
+            cupdate_flow(mut s, blob, 280u32)
+        }
+        report_state(mut s, blob, "cap")
+    } else if key == gh3.qb.qbkey("flowencore") {
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        s.career.tier = 0u32
+        s.career.slot = 2u32
+        let r0 = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 0u32, 1500i32, 1000i32, 100u32, 100u32)
+        let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 1u32, 1500i32, 1000i32, 100u32, 100u32)
+        let r = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 2u32, 1500i32, 1000i32, 100u32, 100u32)
+        s.career.result = r
+        s.career.last_score = 1500i32
+        s.career.last_base_score = 1000i32
+        s.career.last_notes_hit = 100u32
+        s.career.last_notes_total = 100u32
+        gh3.qb.career_flow_on_won(mut s, blob, art)
+        for _ in 0u32..300u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        report_state(mut s, blob, "encore")
+        let c = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        say("encore accept code $c err ${s.sub_vm.error} key ${s.sub_vm.error_key} song ${s.career.tier}/${s.career.slot}")
+        s.career.tier = 0u32
+        s.career.slot = 2u32
+        s.career.result = r
+        s.career.in_song = true
+        gh3.qb.career_flow_on_won(mut s, blob, art)
+        for _ in 0u32..320u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, down)
+        let cl = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        say("encore leave code $cl err ${s.sub_vm.error} key ${s.sub_vm.error_key} elements ${gh3.qb.element_count(s.sub_vm)}")
+        report_state(mut s, blob, "leave")
+    } else if key == gh3.qb.qbkey("flowbosshelp") {
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        // Tier 1 complete (5 songs including encore).
+        for k in 0u32..5u32 { let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, k, 1500i32, 1000i32, 100u32, 100u32) }
+        // Three tier 2 songs unlock the boss.
+        let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 1u32, 0u32, 1500i32, 1000i32, 100u32, 100u32)
+        let _ = gh3.career.song_won(mut s.vm, 1u32, 0u32, 1u32, 1u32, 1500i32, 1000i32, 100u32, 100u32)
+        let r = gh3.career.song_won(mut s.vm, 1u32, 0u32, 1u32, 2u32, 1500i32, 1000i32, 100u32, 100u32)
+        say("boss unlock ${r.boss_unlocked} focus ${r.focus_slot}")
+        s.career.tier = 1u32
+        s.career.slot = 2u32
+        s.career.result = r
+        s.career.last_score = 1500i32
+        s.career.last_base_score = 1000i32
+        s.career.last_notes_hit = 100u32
+        s.career.last_notes_total = 100u32
+        gh3.qb.career_flow_on_won(mut s, blob, art)
+        for _ in 0u32..240u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        report_state(mut s, blob, "bosshelp")
+        let c = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        say("bosshelp accept code $c song ${s.career.tier}/${s.career.slot} err ${s.sub_vm.error} key ${s.sub_vm.error_key}")
+    } else if key == gh3.qb.qbkey("flowfail") {
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        s.career.tier = 0u32
+        s.career.slot = 1u32
+        s.career.in_song = true
+        gh3.qb.career_flow_on_failed(mut s, blob, art)
+        for _ in 0u32..60u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        report_state(mut s, blob, "fail")
+        let c = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        say("fail retry code $c song ${s.career.tier}/${s.career.slot} err ${s.sub_vm.error} key ${s.sub_vm.error_key}")
+    } else if key == gh3.qb.qbkey("flowended") {
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        s.career.tier = 0u32
+        s.career.slot = 1u32
+        s.career.in_song = true
+        gh3.qb.career_flow_on_song_ended(mut s, blob, art)
+        for _ in 0u32..60u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        report_state(mut s, blob, "ended")
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, down)
+        report_state(mut s, blob, "ended_down")
+        let c = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        say("ended new song code $c sub ${s.sub} tier ${s.career.tier}/${s.career.slot} err ${s.sub_vm.error} key ${s.sub_vm.error_key}")
+        report_state(mut s, blob, "ended_after")
+    } else if key == gh3.qb.qbkey("flowdiffaccept") {
+        let c = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        say("step code $c")
+        report_state(mut s, blob, "accept")
+    } else if key == gh3.qb.qbkey("flowdiffmove") {
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, down)
+        let c = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        say("step code $c")
+        report_state(mut s, blob, "moved")
+    } else if key == gh3.qb.qbkey("flowset") {
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        report_state(mut s, blob, "set0")
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, down)
+        say("down err ${s.sub_vm.error} key ${s.sub_vm.error_key}")
+        report_state(mut s, blob, "set_down")
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, up)
+        report_state(mut s, blob, "set_up")
+        let c = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        say("set accept code $c song ${s.career.tier}/${s.career.slot} err ${s.sub_vm.error} key ${s.sub_vm.error_key}")
+    } else if key == gh3.qb.qbkey("flowwin") {
+        let _ = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        s.career.tier = 0u32
+        s.career.slot = 0u32
+        s.career.last_score = 88238i32
+        s.career.last_base_score = 30000i32
+        s.career.last_notes_hit = 500u32
+        s.career.last_notes_total = 500u32
+        s.career.last_best_run = 120u32
+        s.career.last_health = 1.0f32
+        let r = gh3.career.song_won(mut s.vm, 1u32, 0u32, 0u32, 0u32, 88238i32, 30000i32, 500u32, 500u32)
+        s.career.result = r
+        s.career.won = true
+        gh3.qb.career_flow_on_won(mut s, blob, art)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        report_state(mut s, blob, "won")
+        let c1 = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        say("newspaper accept code $c1")
+        report_state(mut s, blob, "after_np")
+        let c2 = gh3.qb.career_flow_step(mut s, blob, art, accept)
+        for _ in 0u32..30u32 { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+        say("cash accept code $c2")
+        report_state(mut s, blob, "after_cash")
+    }
+    report(s.sub_vm, blob, art)
+    let fbvec = std.Vec.filled(518400u64, 0xff000000u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = draw(mut fb, s.sub_vm, blob, art, false)
+    say("draw sprites ${done.sprites} texts ${done.texts} unseen ${done.unseen} no texture ${done.no_texture} no font ${done.no_font}")
+    std.sys.Fs.write("career.bmp", bmp(fb)) catch { std.sys.IoError { .. } => { return 1u8 } }
+    0u8
+}
+
+fn draw_pixels(vm: gh3.qb.Vm, blob: [u8], art: [u8]) -> u32 {
+    let fbvec = std.Vec.filled(518400u64, 0xff000000u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = draw(mut fb, vm, blob, art, false)
+    done.sprites + done.texts
+}
+
+
+fn report_coop_state(mut s: gh3.qb.MenuState, blob: [u8], tag: str) needs { std.sys.Stdio } {
+    let arr = gh3.qb.global_value(s.sub_vm, gh3.qb.qbkey("ui_flow_manager_state"))
+    let st = gh3.qb.array_item(s.sub_vm, blob, arr, 0u32)
+    let st2 = gh3.qb.array_item(s.sub_vm, blob, arr, 1u32)
+    let p2 = if st2.a == 0u32 { gh3.qb.qbkey("none") } else { st2.a }
+    say("$tag flow ${st.a}/${p2} sub ${s.sub} built ${s.sub_built} kind ${s.sub_kind} error ${s.sub_vm.error} key ${s.sub_vm.error_key} elements ${gh3.qb.element_count(s.sub_vm)} coop ${s.coop.tier}/${s.coop.slot} in_song ${s.coop.in_song} movie ${s.sub_vm.movie.active}")
+}
+
+fn coop_update(mut s: gh3.qb.MenuState, blob: [u8], n: u32) {
+    for _ in 0u32..n { gh3.qb.update(mut s.sub_vm, blob, 0.0, 1.0/60.0) }
+}
+
+fn coop_to_hub(mut s: gh3.qb.MenuState, blob: [u8], art: [u8]) {
+    let accept = 1u32 << 13u32
+    coop_update(mut s, blob, 5u32)
+    let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+    let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+    coop_update(mut s, blob, 45u32)
+    let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+    let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+}
+
+fn coop_demo(blob: [u8], art: [u8], name: [u8]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let s = gh3.qb.MenuState {}
+    let accept = 1u32 << 13u32
+    let down = 1u32 << 10u32
+    say("build ${gh3.qb.menu_build(mut s, blob, art)}")
+    let ok = gh3.qb.menu_enter_coop_career_flow(mut s, blob, art)
+    say("enter coop flow $ok")
+    if !ok { return 1u8 }
+    if name.len() >= 9u64 && name[5] == 'd' && name[6] == 'i' && name[7] == 'f' {
+        // difficulty screen
+        coop_update(mut s, blob, 30u32)
+    } else if name.len() >= 10u64 && name[5] == 'c' && name[6] == 'h' && name[7] == 'a' {
+        // character select for both
+        coop_update(mut s, blob, 5u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+        coop_update(mut s, blob, 50u32)
+    } else if name.len() >= 8u64 && name[5] == 'h' && name[6] == 'u' && name[7] == 'b' {
+        coop_to_hub(mut s, blob, art)
+        coop_update(mut s, blob, 5u32)
+    } else if name.len() >= 11u64 && name[5] == 'o' && name[6] == 'u' && name[7] == 't' && name[8] == 'f' && name[10] == 't' {
+        // outfit select screen (P1)
+        coop_to_hub(mut s, blob, art)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 10u32)
+    } else if name.len() >= 10u64 && name[5] == 's' && name[6] == 't' && name[7] == 'y' {
+        // outfit style submenu: go to outfit then accept a second time
+        coop_to_hub(mut s, blob, art)
+        let k = gh3.qb.qbkey("Guitarist_axel_Outfit2_Style1")
+        gh3.qb.set_global_tag(mut s.vm, k, gh3.qb.qbkey("unlocked"), gh3.qb.int(1i32))
+        gh3.qb.set_global_tag(mut s.sub_vm, k, gh3.qb.qbkey("unlocked"), gh3.qb.int(1i32))
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 10u32)
+    } else if name.len() >= 11u64 && name[5] == 'g' && name[6] == 'u' {
+        // guitar select (finish submenu when name has 'finish')
+        coop_to_hub(mut s, blob, art)
+        let k = gh3.qb.qbkey("Instrument_Explorer_Black")
+        gh3.qb.set_global_tag(mut s.vm, k, gh3.qb.qbkey("unlocked"), gh3.qb.int(1i32))
+        gh3.qb.set_global_tag(mut s.sub_vm, k, gh3.qb.qbkey("unlocked"), gh3.qb.int(1i32))
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 5u32)
+        if name.len() >= 12u64 && name[7] == 'f' && name[8] == 'i' {
+            let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+            coop_update(mut s, blob, 10u32)
+        }
+    } else if name.len() >= 9u64 && name[5] == 'b' && name[6] == 'a' && name[7] == 's' {
+        // bass select
+        coop_to_hub(mut s, blob, art)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 10u32)
+    } else if name.len() >= 10u64 && name[5] == 'v' && name[6] == 'e' && name[7] == 'n' {
+        // venue select (after Play Show and the coop_01 movie)
+        coop_to_hub(mut s, blob, art)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+        coop_update(mut s, blob, 200u32)
+        let _ = gh3.movie.kill(mut s.sub_vm.movie, 0u32)
+        coop_update(mut s, blob, 20u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, 0u32)
+        coop_update(mut s, blob, 10u32)
+    } else if name.len() >= 12u64 && name[5] == 's' && name[6] == 'e' && name[7] == 't' && name[8] == 'l' {
+        // setlist
+        coop_to_hub(mut s, blob, art)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+        coop_update(mut s, blob, 200u32)
+        let _ = gh3.movie.kill(mut s.sub_vm.movie, 0u32)
+        coop_update(mut s, blob, 20u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, 0u32)
+        coop_update(mut s, blob, 10u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 10u32)
+    } else if name.len() >= 11u64 && name[5] == 'c' && name[6] == 'h' && name[7] == 'o' && name[8] == 'o' {
+        // choose part
+        coop_to_hub(mut s, blob, art)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+        coop_update(mut s, blob, 200u32)
+        let _ = gh3.movie.kill(mut s.sub_vm.movie, 0u32)
+        coop_update(mut s, blob, 20u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, 0u32)
+        coop_update(mut s, blob, 10u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 10u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 10u32)
+    } else if name.len() >= 10u64 && name[5] == 'p' && name[6] == 'a' && name[7] == 'u' {
+        // pause overlay during the song
+        coop_to_hub(mut s, blob, art)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+        coop_update(mut s, blob, 200u32)
+        let _ = gh3.movie.kill(mut s.sub_vm.movie, 0u32)
+        coop_update(mut s, blob, 20u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, 0u32)
+        coop_update(mut s, blob, 10u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 10u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, accept)
+        coop_update(mut s, blob, 45u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, 0u32, 0u32)
+        let _ = gh3.qb.coop_flow_pause(mut s, blob, art, 0i32)
+        coop_update(mut s, blob, 10u32)
+    } else if name.len() >= 7u64 && name[5] == 'd' && name[6] == 's' {
+        // detailed stats: MORE STATS on the win newspaper
+        s.coop.difficulty = 0u32
+        s.coop.difficulty2 = 0u32
+        s.coop.tier = 0u32
+        s.coop.slot = 0u32
+        s.coop.last_score = 2000i32
+        s.coop.last_base_score = 1000i32
+        s.coop.last_notes_hit = 100u32
+        s.coop.last_notes_total = 100u32
+        s.coop.last_best_run = 50u32
+        s.coop.last_health = 1.0f32
+        s.coop.p2_score = 2500i32
+        s.coop.p2_base_score = 1000i32
+        s.coop.p2_notes_hit = 80u32
+        s.coop.p2_notes_total = 100u32
+        s.coop.p2_best_run = 40u32
+        s.coop.p2_health = 1.0f32
+        s.coop.p1_stars = 4u32
+        s.coop.p2_stars = 4u32
+        s.coop.last_sp_phrases_hit = 3u32
+        s.coop.last_sp_phrases_total = 5u32
+        s.coop.p2_sp_phrases_hit = 2u32
+        s.coop.p2_sp_phrases_total = 4u32
+        s.coop.last_section_count = 3u32
+        s.coop.p2_section_count = 3u32
+        for i in 0u32..3u32 {
+            s.coop.last_section_hits[i.to_u64()] = i + 1u32
+            s.coop.last_section_max[i.to_u64()] = 4u32
+            s.coop.p2_section_hits[i.to_u64()] = 3u32 - i
+            s.coop.p2_section_max[i.to_u64()] = 4u32
+        }
+        let r = gh3.coopcareer.song_won(mut s.vm, 1u32, 0u32, 0u32, 0u32, 0u32,
+            2000i32, 1000i32, 100u32, 100u32, gh3.coopcareer.PART_GUITAR, 2500i32, 1000i32)
+        s.coop.result = r
+        s.coop.won = true
+        gh3.qb.coop_flow_on_won(mut s, blob, art)
+        coop_update(mut s, blob, 5u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, down, 0u32)
+        let _ = gh3.qb.coop_flow_step(mut s, blob, art, accept, 0u32)
+        coop_update(mut s, blob, 30u32)
+    } else {
+        coop_update(mut s, blob, 30u32)
+    }
+    report_coop_state(mut s, blob, "coop")
+    report(s.sub_vm, blob, art)
+    let fbvec = std.Vec.filled(518400u64, 0xff000000u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let done = draw(mut fb, s.sub_vm, blob, art, false)
+    say("draw sprites ${done.sprites} texts ${done.texts} unseen ${done.unseen} no texture ${done.no_texture} no font ${done.no_font}")
+    std.sys.Fs.write("career.bmp", bmp(fb)) catch { std.sys.IoError { .. } => { return 1u8 } }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        say("sizes vm ${std.mem.size_of<gh3.qb.Vm>()} menu ${std.mem.size_of<gh3.qb.MenuState>()} game ${std.mem.size_of<gh3.Game>()}")
+        let blob = std.sys.Fs.read("assets/qb.bin") catch { std.sys.IoError { .. } => { return 1u8 } }
+        let art = std.sys.Fs.read("assets/art.bin") catch { std.sys.IoError { .. } => { return 1u8 } }
+        let which = std.sys.Fs.read("case.txt") catch { std.sys.IoError { .. } => { return 2u8 } }
+        if which.len() > 3u64 && which[0] == 'f' && which[1] == 'l' && which[2] == 'o' && which[3] == 'w' {
+            return flow_demo(blob, art, which)
+        }
+        if which.len() > 4u64 && which[0] == 'c' && which[1] == 'o' && which[2] == 'o' && which[3] == 'p' {
+            return coop_demo(blob, art, which)
+        }
+        let vm = gh3.qb.Vm {}
+        gh3.qb.init(mut vm, blob)
+        say("init error ${vm.error} key ${vm.error_key}")
+        gh3.career.ensure_tags(mut vm)
+        say("tags error ${vm.error} key ${vm.error_key} tags ${vm.tag_count}")
+        gh3.menuscript.add_textures(mut vm, art)
+        gh3.qb.add_element(mut vm, gh3.qb.qbkey("root_window"))
+        gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("setup_user_option_tags"))
+        say("opts error ${vm.error} key ${vm.error_key}")
+        gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("setup_store_tags"))
+        say("store error ${vm.error} key ${vm.error_key}")
+        gh3.career.ensure_tags(mut vm)
+        say("tags2 error ${vm.error} key ${vm.error_key} tags ${vm.tag_count}")
+        setg(mut vm, "game_mode", gh3.qb.name(gh3.qb.qbkey("p1_career")))
+        setg(mut vm, "current_difficulty", gh3.qb.name(gh3.qb.qbkey("easy")))
+        setg(mut vm, "current_difficulty2", gh3.qb.name(gh3.qb.qbkey("easy")))
+        setg(mut vm, "current_song", gh3.qb.name(gh3.qb.qbkey("slowride")))
+        setg(mut vm, "current_level", gh3.qb.name(gh3.qb.qbkey("load_z_party")))
+        setg(mut vm, "current_band", gh3.qb.int(1i32))
+        setg(mut vm, "is_network_game", gh3.qb.int(0i32))
+        setg(mut vm, "is_demo_mode", gh3.qb.int(0i32))
+        setg(mut vm, "end_credits", gh3.qb.int(0i32))
+        setg(mut vm, "current_num_players", gh3.qb.int(1i32))
+        setg(mut vm, "max_num_players", gh3.qb.int(2i32))
+        setg(mut vm, "player1_device", gh3.qb.int(0i32))
+        setg(mut vm, "player2_device", gh3.qb.int(1i32))
+        setg(mut vm, "primary_controller", gh3.qb.int(0i32))
+        setg(mut vm, "progression_unlocked_guitar", gh3.qb.int(-1i32))
+        setg(mut vm, "progression_got_sponsored_last_song", gh3.qb.int(0i32))
+        setg(mut vm, "progression_play_completion_movie", gh3.qb.int(0i32))
+        setg(mut vm, "progression_unlock_tier_last_song", gh3.qb.int(0i32))
+        // player1_status fields the reward screens read.
+        let p1 = gh3.qb.qbkey("player1_status")
+            let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("score"), gh3.qb.int(88238i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("base_score"), gh3.qb.int(30000i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("stars"), gh3.qb.int(5i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("new_cash"), gh3.qb.int(300i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("notes_hit"), gh3.qb.int(500i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("total_notes"), gh3.qb.int(500i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("best_run"), gh3.qb.int(120i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("current_health"), gh3.qb.float(1.0f32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("character_id"), gh3.qb.name(gh3.qb.qbkey("axel")))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("outfit"), gh3.qb.int(1i32))
+        let _ = gh3.qb.set_global_member(mut vm, blob, p1, gh3.qb.qbkey("style"), gh3.qb.int(1i32))
+        // A couple of finished songs so the setlist shows stars and score.
+        eq(mut vm, blob, "career_song1_tier1", "stars", 5i32)
+        eq(mut vm, blob, "career_song1_tier1", "score", 88238i32)
+        eq(mut vm, blob, "career_song1_tier1", "percent100", 1i32)
+        gh3.qb.set_global_tag(mut vm, gh3.qb.qbkey("Progression"), gh3.qb.qbkey("boss_song"), gh3.qb.name(gh3.qb.qbkey("bosstom")))
+        let manager = which.len() > 2u64 && which[0] == 'm' && which[1] == 'a' && which[2] == 'n'
+        let script = if manager { "start_flow_manager" }
+            else if which.len() > 2u64 && which[0] == 's' && which[1] == 'e' && which[2] == 't' { "create_setlist_menu" }
+            else if which.len() > 0u64 && which[0] == 's' { "create_song_ended_menu" }
+            else if which.len() > 0u64 && which[0] == 'f' { "create_fail_song_menu" }
+            else if which.len() > 0u64 && which[0] == 'n' { "create_newspaper_menu" }
+            else if which.len() > 0u64 && which[0] == 'c' { "create_cash_reward_menu" }
+            else if which.len() > 0u64 && which[0] == 'e' { "create_encore_confirmation_menu" }
+            else if which.len() > 1u64 && which[0] == 'b' && which[1] == 'a' { "create_battle_helper_menu" }
+            else if which.len() > 0u64 && which[0] == 'b' { "create_boss_confirmation_screen" }
+            else { "create_select_difficulty_menu" }
+        if manager {
+            gh3.qb.arg(mut vm, gh3.qb.qbkey("flow_state"), gh3.qb.name(gh3.qb.qbkey("career_select_difficulty_fs")))
+            gh3.qb.arg(mut vm, gh3.qb.qbkey("player"), gh3.qb.int(1i32))
+        }
+        gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey(script))
+        // Let the create scripts get past their intro waits.
+        for _ in 0u32..120u32 {
+            if vm.error != gh3.qb.OK { break }
+            gh3.qb.update(mut vm, blob, 0.0f32, 1.0f32 / 60.0f32)
+        }
+        say("case $which script $script error ${vm.error} key ${vm.error_key} elements ${gh3.qb.element_count(vm)} threads ${gh3.qb.running(vm)}")
+        say("tags ${vm.tag_count} rstr ${vm.rstr_count} steps ${vm.steps}")
+        report(vm, blob, art)
+        let fbvec = std.Vec.filled(518400u64, 0xff000000u32)
+        let fb = std.Vec.view_of_mut(mut fbvec)
+        let done = draw(mut fb, vm, blob, art, false)
+        say("sprites ${done.sprites} texts ${done.texts} unseen ${done.unseen} no texture ${done.no_texture} no font ${done.no_font}")
+        std.sys.Fs.write("career.bmp", bmp(fb)) catch { std.sys.IoError { .. } => { return 1u8 } }
+        0u8
+    }
+}
+

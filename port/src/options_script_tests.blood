@@ -1,0 +1,244 @@
+namespace gh3.optionsscript
+
+// The disc's `create_options_menu` run through gh3.qb, the element tree it
+// makes, the focus handler's highlight bar, the floating monster thread and
+// drawing it with a made-up white art.bin. tools/options_preview.sh draws the
+// real art.
+
+const DT: f32 = 1.0f32 / 60.0f32
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.01f32 && b - a < 0.01f32 }
+
+fn key(s: str) -> u32 { gh3.qb.qbkey(s) }
+
+fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+fn by_id(vm: gh3.qb.Vm, name: str) -> gh3.qb.Element { gh3.qb.element(vm, key(name)) }
+
+/// An art.bin of every image, 256 x 512 white pixels each, all sharing one
+/// pixel buffer.
+fn art_white() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64 + gh3.art.IMAGE_COUNT.to_u64() * 16u64 + 256u64 * 512u64 * 4u64)
+    out.push('G')
+    out.push('H')
+    out.push('3')
+    out.push('A')
+    out.push_u32_le(gh3.art.IMAGE_COUNT)
+    let pixels = 8u32 + gh3.art.IMAGE_COUNT * 16u32
+    for _ in 0u32..gh3.art.IMAGE_COUNT {
+        out.push_u32_le(0u32)
+        out.push_u32_le(256u32 | (512u32 << 16u32))
+        out.push_u32_le(pixels)
+        out.push_u32_le(0u32)
+    }
+    for _ in 0u64..256u64 * 512u64 { out.push_u32_le(0xffffffffu32) }
+    out
+}
+
+fn count_pixels(fb: [u32], want: u32) -> u32 {
+    let n = 0u32
+    for c in fb { if c == want { n += 1u32 } }
+    n
+}
+
+test "create_options_menu from the disc builds the options menu" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    assert build(mut vm, blob, art)
+    assert vm.error == gh3.qb.OK
+    assert gh3.qb.element_count(vm) == 40u32
+    assert gh3.qb.running(vm) == 1u32   // anim_float
+    assert vm.events == 1u32 && vm.last_event == key("focus") && vm.last_event_target == key("om_text_1")
+
+    // The globals the script changed directly or through set_focus/unfocus.
+    assert gh3.qb.number(gh3.qb.global_value(vm, key("options_for_manage_band"))) == 0.0
+    assert gh3.qb.number(gh3.qb.global_value(vm, key("current_num_players"))) == 1.0
+    assert gh3.qb.number(gh3.qb.global_value(vm, key("options_menu_index"))) == 1.0
+    assert gh3.qb.number(gh3.qb.global_value(vm, key("menu_options_current_index"))) == 1.0
+
+    // The container at (-20, -20) scaled 1.1, and create_menu_backdrop's
+    // Venue_BG backdrop.
+    let box = by_id(vm, "om_container")
+    assert box.kind == gh3.qb.KIND_CONTAINER && box.parent == key("root_window")
+    assert near(box.x, -20.0) && near(box.y, -20.0) && near(box.scale_x, 1.1) && near(box.scale_y, 1.1)
+    let bd = by_id(vm, "menu_backdrop")
+    assert bd.kind == gh3.qb.KIND_SPRITE && bd.parent == key("menu_backdrop_container")
+    assert bd.texture == key("Venue_BG") && near(bd.x, 640.0) && near(bd.y, 360.0)
+    assert near(bd.dims_x, 1280.0) && near(bd.dims_y, 720.0) && bd.z_priority == 0.0
+
+    // The poster, the highlight sprite and the monster, all children of the
+    // scaled container. The poster is at (640, 340) in the container: placed
+    // at (-20 + 640*1.1, -20 + 340*1.1) = (684, 354).
+    let found_poster = false
+    let found_title = 0u32
+    let found_menu = 0u32
+    let found_tape = 0u32
+    let found_pill = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_SPRITE && e.texture == key("options_main_poster") {
+            found_poster = true
+            assert e.parent == box.id && near(e.x, 640.0) && near(e.y, 340.0)
+            assert near(e.dims_x, 600.0) && near(e.dims_y, 600.0) && near(e.rot_angle, 3.0)
+            assert near(gh3.qb.placed(vm, e.id).x, 684.0) && near(gh3.qb.placed(vm, e.id).y, 354.0)
+        }
+        if e.kind == gh3.qb.KIND_TEXT {
+            // The missing fonts text_A11_Large and text_a5 fall back to
+            // text_a4 as the original's CTextElement::SetFont does.
+            assert e.font != key("text_A11_Large") && e.font != key("text_a5")
+            if e.parent == box.id && near(e.scale_x, 1.9) { found_title += 1u32 }
+            if e.parent == box.id && e.font == key("text_a4") && e.scale_x < 1.0 { found_menu += 1u32 }
+        }
+        if e.kind == gh3.qb.KIND_SPRITE && e.parent == box.id &&
+            (e.texture == key("tape_H_03") || e.texture == key("tape_H_04") || e.texture == key("tape_V_02")) {
+            found_tape += 1u32
+        }
+        if e.kind == gh3.qb.KIND_SPRITE && e.parent == key("user_control_container") {
+            found_pill += 1u32
+        }
+    }
+    assert found_poster
+    assert found_title == 2u32 && found_menu == 9u32
+
+    // LaunchEvent focus ran options_menu_hilight on om_text_1: gettags read its
+    // tags, GetScreenElementProps its position, and it moved the highlight bar
+    // to bg_pos (507, 206) with bg_dims (182, 38); retail_menu_focus focused
+    // the text to $menu_focus_color [220 220 220 255] halved.
+    let bg = by_id(vm, "om_black_bg")
+    assert bg.kind == gh3.qb.KIND_SPRITE && bg.texture == key("options_main_highlight")
+    assert near(bg.x, 507.0) && near(bg.y, 206.0) && near(bg.dims_x, 182.0) && near(bg.dims_y, 38.0)
+    assert bg.z_priority == 9.0 && near(bg.rot_angle, 3.0)
+    assert bg.rgba == (25u32 | (127u32 << 24u32))
+    let t1 = by_id(vm, "om_text_1")
+    assert t1.kind == gh3.qb.KIND_TEXT && t1.parent == box.id && t1.font == key("text_a4")
+    assert near(t1.scale_x, 0.76) && near(t1.rot_angle, 3.0)
+    // text_a4 metrics: "AUDIO" at 0.76 measures 96.14 placed (scale 1.1).
+    assert near(t1.dims_x, 115.0) && near(gh3.qb.placed(vm, t1.id).x, 534.4)
+    assert near(gh3.qb.placed(vm, t1.id).x, 534.4) && near(gh3.qb.placed(vm, t1.id).y, 207.7)
+    assert t1.rgba == (110u32 | (110u32 << 8u32) | (110u32 << 16u32) | (127u32 << 24u32))
+    assert gh3.qb.pair_x(gh3.qb.tag(vm, t1.id, key("bg_pos"))) == 507.0
+    assert gh3.qb.pair_y(gh3.qb.tag(vm, t1.id, key("bg_pos"))) == 206.0
+    assert gh3.qb.pair_x(gh3.qb.tag(vm, t1.id, key("bg_dims"))) == 182.0
+    assert gh3.qb.pair_y(gh3.qb.tag(vm, t1.id, key("bg_dims"))) == 38.0
+    // Empty saveload_props/demo_mode_disable structs add no tags.
+    assert gh3.qb.tag_count(vm, by_id(vm, "om_text_5").id) == 2u32
+    assert gh3.qb.tag_count(vm, by_id(vm, "om_text_6").id) == 2u32
+
+    let t2 = by_id(vm, "om_text_2")
+    assert near(t2.scale_x, 0.9) && near(gh3.qb.placed(vm, t2.id).x, 532.2) &&
+        near(gh3.qb.placed(vm, t2.id).y, 255.0)
+    let t9 = by_id(vm, "om_text_9")
+    assert near(t9.scale_x, 0.6) && near(gh3.qb.placed(vm, t9.id).x, 510.2) &&
+        near(gh3.qb.placed(vm, t9.id).y, 591.6)
+
+    // The two OPTIONS titles: text_A11_Large (fallback text_a4) at 1.9, rot
+    // (3-3)=0 and (3-2)=1.
+    let title0 = false
+    let title1 = false
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_TEXT && e.parent == box.id && near(e.scale_x, 1.9) {
+            assert e.font == key("text_a4")
+            if near(e.rot_angle, 0.0) && e.z_priority == 10.0 {
+                title0 = true
+                assert e.rgba == (25u32 | (127u32 << 24u32))
+                assert near(e.dims_x, 154.0)
+            } else if near(e.rot_angle, 1.0) && e.z_priority == 9.0 {
+                title1 = true
+                assert e.rgba == (80u32 | (65u32 << 8u32) | (52u32 << 16u32) | (127u32 << 24u32))
+            }
+        }
+    }
+    assert title0 && title1
+
+    // The monster floats: anim_float starts a relative +20 ease_in morph over
+    // 0.5 s; the thread is still running.
+    let mon = by_id(vm, "options_monster")
+    assert mon.kind == gh3.qb.KIND_SPRITE && mon.texture == key("options_main_monster")
+    assert mon.parent == box.id && near(mon.x, 735.0) && near(mon.y, 320.0)
+    assert near(mon.dims_x, 256.0) && near(mon.dims_y, 512.0)
+    assert mon.z_priority == 15.0 && near(mon.rot_angle, 3.0) && mon.morphing
+    assert near(mon.target_y, 340.0) && near(mon.time, 0.5) && mon.motion == gh3.qb.EASE_IN
+
+    // Three tapes, each with a 50% black shadow child at +5,+5 (stored alpha
+    // 128 halved to 64), and nine helper pill sprites (3 bodies + 6 ends).
+    let tape_parents = 0u32
+    let tape_shadows = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_SPRITE && e.parent == box.id && e.z_priority == 20.0 {
+            tape_parents += 1u32
+        }
+        if e.kind == gh3.qb.KIND_SPRITE && e.parent != box.id && e.parent != key("user_control_container") &&
+            e.parent != key("menu_backdrop_container") && e.z_priority == 19.0 {
+            tape_shadows += 1u32
+            assert near(e.x, 5.0) && near(e.y, 5.0) && e.rgba == 0x40000000u32
+        }
+    }
+    assert tape_parents == 3u32 && tape_shadows == 3u32
+    assert found_tape == 3u32
+    assert found_pill == 9u32
+
+    // The host's helper pills: three labels in text_a4 and three button
+    // glyphs in buttonsps2 (\b4, \b5, \bb).
+    let labels = 0u32
+    let buttons = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.kind == gh3.qb.KIND_TEXT && e.parent == key("user_control_container") {
+            if e.font == key("text_a4") { labels += 1u32 }
+            if e.font == key("buttonsps2") { buttons += 1u32 }
+        }
+    }
+    assert labels == 3u32 && buttons == 3u32
+}
+
+test "anim_float moves the monster, loops and keeps the thread alive" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = Vec.new<u8>()
+    let vm = gh3.qb.Vm {}
+    assert build(mut vm, blob, art)
+    // The first half-second ease_in morph reaches +20 and the loop then asks
+    // for a relative -40 (target 340 - 40 = 300).
+    for _ in 1u32..=40u32 {
+        gh3.qb.update(mut vm, blob, 1000.0, DT)
+        assert vm.error == gh3.qb.OK
+    }
+    let mon = by_id(vm, "options_monster")
+    assert near(mon.target_y, 300.0)
+    assert mon.y > 300.0 && mon.y < 340.0
+    assert gh3.qb.running(vm) == 1u32
+    for _ in 1u32..=200u32 {
+        gh3.qb.update(mut vm, blob, 1000.0, DT)
+        assert vm.error == gh3.qb.OK
+    }
+    assert gh3.qb.running(vm) == 1u32
+    let later = by_id(vm, "options_monster")
+    assert later.y > 300.0 && later.y < 340.0
+}
+
+test "options menu drawing: outlines and a white atlas" {
+    let blob = provide { std.sys.Host } { file("assets/qb.bin")? }
+    let art = art_white()
+    let vm = gh3.qb.Vm {}
+    assert build(mut vm, blob, art)
+    assert vm.error == gh3.qb.OK
+    let fbvec = std.Vec.filled(518400u64, 0u32)
+    let fb = std.Vec.view_of_mut(mut fbvec)
+    let outlines = gh3.menuscript.draw(mut fb, vm, blob, art, true)
+    // 19 sprites and 17 texts (the 6 helper texts plus the 2 titles and 9 menu
+    // rows, whose missing fonts fell back to text_a4).
+    assert outlines.sprites == 19u32 && outlines.texts == 17u32 && outlines.unseen == 0u32
+    assert outlines.no_texture == 0u32 && outlines.no_font == 0u32
+    let out_pixels = fb.len().to_u32() - count_pixels(fb, 0u32)
+    assert out_pixels > 100u32
+    gh3.draw.clear(mut fb, 0u32)
+    let drawn = gh3.menuscript.draw(mut fb, vm, blob, art, false)
+    assert drawn.sprites == 19u32 && drawn.texts == 17u32
+    assert drawn.no_texture == 0u32 && drawn.no_font == 0u32
+    // The white Venue_BG atlas covers the frame (alpha 127/128, so not pure
+    // white), with the poster, tapes and text over it.
+    assert count_pixels(fb, 0u32) < 1000u32
+    assert count_pixels(fb, 0xffffffffu32) < 518400u32
+}

@@ -1,0 +1,1551 @@
+namespace gh3.qb
+
+// The disc's co-op career screens run in MenuState.sub_vm through the real
+// flow manager (start_flow_manager / ui_flow_manager_respond_to_action), the
+// same way career_script.blood runs the single-player career. The screens are
+// the original coop_career_* flow states (docs/CAREER.md lists what runs).
+//
+// The co-op flow manager has one slot per player (ui_flow_manager_state[0]
+// and [1]): the split-off character select/hub states start a second flow for
+// player 2 in the same VM, so both players drive their own menus at once.
+// The VM is kept across menu-internal transitions; only external entries
+// (opening, a result fallback for tests/preview) build a fresh one.
+
+fn coop_venue_level_key(tier: u32) -> u32 {
+    let vi = gh3.campaign.TIER_VENUE[gh3.coopcareer.tier_ci(tier).to_u64()]
+    if vi == 1u32 { ckey("load_z_dive") } else if vi == 2u32 { ckey("load_z_video") }
+    else if vi == 3u32 { ckey("load_z_artdeco") } else if vi == 4u32 { ckey("load_z_prison") }
+    else if vi == 5u32 { ckey("load_z_wikker") } else if vi == 6u32 { ckey("load_z_budokan") }
+    else if vi == 7u32 { ckey("load_z_hell") } else { ckey("load_z_party") }
+}
+
+fn coop_status_set(mut vm: Vm, blob: [u8], which: str, field: str, v: Value) {
+    let _ = set_global_member(mut vm, blob, ckey(which), ckey(field), v)
+}
+
+fn coop_status_field(vm: Vm, blob: [u8], which: str, field: str) -> Value {
+    global_field(vm, blob, ckey(which), ckey(field))
+}
+
+fn coop_player_string(p: u32) -> str { if p == 2u32 { "player2_status" } else { "player1_status" } }
+fn coop_params_string(p: u32) -> str { if p == 2u32 { "player2_character_params" } else { "player1_character_params" } }
+
+fn coop_result_cursor(s: MenuState) -> (u32, u32) {
+    if s.coop.result.focus_valid {
+        if s.coop.result.tier_unlocked != 0u32 {
+            return (s.coop.result.tier_unlocked - 1u32, s.coop.result.focus_slot)
+        }
+        return (s.coop.tier, s.coop.result.focus_slot)
+    }
+    (s.coop.tier, s.coop.slot)
+}
+
+fn coop_state_player(s: MenuState, blob: [u8], player: u32) -> u32 {
+    let arr = global_value(s.sub_vm, ckey("ui_flow_manager_state"))
+    if arr.kind != ARRAY || arr.b <= (player - 1u32) { return 0u32 }
+    let v = array_item(s.sub_vm, blob, arr, player - 1u32)
+    if v.kind == NAME { v.a } else { 0u32 }
+}
+
+fn coop_is_player_state(st: u32) -> bool {
+    st == ckey("coop_career_character_select_fs") || st == ckey("coop_career_character_hub_fs") ||
+    st == ckey("coop_career_select_outfit_fs") || st == ckey("coop_career_select_style_fs") ||
+    st == ckey("coop_career_select_guitar_fs") || st == ckey("coop_career_select_bass_fs") ||
+    st == ckey("coop_career_select_guitar_finish_fs")
+}
+
+fn coop_is_menu_state_key(st: u32) -> bool {
+    st == ckey("coop_career_select_difficulty_fs") || coop_is_player_state(st) ||
+    st == ckey("coop_career_select_venue_fs") || st == ckey("coop_career_setlist_fs") ||
+    st == ckey("coop_career_choose_part_fs")
+}
+
+fn coop_is_pause_overlay_key(st: u32) -> bool {
+    st == ckey("coop_career_pause_fs") || st == ckey("coop_career_pause_options_fs") ||
+    st == ckey("coop_career_restart_warning_fs") || st == ckey("coop_career_quit_warning_fs") ||
+    st == ckey("coop_career_practice_warning_fs") ||
+    st == ckey("coop_career_audio_settings_fs") || st == ckey("coop_career_video_settings_fs") ||
+    st == ckey("coop_career_controller_settings_fs") ||
+    st == ckey("coop_career_lefty_flip_warning") ||
+    st == ckey("coop_career_controller_settings_lefty_flip_warning") ||
+    st == ckey("coop_career_calibrate_lag_warning") ||
+    st == ckey("coop_career_controller_settings_calibrate_lag_warning") ||
+    st == ckey("coop_career_calibrate_lag_fs") ||
+    st == ckey("coop_career_calibrate_autosave_fs") ||
+    st == ckey("calibrate_whammy_bar_fs") ||
+    st == ckey("calibrate_star_power_trigger_fs") ||
+    st == ckey("coop_career_song_ended_fs")
+}
+
+pub fn coop_flow_is_menu_state(s: MenuState, blob: [u8]) -> bool {
+    if !s.sub_built || s.sub_kind != SUB_COOP_CAREER { return false }
+    coop_is_menu_state_key(flow_state_key(s, blob))
+}
+
+pub fn coop_flow_is_pause_overlay(s: MenuState, blob: [u8]) -> bool {
+    if !s.sub_built || s.sub_kind != SUB_COOP_CAREER { return false }
+    coop_is_pause_overlay_key(flow_state_key(s, blob))
+}
+
+pub fn coop_flow_is_ended_screen(s: MenuState, blob: [u8]) -> bool {
+    s.sub_built && s.sub_kind == SUB_COOP_CAREER &&
+        flow_state_key(s, blob) == ckey("coop_career_song_ended_fs")
+}
+
+fn coop_part_from_name(v: Value) -> u32 {
+    if v.kind == NAME && v.a == ckey("rhythm") { gh3.coopcareer.PART_RHYTHM }
+    else { gh3.coopcareer.PART_GUITAR }
+}
+
+fn coop_read_parts(s: MenuState, blob: [u8]) -> (u32, u32) {
+    let p1 = coop_status_field(s.sub_vm, blob, "player1_status", "part")
+    let p2 = coop_status_field(s.sub_vm, blob, "player2_status", "part")
+    (coop_part_from_name(p1), coop_part_from_name(p2))
+}
+
+// --- player status / script globals ---------------------------------------
+
+fn coop_seed_status_player(mut s: MenuState, blob: [u8], p: u32) {
+    let params = coop_params_string(p)
+    let which = coop_player_string(p)
+    let c = s.coop
+    let cid = tag_name(s.vm, params, "character_id")
+    if cid == 0u32 { cid = ckey("axel") }
+    let inst = tag_name(s.vm, params, "instrument_id")
+    if inst == 0u32 { inst = ckey(gh3.campaign.ITEM_ID[gh3.campaign.DEFAULT_GUITAR]) }
+    let outfit = tag_i32(s.vm, params, "outfit")
+    if outfit <= 0i32 { outfit = 1i32 }
+    let style = tag_i32(s.vm, params, "style")
+    if style <= 0i32 { style = 1i32 }
+    coop_status_set(mut s.sub_vm, blob, which, "character_id", name(cid))
+    coop_status_set(mut s.sub_vm, blob, which, "instrument_id", name(inst))
+    coop_status_set(mut s.sub_vm, blob, which, "outfit", int(outfit))
+    coop_status_set(mut s.sub_vm, blob, which, "style", int(style))
+    coop_status_set(mut s.sub_vm, blob, which, "controller", int((p - 1u32).cast_signed()))
+    coop_status_set(mut s.sub_vm, blob, which, "player", int(p.cast_signed()))
+    let part = if p == 2u32 { c.p2_part } else { c.p1_part }
+    coop_status_set(mut s.sub_vm, blob, which, "part",
+        name(if part == gh3.coopcareer.PART_RHYTHM { ckey("rhythm") } else { ckey("guitar") }))
+    let sp_hit = if p == 2u32 { c.p2_sp_phrases_hit } else { c.last_sp_phrases_hit }
+    let sp_total = if p == 2u32 { c.p2_sp_phrases_total } else { c.last_sp_phrases_total }
+    coop_status_set(mut s.sub_vm, blob, which, "sp_phrases_hit", int(sp_hit.cast_signed()))
+    coop_status_set(mut s.sub_vm, blob, which, "sp_phrases_total", int(sp_total.cast_signed()))
+    if p == 2u32 {
+        coop_status_set(mut s.sub_vm, blob, which, "score", int(c.p2_score))
+        coop_status_set(mut s.sub_vm, blob, which, "base_score", int(c.p2_base_score))
+        coop_status_set(mut s.sub_vm, blob, which, "stars", int(c.p2_stars.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "new_cash", int(0i32))
+        coop_status_set(mut s.sub_vm, blob, which, "notes_hit", int(c.p2_notes_hit.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "total_notes", int(c.p2_notes_total.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "best_run", int(c.p2_best_run.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "current_health", float(c.p2_health))
+        coop_status_set(mut s.sub_vm, blob, which, "band_member", name(ckey("bassist")))
+    } else {
+        coop_status_set(mut s.sub_vm, blob, which, "score", int(c.last_score))
+        coop_status_set(mut s.sub_vm, blob, which, "base_score", int(c.last_base_score))
+        coop_status_set(mut s.sub_vm, blob, which, "stars", int(c.p1_stars.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "new_cash", int(c.result.cash.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "notes_hit", int(c.last_notes_hit.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "total_notes", int(c.last_notes_total.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "best_run", int(c.last_best_run.cast_signed()))
+        coop_status_set(mut s.sub_vm, blob, which, "current_health", float(c.last_health))
+        coop_status_set(mut s.sub_vm, blob, which, "band_member", name(ckey("guitarist")))
+    }
+}
+
+fn coop_seed_detailed_stats(mut s: MenuState, blob: [u8]) {
+    let hits1: [u32; 48] = [0u32; 48]
+    let max1: [u32; 48] = [0u32; 48]
+    let hits2: [u32; 48] = [0u32; 48]
+    let max2: [u32; 48] = [0u32; 48]
+    for i in 0u64..48u64 {
+        hits1[i] = s.coop.last_section_hits[i]
+        max1[i] = s.coop.last_section_max[i]
+        hits2[i] = s.coop.p2_section_hits[i]
+        max2[i] = s.coop.p2_section_max[i]
+    }
+    let n1 = s.coop.last_section_count
+    let n2 = s.coop.p2_section_count
+    if n1 == 0u32 && n2 != 0u32 { n1 = n2 }
+    if n2 == 0u32 && n1 != 0u32 { n2 = n1 }
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats"), hits1, n1)
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats_max"), max1, n1)
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p2_last_song_detailed_stats"), hits2, n2)
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p2_last_song_detailed_stats_max"), max2, n2)
+}
+
+fn coop_clear_detailed_stats(mut s: MenuState, blob: [u8]) {
+    let z: [u32; 48] = [0u32; 48]
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats"), z, 0u32)
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p1_last_song_detailed_stats_max"), z, 0u32)
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p2_last_song_detailed_stats"), z, 0u32)
+    let _ = gh3.qb.set_global_int_array(mut s.sub_vm, blob, ckey("p2_last_song_detailed_stats_max"), z, 0u32)
+}
+
+fn coop_item_key(item: u32) -> Value {
+    if item == gh3.career.NONE_ITEM || item >= gh3.campaign.ITEMS { return int(-1i32) }
+    name(ckey(gh3.campaign.ITEM_ID[item.to_u64()]))
+}
+
+fn coop_seed_progression_result(mut s: MenuState, blob: [u8]) {
+    let r = s.coop.result
+    let c = s.coop
+    let beat_game = if c.won && r.career_complete { 1i32 } else { 0i32 }
+    let unlocked_tier = if c.won && r.tier_unlocked != 0u32 { 1i32 } else { 0i32 }
+    let sponsored = if c.won && r.sponsored { 1i32 } else { 0i32 }
+    let completion_movie = if c.won && r.movie_unlocked { 1i32 } else { 0i32 }
+    let completion_tier = if r.tier_complete != 0u32 { r.tier_complete } else { c.tier + 1u32 }
+    setgn(mut s.sub_vm, "progression_beat_game_last_song", int(beat_game))
+    setgn(mut s.sub_vm, "progression_unlock_tier_last_song", int(unlocked_tier))
+    setgn(mut s.sub_vm, "progression_got_sponsored_last_song", int(sponsored))
+    setgn(mut s.sub_vm, "progression_play_completion_movie", int(completion_movie))
+    setgn(mut s.sub_vm, "progression_completion_tier", int(completion_tier.cast_signed()))
+    let g1 = if c.won { r.item1 } else { gh3.career.NONE_ITEM }
+    let g2 = if c.won { r.item2 } else { gh3.career.NONE_ITEM }
+    setgn(mut s.sub_vm, "progression_unlocked_guitar", coop_item_key(g1))
+    setgn(mut s.sub_vm, "progression_unlocked_guitar2", coop_item_key(g2))
+    let unlock_type = ckey("guitar")
+    if g1 != gh3.career.NONE_ITEM && g1 < gh3.campaign.ITEMS &&
+        gh3.campaign.ITEM_KIND[g1.to_u64()] == gh3.campaign.KIND_SECRET_BASS {
+        unlock_type = ckey("bass")
+    } else if g2 != gh3.career.NONE_ITEM && g2 < gh3.campaign.ITEMS &&
+        gh3.campaign.ITEM_KIND[g2.to_u64()] == gh3.campaign.KIND_SECRET_BASS {
+        unlock_type = ckey("bass")
+    }
+    setgn(mut s.sub_vm, "progression_unlocked_type", name(unlock_type))
+    let level = if unlocked_tier != 0i32 {
+        coop_venue_level_key(r.tier_unlocked - 1u32)
+    } else if c.level != 0u32 { c.level }
+    else { coop_venue_level_key(c.tier) }
+    if unlocked_tier != 0i32 { s.coop.level = level }
+    s.level = level
+    setgn(mut s.sub_vm, "current_level", name(level))
+    setgn(mut s.sub_vm, "g_last_venue_selected", name(level))
+    if s.built { gh3.venue.set_vm_level(mut s.vm, level) }
+    coop_seed_status_player(mut s, blob, 1u32)
+    coop_seed_status_player(mut s, blob, 2u32)
+}
+
+/// Globals only (tags are copied separately through copy_tag_store).
+fn coop_seed_globals(mut s: MenuState, blob: [u8], prev_tier1: u32, prev_song: u32) {
+    let c = s.coop
+    let song = gh3.coopcareer.tier_song(c.tier, c.slot)
+    let level = if c.level != 0u32 { c.level } else { coop_venue_level_key(c.tier) }
+    s.level = level
+    setgn(mut s.sub_vm, "game_mode", name(ckey("p2_career")))
+    setgn(mut s.sub_vm, "current_difficulty", diff_value(c.difficulty))
+    setgn(mut s.sub_vm, "current_difficulty2", diff_value(c.difficulty2))
+    setgn(mut s.sub_vm, "current_band", int(c.band.cast_signed()))
+    setgn(mut s.sub_vm, "current_song", name(song_name_key(song)))
+    setgn(mut s.sub_vm, "current_song_qpak", name(ckey("none")))
+    setgn(mut s.sub_vm, "current_level", name(level))
+    setgn(mut s.sub_vm, "g_last_venue_selected", name(level))
+    setgn(mut s.sub_vm, "current_tab", name(ckey("tab_setlist")))
+    setgn(mut s.sub_vm, "current_transition", name(ckey("none")))
+    setgn(mut s.sub_vm, "is_network_game", int(0i32))
+    setgn(mut s.sub_vm, "is_demo_mode", int(0i32))
+    setgn(mut s.sub_vm, "end_credits", int(0i32))
+    setgn(mut s.sub_vm, "current_num_players", int(2i32))
+    setgn(mut s.sub_vm, "max_num_players", int(2i32))
+    setgn(mut s.sub_vm, "primary_controller", int(0i32))
+    setgn(mut s.sub_vm, "player1_device", int(0i32))
+    setgn(mut s.sub_vm, "player2_device", int(1i32))
+    setgn(mut s.sub_vm, "last_start_pressed_device", int(c.pause_device))
+    setgn(mut s.sub_vm, "show_boss_helper_screen", int(0i32))
+    setgn(mut s.sub_vm, "menu_flow_locked", int(0i32))
+    setgn(mut s.sub_vm, "transitions_locked", int(0i32))
+    setgn(mut s.sub_vm, "menu_flow_play_sound", int(1i32))
+    setgn(mut s.sub_vm, "disable_menu_sounds", int(0i32))
+    setgn(mut s.sub_vm, "isMenuMusicOn", int(1i32))
+    setgn(mut s.sub_vm, "old_song", name(ckey("none")))
+    setgn(mut s.sub_vm, "playing_song", int(0i32))
+    setgn(mut s.sub_vm, "is_boss_song", int(0i32))
+    setgn(mut s.sub_vm, "boss_wuss_out", int(0i32))
+    setgn(mut s.sub_vm, "is_guitar_controller", int(0i32))
+    setgn(mut s.sub_vm, "failed_song_time", failed_time(c.last_failed_ms, c.last_song_end_ms))
+    setgn(mut s.sub_vm, "g_np_options_index", int(0i32))
+    setgn(mut s.sub_vm, "g_ss_mag_number", int(0i32))
+    setgn(mut s.sub_vm, "g_encore_ready", int(0i32))
+    setgn(mut s.sub_vm, "menu_guitar_battle_help_is_exiting", int(0i32))
+    setgn(mut s.sub_vm, "debug_playcredits_active", int(0i32))
+    setgn(mut s.sub_vm, "p1_ready", int(0i32))
+    setgn(mut s.sub_vm, "p2_ready", int(0i32))
+    setgn(mut s.sub_vm, "g_hub_created", int(1i32))
+    setgn(mut s.sub_vm, "g_hub_characters_dirty", int(1i32))
+    setgn(mut s.sub_vm, "g_hub_destroy", int(0i32))
+    setgn(mut s.sub_vm, "g_hub_helpers_created", int(0i32))
+    setgn(mut s.sub_vm, "using_guitar_select_camera", int(0i32))
+    setgn(mut s.sub_vm, "lock_guitar_select_camera", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_camera_changing", int(0i32))
+    setgn(mut s.sub_vm, "generic_select_monitor_p1_changed", int(0i32))
+    setgn(mut s.sub_vm, "generic_select_monitor_p2_changed", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_safe_to_scroll_p1", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_safe_to_scroll_p2", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_scroll_ready_p1", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_scroll_ready_p2", int(1i32))
+    setgn(mut s.sub_vm, "g_cs_choose_ready_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_choose_ready_p2", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_jumped_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_cs_jumped_p2", int(0i32))
+    setgn(mut s.sub_vm, "g_character_select_icon_index_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_character_select_icon_index_p2", int(0i32))
+    setgn(mut s.sub_vm, "cs_total_guitarists_p1", int(0i32))
+    setgn(mut s.sub_vm, "cs_total_guitarists_p2", int(0i32))
+    setgn(mut s.sub_vm, "character_select_highlighted_character_p1", int(0i32))
+    setgn(mut s.sub_vm, "character_select_highlighted_character_p2", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_highlighted_guitar_p1", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_highlighted_guitar_p2", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_old_guitar_p1", int(0i32))
+    setgn(mut s.sub_vm, "guitar_select_old_guitar_p2", int(0i32))
+    setgn(mut s.sub_vm, "g_old_selected_guitar_index_p1", int(0i32))
+    setgn(mut s.sub_vm, "g_old_selected_guitar_index_p2", int(0i32))
+    setgn(mut s.sub_vm, "gs_made_first_selection_bool_p1", int(0i32))
+    setgn(mut s.sub_vm, "gs_made_first_selection_bool_p2", int(0i32))
+    setgn(mut s.sub_vm, "gs_selected_brand_p1", int(0i32))
+    setgn(mut s.sub_vm, "gs_selected_brand_p2", int(0i32))
+    setgn(mut s.sub_vm, "gs_old_selected_brand_p1", int(0i32))
+    setgn(mut s.sub_vm, "gs_old_selected_brand_p2", int(0i32))
+    setgn(mut s.sub_vm, "os_made_first_selection_bool_p1", int(0i32))
+    setgn(mut s.sub_vm, "os_made_first_selection_bool_p2", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_p1", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_p2", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_old_p1", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_outfit_old_p2", int(1i32))
+    setgn(mut s.sub_vm, "os_selected_style_p1", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_style_p2", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_style_old_p1", int(0i32))
+    setgn(mut s.sub_vm, "os_selected_style_old_p2", int(0i32))
+    setgn(mut s.sub_vm, "setlist_selection_tier", int(prev_tier1.cast_signed()))
+    setgn(mut s.sub_vm, "setlist_previous_tier", int(prev_tier1.cast_signed()))
+    setgn(mut s.sub_vm, "setlist_selection_song", int(prev_song.cast_signed()))
+    setgn(mut s.sub_vm, "setlist_previous_song", int(prev_song.cast_signed()))
+    setgn(mut s.sub_vm, "setlist_selection_index", int(0i32))
+    setgn(mut s.sub_vm, "setlist_selection_found", int(0i32))
+    setgn(mut s.sub_vm, "setlist_num_songs", int(0i32))
+    setgn(mut s.sub_vm, "setlist_previous_tab", name(ckey("tab_setlist")))
+    setgn(mut s.sub_vm, "g_gh3_setlist", name(ckey("GH3_CoopCareer_Songs")))
+    setgn(mut s.sub_vm, "left_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "center_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "right_column_num_elements", int(0i32))
+    setgn(mut s.sub_vm, "relative_screen_y_position", int(0i32))
+    setgn(mut s.sub_vm, "progression_pop_count", int(0i32))
+    setgn(mut s.sub_vm, "flow_state", int(0i32))
+    coop_seed_progression_result(mut s, blob)
+}
+
+fn coop_replace_vm(mut s: MenuState, blob: [u8], art: [u8], prev_tier1: u32, prev_song: u32,
+                   state: str) {
+    init(mut s.sub_vm, blob)
+    gh3.menuscript.add_textures(mut s.sub_vm, art)
+    copy_tag_store(mut s.sub_vm, s.vm)
+    add_element(mut s.sub_vm, ckey("root_window"))
+    coop_seed_globals(mut s, blob, prev_tier1, prev_song)
+    if ckey(state) != ckey("coop_career_select_difficulty_fs") {
+        // The flow's difficulty step popped the band tags; states reached
+        // later (or a direct test entry) start with progression_pop_count=1.
+        setgn(mut s.sub_vm, "progression_pop_count", int(1i32))
+    }
+}
+
+fn coop_write_params(mut s: MenuState, blob: [u8]) {
+    for p in 1u32..=2u32 {
+        let params = coop_params_string(p)
+        let which = coop_player_string(p)
+        let cid = coop_status_field(s.sub_vm, blob, which, "character_id")
+        if cid.kind == NAME { set_global_tag(mut s.sub_vm, ckey(params), ckey("character_id"), cid) }
+        let inst = coop_status_field(s.sub_vm, blob, which, "instrument_id")
+        if inst.kind == NAME { set_global_tag(mut s.sub_vm, ckey(params), ckey("instrument_id"), inst) }
+        let outfit = coop_status_field(s.sub_vm, blob, which, "outfit")
+        if outfit.kind == INT { set_global_tag(mut s.sub_vm, ckey(params), ckey("outfit"), outfit) }
+        let style = coop_status_field(s.sub_vm, blob, which, "style")
+        if style.kind == INT { set_global_tag(mut s.sub_vm, ckey(params), ckey("style"), style) }
+    }
+}
+
+fn coop_sync_tags(mut s: MenuState, blob: [u8]) {
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    coop_write_params(mut s, blob)
+    copy_tag_store(mut s.vm, s.sub_vm)
+    if s.coop.active {
+        set_global_tag(mut s.vm, ckey("Progression"), ckey("current_difficulty"),
+            diff_value(s.coop.difficulty))
+        set_global_tag(mut s.vm, ckey("Progression"), ckey("current_difficulty2"),
+            diff_value(s.coop.difficulty2))
+        set_global_tag(mut s.vm, ckey("Progression"), ckey("current_gamemode"),
+            name(ckey("p2_career")))
+    }
+}
+
+// --- focus helpers --------------------------------------------------------
+
+fn coop_get_focus(s: MenuState, player: u32) -> u32 {
+    if player == 2u32 { s.coop.flow_focus2 } else { s.coop.flow_focus }
+}
+
+fn coop_set_focus(mut s: MenuState, player: u32, v: u32) {
+    if player == 2u32 { s.coop.flow_focus2 = v } else { s.coop.flow_focus = v }
+}
+
+fn coop_get_ui(s: MenuState, player: u32) -> u32 {
+    if player == 2u32 { s.coop.flow_ui2 } else { s.coop.flow_ui }
+}
+
+fn coop_set_ui(mut s: MenuState, player: u32, v: u32) {
+    if player == 2u32 { s.coop.flow_ui2 = v } else { s.coop.flow_ui = v }
+}
+
+fn coop_focus_id(s: MenuState, menu: u32, idx: u32) -> u32 {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if idx < n { list[idx.to_u64()] } else { 0u32 }
+}
+
+fn coop_focus_event(mut s: MenuState, blob: [u8], menu: u32, idx: u32, ev: str) {
+    let id = coop_focus_id(s, menu, idx)
+    if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, ev, id) }
+}
+
+fn coop_focus_move_player(mut s: MenuState, blob: [u8], player: u32, menu: u32, up: bool) {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    if n == 0u32 { return }
+    let cur = coop_get_focus(s, player)
+    let old = if cur < n { cur } else { n - 1u32 }
+    let target = if up {
+        if old == 0u32 { n - 1u32 } else { old - 1u32 }
+    } else { (old + 1u32) % n }
+    if target == old { return }
+    menu_launch_event(mut s.sub_vm, blob, "unfocus", list[old.to_u64()])
+    menu_launch_event(mut s.sub_vm, blob, "focus", list[target.to_u64()])
+    coop_set_focus(mut s, player, target)
+}
+
+fn coop_focus_first(mut s: MenuState, blob: [u8], player: u32, menu: u32) {
+    if !element_exists(s.sub_vm, menu) { return }
+    layout_menu(mut s.sub_vm, menu)
+    if !gh3.qb.menu_is_focused(s.sub_vm, menu) {
+        menu_launch_event(mut s.sub_vm, blob, "focus", menu)
+    }
+    coop_set_focus(mut s, player, 0u32)
+}
+
+fn coop_focus_at(mut s: MenuState, blob: [u8], player: u32, menu: u32, idx: u32) {
+    let list: [u32; 64] = [0u32; 64]
+    let n = focus_list(s, menu, mut list)
+    let k = if idx < n { idx } else { 0u32 }
+    coop_set_focus(mut s, player, k)
+    if n == 0u32 { return }
+    layout_menu(mut s.sub_vm, menu)
+    menu_launch_event(mut s.sub_vm, blob, "focus", list[k.to_u64()])
+}
+
+fn coop_menu_focus_move(mut s: MenuState, blob: [u8], player: u32, menu: u32, up: bool) {
+    coop_focus_move_player(mut s, blob, player, menu, up)
+}
+
+fn coop_accept_row(mut s: MenuState, blob: [u8], player: u32, menu: u32, ev: str) {
+    let id = coop_focus_id(s, menu, coop_get_focus(s, player))
+    if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, ev, id) }
+}
+
+fn coop_respond(mut s: MenuState, blob: [u8], action: str, player: i32) {
+    arg(mut s.sub_vm, ckey("action"), name(ckey(action)))
+    arg(mut s.sub_vm, ckey("player"), int(player))
+    spawn(mut s.sub_vm, blob, ckey("ui_flow_manager_respond_to_action"))
+}
+
+// --- state change bookkeeping --------------------------------------------
+
+fn coop_init_focus_for(mut s: MenuState, blob: [u8], st: u32) {
+    if st == ckey("coop_career_select_difficulty_fs") {
+        layout_menu(mut s.sub_vm, ckey("vmenu_select_difficulty"))
+        layout_menu(mut s.sub_vm, ckey("vmenu_select_difficulty2"))
+        s.coop.diff_focus1 = s.coop.difficulty % 4u32
+        s.coop.diff_focus2 = s.coop.difficulty2 % 4u32
+        if coop_focus_list(s, ckey("vmenu_select_difficulty")) > 0u32 {
+            coop_focus_event(mut s, blob, ckey("vmenu_select_difficulty"), s.coop.diff_focus1, "focus")
+        }
+        if coop_focus_list(s, ckey("vmenu_select_difficulty2")) > 0u32 {
+            coop_focus_event(mut s, blob, ckey("vmenu_select_difficulty2"), s.coop.diff_focus2, "focus")
+        }
+    } else if st == ckey("coop_career_character_hub_fs") {
+        coop_focus_first(mut s, blob, 1u32, ckey("vmenu_character_hub_p1"))
+    } else if st == ckey("coop_career_select_outfit_fs") {
+        // menu handlers on the vmenu itself drive the outfit highlight
+    } else if st == ckey("coop_career_select_guitar_fs") ||
+        st == ckey("coop_career_select_bass_fs") {
+    } else if st == ckey("coop_career_select_venue_fs") {
+        let raw = gint(s.sub_vm, "g_venue_index")
+        s.coop.flow_focus = if raw < 0i32 { 0u32 } else { raw.cast_unsigned() }
+        if element_exists(s.sub_vm, ckey("venue_container")) {
+            let list: [u32; 64] = [0u32; 64]
+            let n = 0u32
+            for i in 0u32..element_count(s.sub_vm) {
+                let e = element_at(s.sub_vm, i)
+                if e.parent == ckey("venue_container") && !e.hidden && focusable(s.sub_vm, e.id) &&
+                    has_handlers(s.sub_vm, e.id) {
+                    if n < 64u32 { list[n.to_u64()] = e.id }
+                    n += 1u32
+                }
+            }
+            let k = if s.coop.flow_focus < n { s.coop.flow_focus } else { 0u32 }
+            s.coop.flow_focus = k
+        }
+    } else if st == ckey("coop_career_setlist_fs") {
+        s.coop.flow_focus = 0u32
+        layout_menu(mut s.sub_vm, ckey("vmenu_setlist"))
+    } else if st == ckey("coop_career_choose_part_fs") {
+        s.coop.flow_focus = 0u32
+    } else if st == ckey("coop_career_song_ended_fs") {
+        coop_focus_first(mut s, blob, 1u32, ckey("song_ended_vmenu"))
+    } else if st == ckey("coop_career_fail_song_fs") {
+        coop_focus_first(mut s, blob, 1u32, ckey("fail_song_vmenu_id"))
+    } else if st == ckey("coop_career_encore_confirmation_fs") {
+        coop_focus_first(mut s, blob, 1u32, ckey("ec_vmenu"))
+    } else if st == ckey("coop_career_pause_fs") ||
+        st == ckey("coop_career_pause_options_fs") {
+        coop_focus_first(mut s, blob, 1u32, ckey("vmenu_pause"))
+    } else if st == ckey("coop_career_restart_warning_fs") ||
+        st == ckey("coop_career_quit_warning_fs") ||
+        st == ckey("coop_career_practice_warning_fs") ||
+        st == ckey("coop_career_lefty_flip_warning") ||
+        st == ckey("coop_career_controller_settings_lefty_flip_warning") ||
+        st == ckey("coop_career_calibrate_lag_warning") ||
+        st == ckey("coop_career_controller_settings_calibrate_lag_warning") {
+        coop_focus_first(mut s, blob, 1u32, ckey("pu_warning_vmenu"))
+    } else if st == ckey("coop_career_audio_settings_fs") {
+        coop_focus_first(mut s, blob, 1u32, ckey("as_vmenu"))
+    } else if st == ckey("coop_career_video_settings_fs") {
+        coop_focus_first(mut s, blob, 1u32, ckey("vs_vmenu"))
+    } else if st == ckey("coop_career_controller_settings_fs") {
+        // The popup controller screen hides Calibrate Whammy for pads without
+        // the guitar id; keep the row reachable like the options screen does.
+        let wr = ckey("cs_calibrate_whammy_menu_item")
+        if element_exists(s.sub_vm, wr) {
+            set_focusable(mut s.sub_vm, wr, true)
+        }
+        coop_focus_first(mut s, blob, 1u32, ckey("cs_vmenu"))
+    } else if st == ckey("coop_career_detailed_stats_fs") {
+        s.coop.flow_focus = 0u32
+    } else if st == ckey("coop_career_newspaper_fs") {
+        s.coop.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+    } else {
+        s.coop.flow_focus = 0u32
+    }
+}
+
+fn coop_init_focus_for_player(mut s: MenuState, blob: [u8], player: u32, st: u32) {
+    if st == ckey("coop_career_character_hub_fs") {
+        let menu = if player == 2u32 { ckey("vmenu_character_hub_p2") } else { ckey("vmenu_character_hub_p1") }
+        coop_focus_first(mut s, blob, player, menu)
+    } else if st == ckey("coop_career_select_outfit_fs") ||
+        st == ckey("coop_career_select_guitar_fs") ||
+        st == ckey("coop_career_select_bass_fs") {
+        coop_set_ui(mut s, player, 0u32)
+        coop_set_focus(mut s, player, 0u32)
+    }
+}
+
+fn coop_refresh_inline(mut s: MenuState, blob: [u8]) {
+    for p in 1u32..=2u32 {
+        let st = if p == 2u32 { coop_state_player(s, blob, 2u32) } else { flow_state_key(s, blob) }
+        if st == ckey("coop_career_select_outfit_fs") {
+            let sm = if p == 2u32 { ckey("vmenu_outfit_style_menu_p2") } else { ckey("vmenu_outfit_style_menu_p1") }
+            if element_exists(s.sub_vm, sm) && focus_count_of(s, sm) == 0u32 {
+                let _ = gh3.qb.show_hidden_menu_children(mut s.sub_vm, sm)
+            }
+            let n = if element_exists(s.sub_vm, sm) { focus_count_of(s, sm) } else { 0u32 }
+            if n > 0u32 && coop_get_ui(s, p) != 1u32 {
+                coop_set_ui(mut s, p, 1u32)
+                coop_focus_first(mut s, blob, p, sm)
+            } else if n == 0u32 && coop_get_ui(s, p) == 1u32 && !element_exists(s.sub_vm, sm) {
+                coop_set_ui(mut s, p, 0u32)
+            }
+        } else if st == ckey("coop_career_select_guitar_fs") || st == ckey("coop_career_select_bass_fs") {
+            let sm = if p == 2u32 { ckey("vmenu_guitar_finish_menu_p2") } else { ckey("vmenu_guitar_finish_menu_p1") }
+            if element_exists(s.sub_vm, sm) && focus_count_of(s, sm) == 0u32 {
+                let _ = gh3.qb.show_hidden_menu_children(mut s.sub_vm, sm)
+            }
+            let n = if element_exists(s.sub_vm, sm) { focus_count_of(s, sm) } else { 0u32 }
+            if n > 0u32 && coop_get_ui(s, p) != 1u32 {
+                coop_set_ui(mut s, p, 1u32)
+                coop_focus_first(mut s, blob, p, sm)
+            } else if n == 0u32 && coop_get_ui(s, p) == 1u32 && !element_exists(s.sub_vm, sm) {
+                coop_set_ui(mut s, p, 0u32)
+            }
+        } else if coop_get_ui(s, p) != 0u32 {
+            coop_set_ui(mut s, p, 0u32)
+        }
+    }
+}
+
+fn focus_count_of(s: MenuState, menu: u32) -> u32 {
+    let list: [u32; 64] = [0u32; 64]
+    focus_list(s, menu, mut list)
+}
+
+fn coop_sync_state(mut s: MenuState, blob: [u8]) {
+    let st1 = flow_state_key(s, blob)
+    let st2 = coop_state_player(s, blob, 2u32)
+    if st1 != s.coop.flow_state {
+        let old = s.coop.flow_state
+        s.coop.flow_state = st1
+        if s.coop.flow_focus == 0u32 || old != 0u32 {
+            if st1 != ckey("coop_career_newspaper_fs") { s.coop.flow_focus = 0u32 }
+        }
+        s.coop.flow_ui = 0u32
+        if st1 == ckey("coop_career_select_difficulty_fs") { s.sub = MENU_CAREER_DIFF }
+        else if st1 == ckey("coop_career_setlist_fs") { s.sub = MENU_CAREER_SETLIST }
+        else if st1 != 0u32 { s.sub = MENU_CAREER_RESULT }
+        coop_init_focus_for(mut s, blob, st1)
+        if st1 == ckey("coop_career_play_song_fs") && old != 0u32 {
+            // start_encore/restart_song are mapped to play_song_fs; the flow
+            // action does not itself update CoopState, so read the next
+            // tier/slot the script's Progression tags selected for the encore.
+            if old == ckey("coop_career_encore_confirmation_fs") {
+                let nt = tag_i32(s.sub_vm, "Progression", "next_tier")
+                let ns = tag_i32(s.sub_vm, "Progression", "next_song_count")
+                if nt >= 1i32 && ns >= 0i32 {
+                    s.coop.tier = (nt - 1i32).cast_unsigned()
+                    s.coop.slot = ns.cast_unsigned()
+                    // start_encore is a no-op in the menu VM; apply its tag
+                    // and transition updates here instead.
+                    set_global_tag(mut s.sub_vm, ckey("Progression"), ckey("current_tier"), int(nt))
+                    set_global_tag(mut s.sub_vm, ckey("Progression"), ckey("current_song_count"), int(ns))
+                    set_global_tag(mut s.vm, ckey("Progression"), ckey("current_tier"), int(nt))
+                    set_global_tag(mut s.vm, ckey("Progression"), ckey("current_song_count"), int(ns))
+                    setgn(mut s.sub_vm, "current_transition", name(ckey("encore")))
+                    setgn(mut s.vm, "current_transition", name(ckey("encore")))
+                }
+            }
+            // Record how the flow entered play_song_fs; step returns it.
+            if old == ckey("coop_career_pause_fs") ||
+                old == ckey("coop_career_pause_options_fs") {
+                s.coop.pending_code = CF_RESUME
+            } else if old == ckey("coop_career_choose_part_fs") ||
+                old == ckey("coop_career_encore_confirmation_fs") {
+                s.coop.pending_code = CF_START_SONG
+            } else {
+                s.coop.pending_code = CF_RETRY_SONG
+            }
+        }
+    }
+    if st2 != s.coop.flow_state2 {
+        s.coop.flow_state2 = st2
+        s.coop.flow_focus2 = 0u32
+        s.coop.flow_ui2 = 0u32
+        coop_init_focus_for_player(mut s, blob, 2u32, st2)
+    }
+    if st1 == ckey("coop_career_setlist_fs") { sync_coop_setlist_selection(mut s) }
+    let lvl = gh3.venue.vm_level(s.sub_vm)
+    if lvl != 0u32 {
+        s.coop.level = lvl
+        s.level = lvl
+        if s.built { gh3.venue.set_vm_level(mut s.vm, lvl) }
+    }
+    coop_refresh_inline(mut s, blob)
+}
+
+fn sync_coop_setlist_selection(mut s: MenuState) {
+    if !s.sub_built || s.sub_vm.error != OK { return }
+    let tier = gint(s.sub_vm, "setlist_selection_tier")
+    let song = gint(s.sub_vm, "setlist_selection_song")
+    if tier >= 1i32 && tier <= 7i32 && song >= 0i32 {
+        s.coop.tier = (tier - 1i32).cast_unsigned()
+        s.coop.slot = song.cast_unsigned()
+    }
+}
+
+// --- startup / fresh entries ---------------------------------------------
+
+fn coop_start_state(mut s: MenuState, blob: [u8], state: str) {
+    arg(mut s.sub_vm, ckey("flow_state"), name(ckey(state)))
+    arg(mut s.sub_vm, ckey("player"), int(1i32))
+    spawn(mut s.sub_vm, blob, ckey("start_flow_manager"))
+}
+
+fn coop_enter_state(mut s: MenuState, blob: [u8], art: [u8], state: str,
+                    prev_tier1: u32, prev_song: u32) {
+    coop_replace_vm(mut s, blob, art, prev_tier1, prev_song, state)
+    s.coop.flow_state = 0u32
+    s.coop.flow_state2 = 0u32
+    s.coop.flow_focus = 0u32
+    s.coop.flow_focus2 = 0u32
+    s.coop.flow_ui = 0u32
+    s.coop.flow_ui2 = 0u32
+    s.coop.pending_code = 0u32
+    s.coop.pending_difficulty = 0u32
+    coop_start_state(mut s, blob, state)
+    s.sub_built = true
+    s.sub_kind = SUB_COOP_CAREER
+    s.sub = if ckey(state) == ckey("coop_career_select_difficulty_fs") { MENU_CAREER_DIFF }
+        else if ckey(state) == ckey("coop_career_setlist_fs") { MENU_CAREER_SETLIST }
+        else { MENU_CAREER_RESULT }
+    let st = flow_state_key(s, blob)
+    s.coop.flow_state = st
+    coop_init_focus_for(mut s, blob, st)
+}
+
+/// Open CO-OP CAREER from the main menu: build the co-op VM and start the
+/// original flow manager at coop_career_select_difficulty_fs.
+pub fn coop_flow_open(mut s: MenuState, blob: [u8], art: [u8]) -> bool {
+    coop_enter_state(mut s, blob, art, "coop_career_select_difficulty_fs", 1u32, 0u32)
+    if s.sub_vm.error != OK {
+        s.sub_built = false
+        s.sub_kind = SUB_NONE
+        return false
+    }
+    true
+}
+
+pub fn coop_flow_close(mut s: MenuState) {
+    s.sub_built = false
+    s.sub_kind = SUB_NONE
+    s.sub = MENU_MAIN
+    s.coop.flow_state = 0u32
+    s.coop.flow_state2 = 0u32
+    s.coop.flow_ui = 0u32
+    s.coop.flow_ui2 = 0u32
+    s.coop.pending_code = 0u32
+    s.coop.pending_difficulty = 0u32
+}
+
+fn coop_refresh_result_sub(mut s: MenuState, blob: [u8]) {
+    copy_tag_store(mut s.sub_vm, s.vm)
+    coop_seed_progression_result(mut s, blob)
+    setgn(mut s.sub_vm, "current_song", name(song_name_key(gh3.coopcareer.tier_song(s.coop.tier, s.coop.slot))))
+    let r = s.coop.result
+    if s.coop.won && r.focus_valid {
+        // Progression_UnlockTier / TierEncoreUnlock update the setlist cursor
+        // globals to the newly unlocked tier/slot.
+        let tier1 = if r.tier_unlocked != 0u32 { r.tier_unlocked } else { s.coop.tier + 1u32 }
+        setgn(mut s.sub_vm, "setlist_previous_tier", int(tier1.cast_signed()))
+        setgn(mut s.sub_vm, "setlist_previous_song", int(r.focus_slot.cast_signed()))
+        setgn(mut s.sub_vm, "setlist_selection_tier", int(tier1.cast_signed()))
+        setgn(mut s.sub_vm, "setlist_selection_song", int(r.focus_slot.cast_signed()))
+    }
+}
+
+/// Result state after a won co-op song. With the gameplay flow state active
+/// this is the real win_song/preencore_win_song flow action; a direct call
+/// from a non-gameplay state (tests/preview) builds the result screen fresh.
+pub fn coop_flow_on_won(mut s: MenuState, blob: [u8], art: [u8]) {
+    let st = flow_state_key(s, blob)
+    if s.sub_built && s.sub_kind == SUB_COOP_CAREER && s.sub_vm.error == OK &&
+        st == ckey("coop_career_play_song_fs") {
+        coop_refresh_result_sub(mut s, blob)
+        let action = if s.coop.result.encore_unlocked { "preencore_win_song" } else { "win_song" }
+        coop_respond(mut s, blob, action, 1i32)
+        if s.sub_vm.error == OK {
+            coop_sync_tags(mut s, blob)
+            coop_sync_state(mut s, blob)
+        }
+        return
+    }
+    let (pt, ps) = coop_result_cursor(s)
+    let state = if s.coop.result.encore_unlocked { "coop_career_encore_confirmation_fs" }
+        else if s.coop.result.career_complete { "coop_career_beat_game_fs" }
+        else { "coop_career_newspaper_fs" }
+    coop_enter_state(mut s, blob, art, state, pt + 1u32, ps)
+}
+
+pub fn coop_flow_on_failed(mut s: MenuState, blob: [u8], art: [u8]) {
+    let st = flow_state_key(s, blob)
+    if s.sub_built && s.sub_kind == SUB_COOP_CAREER && s.sub_vm.error == OK &&
+        st == ckey("coop_career_play_song_fs") {
+        copy_tag_store(mut s.sub_vm, s.vm)
+        coop_seed_progression_result(mut s, blob)
+        coop_respond(mut s, blob, "fail_song", 1i32)
+        if s.sub_vm.error == OK {
+            coop_sync_tags(mut s, blob)
+            coop_sync_state(mut s, blob)
+        }
+        return
+    }
+    let (pt, ps) = coop_result_cursor(s)
+    coop_enter_state(mut s, blob, art, "coop_career_fail_song_fs", pt + 1u32, ps)
+}
+
+/// Open the authored co-op pause screen from gameplay (P1/P2 Start). Runs the
+/// original pause_game flow action when the VM is on coop_career_play_song_fs;
+/// otherwise builds the pause state fresh (tests/preview).
+pub fn coop_flow_pause(mut s: MenuState, blob: [u8], art: [u8], device: i32) -> bool {
+    s.coop.pause_device = if device == 1i32 { 1i32 } else { 0i32 }
+    let st = flow_state_key(s, blob)
+    if s.sub_built && s.sub_kind == SUB_COOP_CAREER && s.sub_vm.error == OK &&
+        st == ckey("coop_career_play_song_fs") {
+        setgn(mut s.sub_vm, "last_start_pressed_device", int(s.coop.pause_device))
+        copy_tag_store(mut s.sub_vm, s.vm)
+        coop_respond(mut s, blob, "pause_game", 1i32)
+        if s.sub_vm.error != OK { return false }
+        coop_sync_tags(mut s, blob)
+        coop_sync_state(mut s, blob)
+        return true
+    }
+    let (pt, ps) = coop_result_cursor(s)
+    coop_enter_state(mut s, blob, art, "coop_career_pause_fs", pt + 1u32, ps)
+    s.sub_vm.error == OK
+}
+
+/// Direct song-ended entry (tests/preview; the game reaches it via pause ->
+/// quit warning).
+pub fn coop_flow_on_song_ended(mut s: MenuState, blob: [u8], art: [u8]) {
+    let (pt, ps) = coop_result_cursor(s)
+    coop_enter_state(mut s, blob, art, "coop_career_song_ended_fs", pt + 1u32, ps)
+}
+
+pub fn coop_flow_enter_setlist(mut s: MenuState, blob: [u8], art: [u8]) {
+    coop_enter_state(mut s, blob, art, "coop_career_setlist_fs", s.coop.tier + 1u32, s.coop.slot)
+    s.coop.in_song = false
+    sync_coop_setlist_selection(mut s)
+}
+
+/// Advance the co-op flow VM (timed create scripts, morphs, movie waits).
+pub fn coop_flow_tick(mut s: MenuState, blob: [u8], song_ms: f32, dt: f32) {
+    if !s.sub_built || s.sub_kind != SUB_COOP_CAREER { return }
+    if s.sub_vm.error != OK { return }
+    if gint(s.sub_vm, "isMenuMusicOn") != 1i32 { setgn(mut s.sub_vm, "isMenuMusicOn", int(1i32)) }
+    gh3.qb.update(mut s.sub_vm, blob, song_ms, dt)
+    if s.sub_vm.error != OK { return }
+    clear_select_flags(mut s)
+    coop_sync_tags(mut s, blob)
+    coop_sync_state(mut s, blob)
+}
+
+// --- input: per-player screens -------------------------------------------
+
+fn coop_step_character_select(mut s: MenuState, blob: [u8], player: u32, press: u32) {
+    let menu = if player == 2u32 { ckey("vmenu_character_select_p2") } else { ckey("vmenu_character_select_p1") }
+    if !element_exists(s.sub_vm, menu) { return }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", menu) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", menu) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", menu) }
+}
+
+fn coop_step_hub(mut s: MenuState, blob: [u8], player: u32, press: u32) {
+    let menu = if player == 2u32 { ckey("vmenu_character_hub_p2") } else { ckey("vmenu_character_hub_p1") }
+    if !element_exists(s.sub_vm, menu) { return }
+    let ready = if player == 2u32 { gint(s.sub_vm, "p2_ready") } else { gint(s.sub_vm, "p1_ready") }
+    if (press & INPUT_BACK) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", menu)
+        return
+    }
+    if ready != 0i32 { return }
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, player, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, player, menu, false) }
+    if accept_pressed(press) {
+        let id = coop_focus_id(s, menu, coop_get_focus(s, player))
+        if id != 0u32 && !element_has_text(s.sub_vm, blob, id, "VISIT STORE") {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        }
+    }
+}
+
+fn coop_step_outfit(mut s: MenuState, blob: [u8], player: u32, press: u32) {
+    let sm = if player == 2u32 { ckey("vmenu_outfit_style_menu_p2") } else { ckey("vmenu_outfit_style_menu_p1") }
+    if element_exists(s.sub_vm, sm) && focus_count_of(s, sm) == 0u32 {
+        let _ = gh3.qb.show_hidden_menu_children(mut s.sub_vm, sm)
+    }
+    if element_exists(s.sub_vm, sm) && focus_count_of(s, sm) > 0u32 {
+        if coop_get_ui(s, player) != 1u32 {
+            coop_set_ui(mut s, player, 1u32)
+            coop_focus_first(mut s, blob, player, sm)
+        }
+        if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, player, sm, true) }
+        if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, player, sm, false) }
+        if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", sm) }
+        if accept_pressed(press) {
+            let id = coop_focus_id(s, sm, coop_get_focus(s, player))
+            if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+        }
+        return
+    }
+    if coop_get_ui(s, player) == 1u32 {
+        coop_set_ui(mut s, player, 0u32)
+        coop_set_focus(mut s, player, 0u32)
+    }
+    let menu = if player == 2u32 { ckey("vmenu_select_outfit_p2") } else { ckey("vmenu_select_outfit_p1") }
+    if !element_exists(s.sub_vm, menu) { return }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", menu) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", menu) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", menu) }
+}
+
+fn coop_step_guitar(mut s: MenuState, blob: [u8], player: u32, press: u32) {
+    let sm = if player == 2u32 { ckey("vmenu_guitar_finish_menu_p2") } else { ckey("vmenu_guitar_finish_menu_p1") }
+    if element_exists(s.sub_vm, sm) && focus_count_of(s, sm) == 0u32 {
+        let _ = gh3.qb.show_hidden_menu_children(mut s.sub_vm, sm)
+    }
+    if element_exists(s.sub_vm, sm) && focus_count_of(s, sm) > 0u32 {
+        if coop_get_ui(s, player) != 1u32 {
+            coop_set_ui(mut s, player, 1u32)
+            coop_focus_first(mut s, blob, player, sm)
+        }
+        if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, player, sm, true) }
+        if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, player, sm, false) }
+        if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", sm) }
+        if accept_pressed(press) {
+            let id = coop_focus_id(s, sm, coop_get_focus(s, player))
+            if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+        }
+        return
+    }
+    if coop_get_ui(s, player) == 1u32 {
+        coop_set_ui(mut s, player, 0u32)
+        coop_set_focus(mut s, player, 0u32)
+    }
+    let menu = if player == 2u32 { ckey("vmenu_select_guitar_p2") } else { ckey("vmenu_select_guitar_p1") }
+    if !element_exists(s.sub_vm, menu) { return }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", menu) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", menu) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", menu) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", menu) }
+}
+
+fn coop_step_player_state(mut s: MenuState, blob: [u8], player: u32, st: u32, press: u32) {
+    if press == 0u32 { return }
+    if st == ckey("coop_career_character_select_fs") {
+        coop_step_character_select(mut s, blob, player, press)
+    } else if st == ckey("coop_career_character_hub_fs") {
+        coop_step_hub(mut s, blob, player, press)
+    } else if st == ckey("coop_career_select_outfit_fs") ||
+        st == ckey("coop_career_select_style_fs") {
+        coop_step_outfit(mut s, blob, player, press)
+    } else if st == ckey("coop_career_select_guitar_fs") ||
+        st == ckey("coop_career_select_bass_fs") ||
+        st == ckey("coop_career_select_guitar_finish_fs") {
+        coop_step_guitar(mut s, blob, player, press)
+    }
+}
+
+// --- input: shared screens ------------------------------------------------
+
+fn coop_focus_list(s: MenuState, menu: u32) -> u32 {
+    let list: [u32; 64] = [0u32; 64]
+    focus_list(s, menu, mut list)
+}
+
+fn coop_move_difficulty(mut s: MenuState, blob: [u8], player: u32, up: bool) {
+    let menu = if player == 1u32 { ckey("vmenu_select_difficulty") } else { ckey("vmenu_select_difficulty2") }
+    let ready_name = if player == 1u32 { "g_sd_p1_ready" } else { "g_sd_p2_ready" }
+    if gint(s.sub_vm, ready_name) != 0i32 { return }
+    let n = coop_focus_list(s, menu)
+    if n == 0u32 { return }
+    let cur = if player == 1u32 { s.coop.diff_focus1 } else { s.coop.diff_focus2 }
+    let next = if up { (cur + n - 1u32) % n } else { (cur + 1u32) % n }
+    if player == 1u32 { s.coop.diff_focus1 = next } else { s.coop.diff_focus2 = next }
+    coop_focus_event(mut s, blob, menu, next, "focus")
+    if up { menu_launch_event(mut s.sub_vm, blob, "pad_up", menu) }
+    else { menu_launch_event(mut s.sub_vm, blob, "pad_down", menu) }
+}
+
+fn coop_accept_difficulty(mut s: MenuState, blob: [u8], player: u32) {
+    let menu = if player == 1u32 { ckey("vmenu_select_difficulty") } else { ckey("vmenu_select_difficulty2") }
+    let idx = if player == 1u32 { s.coop.diff_focus1 } else { s.coop.diff_focus2 }
+    coop_focus_event(mut s, blob, menu, idx, "pad_choose")
+}
+
+fn step_coop_difficulty(mut s: MenuState, blob: [u8], press: u32, press2: u32) -> u32 {
+    if (press & INPUT_BACK) != 0u32 {
+        if gint(s.sub_vm, "g_sd_p1_ready") != 0i32 {
+            menu_launch_event(mut s.sub_vm, blob, "pad_back", ckey("vmenu_select_difficulty"))
+        } else {
+            return CF_BACK_MAIN
+        }
+    }
+    if (press2 & INPUT_BACK) != 0u32 {
+        if gint(s.sub_vm, "g_sd_p2_ready") != 0i32 {
+            menu_launch_event(mut s.sub_vm, blob, "pad_back", ckey("vmenu_select_difficulty2"))
+        }
+    }
+    if (press & INPUT_UP) != 0u32 { coop_move_difficulty(mut s, blob, 1u32, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_move_difficulty(mut s, blob, 1u32, false) }
+    if (press2 & INPUT_UP) != 0u32 { coop_move_difficulty(mut s, blob, 2u32, true) }
+    if (press2 & INPUT_DOWN) != 0u32 { coop_move_difficulty(mut s, blob, 2u32, false) }
+    if accept_pressed(press) && gint(s.sub_vm, "g_sd_p1_ready") == 0i32 {
+        coop_accept_difficulty(mut s, blob, 1u32)
+    }
+    if accept_pressed(press2) && gint(s.sub_vm, "g_sd_p2_ready") == 0i32 {
+        coop_accept_difficulty(mut s, blob, 2u32)
+    }
+    if s.sub_vm.error != OK { return CF_NONE }
+    // Both ready: keep the canonical difficulties in sync once, then let the
+    // script's own 0.5 s wait call ui_flow_manager_respond_to_action continue
+    // into coop_career_select_difficulty_flow_state_func.
+    if gint(s.sub_vm, "g_sd_p1_ready") != 0i32 && gint(s.sub_vm, "g_sd_p2_ready") != 0i32 &&
+        s.coop.pending_difficulty == 0u32 {
+        let d1 = diff_of_name(gname(s.sub_vm, "current_difficulty"))
+        let d2 = diff_of_name(gname(s.sub_vm, "current_difficulty2"))
+        gh3.coopcareer.set_difficulties(mut s.vm, mut s.coop, d1, d2)
+        copy_tag_store(mut s.sub_vm, s.vm)
+        set_global_tag(mut s.sub_vm, ckey("Progression"), ckey("current_difficulty"),
+            diff_value(s.coop.difficulty))
+        set_global_tag(mut s.sub_vm, ckey("Progression"), ckey("current_difficulty2"),
+            diff_value(s.coop.difficulty2))
+        s.coop.pending_difficulty = 1u32
+    }
+    CF_NONE
+}
+
+fn step_coop_setlist(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_setlist")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", menu)
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_up", menu)
+        sync_coop_setlist_selection(mut s)
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_down", menu)
+        sync_coop_setlist_selection(mut s)
+    }
+    if accept_pressed(press) {
+        sync_coop_setlist_selection(mut s)
+        let tier = s.coop.tier
+        let slot = s.coop.slot
+        if !gh3.coopcareer.song_unlocked(s.vm, tier, slot) { return CF_NONE }
+        arg(mut s.sub_vm, ckey("tier"), int((tier + 1u32).cast_signed()))
+        arg(mut s.sub_vm, ckey("song_count"), int(slot.cast_signed()))
+        arg(mut s.sub_vm, ckey("device_num"), int(0i32))
+        spawn(mut s.sub_vm, blob, ckey("setlist_choose_song"))
+        // setlist_choose_song enables pause and answers action=continue;
+        // coop_career_setlist_fs transitions to coop_career_choose_part_fs.
+        if s.sub_vm.error != OK { return CF_NONE }
+        sync_coop_setlist_selection(mut s)
+    }
+    CF_NONE
+}
+
+fn step_coop_choose_part(mut s: MenuState, blob: [u8], press: u32, press2: u32) -> u32 {
+    let m1 = ckey("si_vmenu_p1")
+    let m2 = ckey("si_vmenu_p2")
+    if !element_exists(s.sub_vm, m1) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", m1) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", m1) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", m1) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", m1) }
+    if (press2 & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", m2) }
+    if (press2 & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", m2) }
+    if (press2 & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", m2) }
+    if accept_pressed(press2) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", m2) }
+    CF_NONE
+}
+
+fn step_coop_venue(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let container = ckey("venue_container")
+    if !element_exists(s.sub_vm, container) { return CF_NONE }
+    let list: [u32; 64] = [0u32; 64]
+    let n = 0u32
+    for i in 0u32..element_count(s.sub_vm) {
+        let e = element_at(s.sub_vm, i)
+        if e.parent == container && !e.hidden && focusable(s.sub_vm, e.id) &&
+            has_handlers(s.sub_vm, e.id) {
+            if n < 64u32 { list[n.to_u64()] = e.id }
+            n += 1u32
+        }
+    }
+    if n == 0u32 { return CF_NONE }
+    let raw = gint(s.sub_vm, "g_venue_index")
+    let idx = if raw >= 0i32 && raw.cast_unsigned() < n { raw.cast_unsigned() } else { 0u32 }
+    s.coop.flow_focus = idx
+    let id = list[idx.to_u64()]
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", id) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", id) }
+    if (press & INPUT_BACK) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", id) }
+    if accept_pressed(press) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    CF_NONE
+}
+
+fn step_coop_encore(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if gint(s.sub_vm, "g_encore_ready") == 0i32 { return CF_NONE }
+    let menu = ckey("ec_vmenu")
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    let choose = accept_pressed(press)
+    if !choose && (press & INPUT_BACK) == 0u32 { return CF_NONE }
+    let id = coop_focus_id(s, menu, coop_get_focus(s, 1u32))
+    if id == 0u32 { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 || !has_child(s.sub_vm, id, ckey("ec_play_encore")) {
+        // LEAVE/Back: run the script handler (action quit -> newspaper).
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        return CF_NONE
+    }
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    // The script's encore_play answers continue -> start_encore (no-op) ->
+    // coop_career_play_song_fs. Pending code returns CF_START_SONG.
+    CF_NONE
+}
+
+fn step_coop_newspaper(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("newspaper_vmenu")
+    if (press & INPUT_UP) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_up", menu)
+        s.coop.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+        return CF_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_down", menu)
+        s.coop.flow_focus = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+        return CF_NONE
+    }
+    if !accept_pressed(press) { return CF_NONE }
+    let idx = gint(s.sub_vm, "g_np_options_index").cast_unsigned()
+    let id = coop_focus_id(s, menu, idx)
+    if id == 0u32 { return CF_NONE }
+    let nopt = coop_focus_list(s, menu)
+    let more_stats = if nopt >= 3u32 { 2u32 } else if nopt == 2u32 { 1u32 } else { 99u32 }
+    if idx == more_stats { coop_seed_detailed_stats(mut s, blob) }
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    CF_NONE
+}
+
+fn step_coop_cash(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !accept_pressed(press) && (press & INPUT_BACK) == 0u32 { return CF_NONE }
+    let id = ckey("continue_button")
+    if element_exists(s.sub_vm, id) {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    CF_NONE
+}
+
+fn step_coop_sponsored(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !accept_pressed(press) && (press & INPUT_BACK) == 0u32 { return CF_NONE }
+    let id = ckey("continue_text")
+    if element_exists(s.sub_vm, id) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    CF_NONE
+}
+
+fn step_coop_unlock(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !accept_pressed(press) && (press & INPUT_BACK) == 0u32 { return CF_NONE }
+    let id = ckey("continue_button")
+    if element_exists(s.sub_vm, id) { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    CF_NONE
+}
+
+fn step_coop_beat_game(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if !accept_pressed(press) && (press & INPUT_BACK) == 0u32 { return CF_NONE }
+    let id = ckey("continue_text")
+    if element_exists(s.sub_vm, id) {
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    CF_NONE
+}
+
+fn step_coop_detailed_stats(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let id = ckey("continue_text")
+    if !element_exists(s.sub_vm, id) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", id) }
+    if (press & INPUT_DOWN) != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", id) }
+    if (press & INPUT_BACK) != 0u32 {
+        coop_clear_detailed_stats(mut s, blob)
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", id)
+    }
+    if accept_pressed(press) {
+        coop_clear_detailed_stats(mut s, blob)
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    CF_NONE
+}
+
+fn step_coop_song_ended(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    let menu = ckey("song_ended_vmenu")
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    if accept_pressed(press) {
+        let id = coop_focus_id(s, menu, coop_get_focus(s, 1u32))
+        if id == 0u32 { return CF_NONE }
+        if has_child(s.sub_vm, id, ckey("song_ended_main_menu_text")) ||
+            has_child(s.sub_vm, id, ckey("song_ended_quit_text")) {
+            // Quit returns to the port's main menu; keep the flow VM out of
+            // the disc's main-menu state.
+            return CF_BACK_MAIN
+        }
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    if (press & INPUT_BACK) != 0u32 {
+        // The disc's coop_career_song_ended_fs go_back names career_pause_fs
+        // (single player); rebuild the same VM's co-op pause state so Back
+        // returns to the co-op pause screen (a documented workaround).
+        coop_enter_state(mut s, blob, art, "coop_career_pause_fs",
+            s.coop.tier + 1u32, s.coop.slot)
+    }
+    CF_NONE
+}
+
+fn step_coop_fail(mut s: MenuState, blob: [u8], art: [u8], press: u32) -> u32 {
+    let menu = ckey("fail_song_vmenu_id")
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    if !accept_pressed(press) && (press & INPUT_BACK) == 0u32 { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 { return CF_BACK_MAIN }
+    let id = coop_focus_id(s, menu, coop_get_focus(s, 1u32))
+    if id == 0u32 { return CF_NONE }
+    if has_child(s.sub_vm, id, ckey("song_failed_new_quit")) {
+        return CF_BACK_MAIN
+    }
+    if has_child(s.sub_vm, id, ckey("song_failed_practice")) ||
+        has_child(s.sub_vm, id, ckey("song_failed_tutorial")) {
+        // Practice/tutorial setup is not ported: map to the setlist like the
+        // single-player bridge does.
+        let (pt, ps) = coop_result_cursor(s)
+        coop_enter_state(mut s, blob, art, "coop_career_setlist_fs", pt + 1u32, ps)
+        s.coop.in_song = false
+        return CF_OPEN_MENU
+    }
+    // Retry/New Song run the script handlers (retry becomes pending retry
+    // when the flow enters play_song_fs; New Song runs autosave/setlist).
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    CF_NONE
+}
+
+// --- input: pause and options --------------------------------------------
+
+fn coop_pause_press(s: MenuState, press: u32, press2: u32) -> u32 {
+    if s.coop.pause_device == 1i32 { press2 } else { press }
+}
+
+fn coop_step_warning(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("pu_warning_vmenu")
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    let choosing = accept_pressed(press)
+    let cancelling = (press & INPUT_BACK) != 0u32
+    if !choosing && !cancelling { return CF_NONE }
+    let id = coop_focus_id(s, menu, coop_get_focus(s, 1u32))
+    if id == 0u32 { return CF_NONE }
+    if cancelling {
+        // CANCEL row's handler is menu_flow_go_back; use the flow's go_back.
+        coop_respond(mut s, blob, "go_back", 1i32)
+        return CF_NONE
+    }
+    menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    CF_NONE
+}
+
+fn coop_audio_locked(vm: Vm) -> bool {
+    number(global_value(vm, ckey("audio_settings_locked"))) != 0.0
+}
+
+fn coop_step_audio(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("as_vmenu")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        if coop_audio_locked(s.sub_vm) {
+            let id = coop_focus_id(s, menu, s.coop.flow_focus)
+            if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", id) }
+        } else {
+            coop_respond(mut s, blob, "go_back", 1i32)
+        }
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 {
+        if coop_audio_locked(s.sub_vm) {
+            let id = coop_focus_id(s, menu, s.coop.flow_focus)
+            if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_up", id) }
+        } else { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+        return CF_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        if coop_audio_locked(s.sub_vm) {
+            let id = coop_focus_id(s, menu, s.coop.flow_focus)
+            if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_down", id) }
+        } else { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        let id = coop_focus_id(s, menu, s.coop.flow_focus)
+        if id != 0u32 && !coop_audio_locked(s.sub_vm) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        }
+    }
+    CF_NONE
+}
+
+fn coop_step_video(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vs_vmenu")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        let id = coop_focus_id(s, menu, s.coop.flow_focus)
+        if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", id) }
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    if accept_pressed(press) {
+        let id = coop_focus_id(s, menu, s.coop.flow_focus)
+        if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    }
+    CF_NONE
+}
+
+fn coop_step_controller(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("cs_vmenu")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_BACK) != 0u32 {
+        let id = coop_focus_id(s, menu, s.coop.flow_focus)
+        if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_back", id) }
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    if accept_pressed(press) {
+        let id = coop_focus_id(s, menu, s.coop.flow_focus)
+        if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    }
+    CF_NONE
+}
+
+fn coop_step_calib_lag(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let handler = ckey("cl_manual_adjust_handler")
+    let manual = element_exists(s.sub_vm, handler)
+    let menu = ckey("cl_vmenu")
+    let has_menu = element_exists(s.sub_vm, menu)
+    if (press & INPUT_BACK) != 0u32 {
+        if manual {
+            menu_launch_event(mut s.sub_vm, blob, "pad_back", handler)
+        } else {
+            let id = ckey("cl_vmenu")
+            if element_exists(s.sub_vm, id) {
+                menu_launch_event(mut s.sub_vm, blob, "pad_back", id)
+            } else {
+                coop_respond(mut s, blob, "go_back", 1i32)
+            }
+        }
+        return CF_NONE
+    }
+    if (press & INPUT_UP) != 0u32 {
+        if manual { menu_launch_event(mut s.sub_vm, blob, "pad_up", handler) }
+        else if has_menu { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+        return CF_NONE
+    }
+    if (press & INPUT_DOWN) != 0u32 {
+        if manual { menu_launch_event(mut s.sub_vm, blob, "pad_down", handler) }
+        else if has_menu { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        if manual { menu_launch_event(mut s.sub_vm, blob, "pad_choose", handler) }
+        else if has_menu {
+            let id = coop_focus_id(s, menu, s.coop.flow_focus)
+            if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+        }
+    }
+    CF_NONE
+}
+
+fn coop_step_calib_axis(mut s: MenuState, blob: [u8], press: u32, star: bool) -> u32 {
+    if (press & INPUT_BACK) != 0u32 {
+        coop_respond(mut s, blob, "go_back", 1i32)
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        let id = if star { ckey("star_calibration_text") } else { ckey("resting_message") }
+        if element_exists(s.sub_vm, id) {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+        }
+    }
+    CF_NONE
+}
+
+fn coop_step_pause(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_pause")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    if accept_pressed(press) {
+        let id = coop_focus_id(s, menu, s.coop.flow_focus)
+        if id == 0u32 { return CF_NONE }
+        if has_child(s.sub_vm, id, ckey("pause_resume")) {
+            // Resume row's authored handler is gh3_start_pressed, which
+            // expects the engine's GameIsPaused state; the port's pause phase
+            // maps it to the flow manager's select_resume instead.
+            coop_respond(mut s, blob, "select_resume", 1i32)
+            return CF_NONE
+        }
+        menu_launch_event(mut s.sub_vm, blob, "pad_choose", id)
+    }
+    CF_NONE
+}
+
+fn coop_step_pause_options(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    let menu = ckey("vmenu_pause")
+    if !element_exists(s.sub_vm, menu) { return CF_NONE }
+    if (press & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+    if (press & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+    if (press & INPUT_BACK) != 0u32 {
+        menu_launch_event(mut s.sub_vm, blob, "pad_back", menu)
+        return CF_NONE
+    }
+    if accept_pressed(press) {
+        let id = coop_focus_id(s, menu, s.coop.flow_focus)
+        if id != 0u32 { menu_launch_event(mut s.sub_vm, blob, "pad_choose", id) }
+    }
+    CF_NONE
+}
+
+// --- dispatch -------------------------------------------------------------
+
+/// One input edge on the active co-op flow screen. press is player 1's pad,
+/// press2 player 2's.
+pub fn coop_flow_step(mut s: MenuState, blob: [u8], art: [u8], press: u32, press2: u32) -> u32 {
+    if !s.sub_built || s.sub_kind != SUB_COOP_CAREER || s.sub_vm.error != OK { return CF_NONE }
+    if s.sub_vm.movie.active { return CF_NONE }
+    // Sync first so transitions made inside raw updates (timers, loading
+    // screens, deferred responses) become pending codes before input.
+    coop_sync_state(mut s, blob)
+    if s.coop.pending_code != 0u32 {
+        let code = s.coop.pending_code
+        s.coop.pending_code = 0u32
+        if code == CF_START_SONG || code == CF_RETRY_SONG {
+            if code == CF_START_SONG {
+                let (p1, p2) = coop_read_parts(s, blob)
+                s.coop.p1_part = p1
+                s.coop.p2_part = p2
+            }
+            gh3.coopcareer.mark_song_start(mut s.vm, mut s.coop)
+            s.coop.in_song = true
+        }
+        return code
+    }
+    let st1 = flow_state_key(s, blob)
+    let st2 = coop_state_player(s, blob, 2u32)
+    // A background timer on choose-part can enter play_song_fs before the
+    // next input; start then.
+    if st1 == ckey("coop_career_play_song_fs") && !s.coop.in_song {
+        let (p1, p2) = coop_read_parts(s, blob)
+        s.coop.p1_part = p1
+        s.coop.p2_part = p2
+        gh3.coopcareer.mark_song_start(mut s.vm, mut s.coop)
+        s.coop.in_song = true
+        coop_sync_tags(mut s, blob)
+        coop_sync_state(mut s, blob)
+        s.coop.pending_code = 0u32
+        return CF_START_SONG
+    }
+    let shared = press | press2
+    if coop_is_player_state(st1) {
+        coop_step_player_state(mut s, blob, 1u32, st1, press)
+    } else if coop_is_player_state(st2) {
+        coop_step_player_state(mut s, blob, 2u32, st2, press2)
+    }
+    // A flow slot can be a per-player screen while the other slot also is.
+    if coop_is_player_state(st1) && coop_is_player_state(st2) {
+        coop_step_player_state(mut s, blob, 2u32, st2, press2)
+    }
+    if st1 == ckey("coop_career_select_difficulty_fs") {
+        let code = step_coop_difficulty(mut s, blob, press, press2)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_setlist_fs") {
+        let code = step_coop_setlist(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_choose_part_fs") {
+        let code = step_coop_choose_part(mut s, blob, press, press2)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_select_venue_fs") {
+        let code = step_coop_venue(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_encore_confirmation_fs") {
+        let code = step_coop_encore(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_newspaper_fs") {
+        let code = step_coop_newspaper(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_cash_reward_fs") {
+        let code = step_coop_cash(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_sponsored_fs") {
+        let code = step_coop_sponsored(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_unlock_1_fs") || st1 == ckey("coop_career_unlock_2_fs") {
+        let code = step_coop_unlock(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_beat_game_fs") {
+        let code = step_coop_beat_game(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_detailed_stats_fs") {
+        let code = step_coop_detailed_stats(mut s, blob, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_song_ended_fs") {
+        let code = step_coop_song_ended(mut s, blob, art, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_fail_song_fs") {
+        let code = step_coop_fail(mut s, blob, art, shared)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_pause_fs") {
+        let code = coop_step_pause(mut s, blob, coop_pause_press(s, press, press2))
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_pause_options_fs") {
+        let code = coop_step_pause_options(mut s, blob, coop_pause_press(s, press, press2))
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_audio_settings_fs") {
+        let code = coop_step_audio(mut s, blob, coop_pause_press(s, press, press2))
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_video_settings_fs") {
+        let code = coop_step_video(mut s, blob, coop_pause_press(s, press, press2))
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_controller_settings_fs") {
+        let code = coop_step_controller(mut s, blob, coop_pause_press(s, press, press2))
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_calibrate_lag_fs") {
+        let code = coop_step_calib_lag(mut s, blob, coop_pause_press(s, press, press2))
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("calibrate_whammy_bar_fs") {
+        let code = coop_step_calib_axis(mut s, blob, coop_pause_press(s, press, press2), false)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("calibrate_star_power_trigger_fs") {
+        let code = coop_step_calib_axis(mut s, blob, coop_pause_press(s, press, press2), true)
+        if code != CF_NONE { return code }
+    } else if st1 == ckey("coop_career_restart_warning_fs") ||
+        st1 == ckey("coop_career_quit_warning_fs") ||
+        st1 == ckey("coop_career_practice_warning_fs") ||
+        st1 == ckey("coop_career_lefty_flip_warning") ||
+        st1 == ckey("coop_career_controller_settings_lefty_flip_warning") ||
+        st1 == ckey("coop_career_calibrate_lag_warning") ||
+        st1 == ckey("coop_career_controller_settings_calibrate_lag_warning") {
+        let p = coop_pause_press(s, press, press2)
+        if st1 == ckey("coop_career_practice_warning_fs") {
+            // Practice setup is not ported: choose/back maps to the setlist.
+            let menu = ckey("pu_warning_vmenu")
+            if (p & INPUT_UP) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, true) }
+            if (p & INPUT_DOWN) != 0u32 { coop_focus_move_player(mut s, blob, 1u32, menu, false) }
+            if accept_pressed(p) || (p & INPUT_BACK) != 0u32 {
+                let (pt, ps) = coop_result_cursor(s)
+                coop_enter_state(mut s, blob, art, "coop_career_setlist_fs", pt + 1u32, ps)
+                s.coop.in_song = false
+                return CF_OPEN_MENU
+            }
+        } else {
+            let code = coop_step_warning(mut s, blob, p)
+            if code != CF_NONE { return code }
+        }
+    }
+    if s.sub_vm.error != OK { return CF_NONE }
+    clear_select_flags(mut s)
+    coop_sync_tags(mut s, blob)
+    coop_sync_state(mut s, blob)
+    if s.coop.pending_code != 0u32 {
+        let code = s.coop.pending_code
+        s.coop.pending_code = 0u32
+        if code == CF_START_SONG || code == CF_RETRY_SONG {
+            if code == CF_START_SONG {
+                let (p1, p2) = coop_read_parts(s, blob)
+                s.coop.p1_part = p1
+                s.coop.p2_part = p2
+            }
+            gh3.coopcareer.mark_song_start(mut s.vm, mut s.coop)
+            s.coop.in_song = true
+            coop_sync_tags(mut s, blob)
+        }
+        return code
+    }
+    CF_NONE
+}
+
+pub fn coop_flow_song(s: MenuState) -> u32 {
+    gh3.coopcareer.tier_song(s.coop.tier, s.coop.slot)
+}

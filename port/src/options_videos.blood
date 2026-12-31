@@ -1,0 +1,111 @@
+namespace gh3.qb
+
+// Options > VIDEOS: the disc's create_bonus_videos_menu
+// (cripts/guitar/menu/menu_bonus_videos.qb.q, options_bonus_videos_fs) runs in
+// MenuState.sub_vm. The script builds the backdrop, poster, tape sprites, the
+// five visible text lines (bv_text_0..4), the highlight bar, arrows, the
+// vmenu rows with their pad_choose handlers and the helper pills, and its own
+// pad_up/pad_down handlers (bonus_videos_scroll_up/down) scroll the list,
+// move the highlight and grey locked videos. This file only adds what the
+// unported CBaseMenu/flow-manager piece did: launching those pad handlers,
+// reading the script's tags to decide whether Enter on a row is allowed, and
+// opening the credits screen (SUB_CREDITS) or launching the row's
+// menu_bonus_videos_play_video handler (PlayMovieAndWait). docs/OPTIONS.md and
+// docs/MOVIES.md list the commands, tags and gaps.
+
+fn video_menu_id() -> u32 { qbkey("mbv_vmenu") }
+
+/// The focused video index the script keeps in $bv_index (0..20). Row 0 is
+/// CREDITS; rows 1..20 are the videos in $bv_text_array.
+fn video_index(vm: Vm) -> u32 {
+    let v = global_value(vm, qbkey("bv_index"))
+    if v.kind != INT && v.kind != FLOAT { return 0u32 }
+    let n = number(v).to_i32()
+    if n < 0i32 { 0u32 } else { n.to_u32() }
+}
+
+/// The tag section of row `row` from the script's $bv_text_array[row].id, or
+/// 0 for the CREDITS row (no id) and out-of-range rows.
+fn video_tag_id(mut vm: Vm, blob: [u8], row: u32) -> u32 {
+    let id = global_array_member(mut vm, blob, qbkey("bv_text_array"), row, qbkey("id"))
+    if id.kind == NAME { id.a } else { 0u32 }
+}
+
+/// Same test as the script's bv_should_gray_out_selection: GetGlobalTags
+/// <id> and `unlocked = 0` means locked. Missing tags (no unlock field) are
+/// not locked, as the original's GetGlobalTags leaves the parameter unset.
+fn video_locked(mut vm: Vm, blob: [u8], row: u32) -> bool {
+    let section = video_tag_id(mut vm, blob, row)
+    if section == 0u32 { return false }
+    let tag = global_tag(vm, section, qbkey("unlocked"))
+    if tag.kind == INT { return tag.a == 0u32 }
+    if tag.kind == FLOAT { return number(tag) == 0.0f32 }
+    false
+}
+
+/// The `row`th direct child of mbv_vmenu: its pad_choose handler is
+/// menu_bonus_videos_play_video with the row's text/movie params.
+fn video_row_child(vm: Vm, row: u32) -> u32 {
+    let parent = qbkey("mbv_vmenu")
+    let n = 0u32
+    for i in 0u32..gh3.qb.element_count(vm) {
+        let e = gh3.qb.element_at(vm, i)
+        if e.parent == parent {
+            if n == row { return e.id }
+            n += 1u32
+        }
+    }
+    0u32
+}
+
+/// One input edge on the videos screen. Up/Down launch the script's own
+/// pad_up/pad_down on mbv_vmenu (bonus_videos_scroll_up/down), which updates
+/// $bv_index/$bv_id_index, the highlight, the visible lines, arrows and
+/// sound. Enter checks the focused row against the script's tags: locked
+/// videos do nothing (as menu_bonus_videos_play_video does), CREDITS returns
+/// SUB_STEP_OPEN_CREDITS (options_credits_fs -> create_credits_menu), and an
+/// unlocked video launches its row's pad_choose handler,
+/// menu_bonus_videos_play_video -> PlayMovieAndWait. The movie clock then
+/// runs in sub_vm until the movie ends or Start/A skips it.
+fn video_step(mut s: MenuState, blob: [u8], press: u32) -> u32 {
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    if (press & INPUT_BACK) != 0u32 { return SUB_STEP_BACK }
+    if accept_pressed(press) {
+        let row = video_index(s.sub_vm)
+        let section = video_tag_id(mut s.sub_vm, blob, row)
+        if section == 0u32 {
+            // Row 0's pad_choose is ui_flow_manager_respond_to_action
+            // action = select_credits -> options_credits_fs.
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_OPEN_CREDITS
+        }
+        if video_locked(mut s.sub_vm, blob, row) {
+            // menu_bonus_videos_play_video does nothing for a greyed row.
+            s.hint_item = 0u32
+            s.hint_ms = 0.0f32
+            return SUB_STEP_NONE
+        }
+        let child = video_row_child(s.sub_vm, row)
+        if child != 0u32 {
+            menu_launch_event(mut s.sub_vm, blob, "pad_choose", child)
+        }
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        if s.sub_vm.error != OK { return SUB_STEP_NONE }
+        return SUB_STEP_ACCEPT
+    }
+    let event = if (press & INPUT_UP) != 0u32 { "pad_up" }
+        else if (press & INPUT_DOWN) != 0u32 { "pad_down" } else { "" }
+    if event.len() == 0u64 { return SUB_STEP_NONE }
+    let before = video_index(s.sub_vm)
+    menu_launch_event(mut s.sub_vm, blob, event, video_menu_id())
+    if s.sub_vm.error != OK { return SUB_STEP_NONE }
+    s.sub_focus = video_index(s.sub_vm)
+    if s.sub_focus != before {
+        s.hint_item = 0u32
+        s.hint_ms = 0.0f32
+        return SUB_STEP_MOVE
+    }
+    SUB_STEP_NONE
+}

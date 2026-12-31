@@ -1,0 +1,17 @@
+namespace gh3.optionsscript
+
+// The options menu the disc's own `create_options_menu`
+// (cripts/guitar/menu/menu_options.qb.q) builds in gh3.qb, and what is needed
+// to run it. The game builds it in MenuState.options_vm (docs/MENUFLOW.md);
+// docs/OPTIONS.md has the element tree, textures, the font fallback to
+// text_a4 and what is missing.
+
+/// Set up `vm` with the default globals from the blob, name the menu textures
+/// art.bin has, add `root_window` and run `create_options_menu`.
+pub fn build(mut vm: gh3.qb.Vm, blob: [u8], art: [u8]) -> bool {
+    gh3.qb.init(mut vm, blob)
+    gh3.menuscript.add_textures(mut vm, art)
+    gh3.qb.add_element(mut vm, gh3.qb.qbkey("root_window"))
+    gh3.qb.spawn(mut vm, blob, gh3.qb.qbkey("create_options_menu"))
+    vm.error == gh3.qb.OK
+}

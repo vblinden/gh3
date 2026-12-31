@@ -1,0 +1,212 @@
+namespace gh3.text
+
+// The original fonts: title (fontgrid_title_gh3), body (text_a4), the note
+// counter's digits (num_a7) and the score's (num_a9).
+
+pub const TITLE: u32 = 0u32
+pub const BODY: u32 = 1u32
+pub const COUNTER: u32 = 2u32
+pub const SCORE: u32 = 3u32
+
+struct Glyph {
+    img: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    /// Top of the box below the pen.
+    dy: i32,
+}
+
+fn glyph(font: u32, c: u32) -> Glyph {
+    let k = (c & 255u32).to_u64()
+    if font == TITLE {
+        let i = gh3.art.FONT_FONTGRID_TITLE_GH3_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_FONTGRID_TITLE_GH3_IMAGE,
+            x: gh3.art.FONT_FONTGRID_TITLE_GH3_X[i].to_i32(), y: gh3.art.FONT_FONTGRID_TITLE_GH3_Y[i].to_i32(),
+            w: gh3.art.FONT_FONTGRID_TITLE_GH3_W[i].to_i32(), h: gh3.art.FONT_FONTGRID_TITLE_GH3_H[i].to_i32(),
+            dy: gh3.art.FONT_FONTGRID_TITLE_GH3_BASE.to_i32() - gh3.art.FONT_FONTGRID_TITLE_GH3_BASELINE[i].to_i32(),
+        }
+    } else if font == BODY {
+        let i = gh3.art.FONT_TEXT_A4_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_TEXT_A4_IMAGE,
+            x: gh3.art.FONT_TEXT_A4_X[i].to_i32(), y: gh3.art.FONT_TEXT_A4_Y[i].to_i32(),
+            w: gh3.art.FONT_TEXT_A4_W[i].to_i32(), h: gh3.art.FONT_TEXT_A4_H[i].to_i32(),
+            dy: gh3.art.FONT_TEXT_A4_BASE.to_i32() - gh3.art.FONT_TEXT_A4_BASELINE[i].to_i32(),
+        }
+    } else if font == COUNTER {
+        let i = gh3.art.FONT_NUM_A7_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_NUM_A7_IMAGE,
+            x: gh3.art.FONT_NUM_A7_X[i].to_i32(), y: gh3.art.FONT_NUM_A7_Y[i].to_i32(),
+            w: gh3.art.FONT_NUM_A7_W[i].to_i32(), h: gh3.art.FONT_NUM_A7_H[i].to_i32(),
+            dy: gh3.art.FONT_NUM_A7_BASE.to_i32() - gh3.art.FONT_NUM_A7_BASELINE[i].to_i32(),
+        }
+    } else {
+        let i = gh3.art.FONT_NUM_A9_CHARS[k].to_u64()
+        Glyph {
+            img: gh3.art.FONT_NUM_A9_IMAGE,
+            x: gh3.art.FONT_NUM_A9_X[i].to_i32(), y: gh3.art.FONT_NUM_A9_Y[i].to_i32(),
+            w: gh3.art.FONT_NUM_A9_W[i].to_i32(), h: gh3.art.FONT_NUM_A9_H[i].to_i32(),
+            dy: gh3.art.FONT_NUM_A9_BASE.to_i32() - gh3.art.FONT_NUM_A9_BASELINE[i].to_i32(),
+        }
+    }
+}
+
+fn space(font: u32) -> f32 {
+    if font == TITLE { gh3.art.FONT_FONTGRID_TITLE_GH3_SPACE.to_f32() } else { gh3.art.FONT_TEXT_A4_SPACE.to_f32() }
+}
+
+pub fn height(font: u32) -> f32 {
+    if font == TITLE { gh3.art.FONT_FONTGRID_TITLE_GH3_HEIGHT.to_f32() }
+    else if font == BODY { gh3.art.FONT_TEXT_A4_HEIGHT.to_f32() }
+    else if font == COUNTER { gh3.art.FONT_NUM_A7_HEIGHT.to_f32() }
+    else { gh3.art.FONT_NUM_A9_HEIGHT.to_f32() }
+}
+
+/// One character at pen (x, y = top of the line); returns its advance.
+fn put_xy(mut fb: [u32], art: [u8], font: u32, c: u32, x: f32, y: f32, sx: f32, sy: f32, color: u32, alpha: f32) -> f32 {
+    if c == 32u32 { return space(font) * sx }
+    let q = glyph(font, c)
+    let s = gh3.draw.sprite(art, q.img, x, y + q.dy.to_f32() * sy)
+    let full = if gh3.draw.has(art, q.img) { gh3.draw.img_h(art, q.img) } else { 0 }
+    // The last rows of some boxes reach past the atlas.
+    let h = if q.y + q.h > full { full - q.y } else { q.h }
+    s.u0 = q.x
+    s.v0 = q.y
+    s.u1 = q.x + q.w
+    s.v1 = q.y + h
+    s.w = q.w.to_f32() * sx
+    s.h = h.to_f32() * sy
+    s.jx = -1.0
+    s.jy = -1.0
+    s.tint = color
+    s.alpha = alpha
+    gh3.draw.draw(mut fb, art, s)
+    q.w.to_f32() * sx
+}
+
+fn put(mut fb: [u32], art: [u8], font: u32, c: u32, x: f32, y: f32, scale: f32, color: u32, alpha: f32) -> f32 {
+    put_xy(mut fb, art, font, c, x, y, scale, scale, color, alpha)
+}
+
+pub fn width(font: u32, t: str, scale: f32) -> f32 {
+    let w: f32 = 0.0
+    let b: [u8] = t
+    for i in 0u64..b.len() {
+        let c = b[i].to_u32()
+        w += if c == 32u32 { space(font) } else { glyph(font, c).w.to_f32() }
+    }
+    w * scale
+}
+
+pub fn left(mut fb: [u32], art: [u8], font: u32, t: str, x: f32, y: f32, scale: f32, color: u32, alpha: f32) {
+    let b: [u8] = t
+    let pen = x
+    for i in 0u64..b.len() { pen += put(mut fb, art, font, b[i].to_u32(), pen, y, scale, color, alpha) }
+}
+
+fn upper(c: u32) -> u32 { if c >= 97u32 && c <= 122u32 { c - 32u32 } else { c } }
+
+/// Upper-case `parts` one after another in font `font`, from (x, y), with x and
+/// y scales of their own and a shadow one pixel down and right. A line that
+/// would pass x = 1216 is narrowed to fit (intro_song_info).
+pub fn caps(mut fb: [u32], art: [u8], font: u32, parts: [str; 2], x: f32, y: f32, sx: f32, sy: f32,
+            color: u32, alpha: f32) {
+    let w = 0.0f32
+    for part in parts {
+        let b: [u8] = part
+        for i in 0u64..b.len() {
+            let c = upper(b[i].to_u32())
+            w += if c == 32u32 { space(font) } else { glyph(font, c).w.to_f32() }
+        }
+    }
+    let kx = if x + w * sx > 1216.0 { (1216.0 - x) / w } else { sx }
+    for pass in 0u32..2u32 {
+        let shadow = pass == 0u32
+        let pen = if shadow { x + 1.0 } else { x }
+        let top = if shadow { y + 1.0 } else { y }
+        for part in parts {
+            let b: [u8] = part
+            for i in 0u64..b.len() {
+                pen += put_xy(mut fb, art, font, upper(b[i].to_u32()), pen, top, kx, sy,
+                    if shadow { 0u32 } else { color }, alpha)
+            }
+        }
+    }
+}
+
+/// Centred on (x, y) in the title font, with a shadow.
+pub fn center(mut fb: [u32], art: [u8], t: str, x: f32, y: f32, scale: f32, color: u32, alpha: f32) {
+    let px = x - width(TITLE, t, scale) * 0.5
+    let py = y - height(TITLE) * scale * 0.5
+    left(mut fb, art, TITLE, t, px + 3.0, py + 3.0, scale, 0u32, alpha * 0.7)
+    left(mut fb, art, TITLE, t, px, py, scale, color, alpha)
+}
+
+fn digits(v: u32) -> u32 {
+    let n: u32 = 1u32
+    let r = v / 10u32
+    while r > 0u32 {
+        n += 1u32
+        r = r / 10u32
+    }
+    n
+}
+
+/// `v` from its last digit leftwards, ending at x. `extra` is the spacing.
+pub fn right_number(mut fb: [u32], art: [u8], font: u32, v: u32, x: f32, y: f32, scale: f32, extra: f32, color: u32, alpha: f32) {
+    let r = v
+    let pen = x
+    for _i in 0u32..digits(v) {
+        let c = 48u32 + r % 10u32
+        pen -= glyph(font, c).w.to_f32() * scale
+        let _ = put(mut fb, art, font, c, pen, y, scale, color, alpha)
+        pen -= extra
+        r = r / 10u32
+    }
+}
+
+pub fn number_width(font: u32, v: u32, scale: f32, extra: f32) -> f32 {
+    let r = v
+    let w: f32 = -extra
+    for _i in 0u32..digits(v) {
+        w += glyph(font, 48u32 + r % 10u32).w.to_f32() * scale + extra
+        r = r / 10u32
+    }
+    w
+}
+
+pub fn center_number(mut fb: [u32], art: [u8], v: u32, tail: str, x: f32, y: f32, scale: f32, color: u32, alpha: f32) {
+    let nw = number_width(TITLE, v, scale, 0.0)
+    let w = nw + width(TITLE, tail, scale)
+    let py = y - height(TITLE) * scale * 0.5
+    let split = x - w * 0.5 + nw
+    right_number(mut fb, art, TITLE, v, split + 3.0, py + 3.0, scale, 0.0, 0u32, alpha * 0.7)
+    left(mut fb, art, TITLE, tail, split + 3.0, py + 3.0, scale, 0u32, alpha * 0.7)
+    right_number(mut fb, art, TITLE, v, split, py, scale, 0.0, color, alpha)
+    left(mut fb, art, TITLE, tail, split, py, scale, color, alpha)
+}
+
+/// A digit of the note counter, centred.
+pub fn digit(mut fb: [u32], art: [u8], d: u32, x: f32, y: f32, scale: f32, color: u32) {
+    let c = 48u32 + d
+    let q = glyph(COUNTER, c)
+    let _ = put(mut fb, art, COUNTER, c, x - q.w.to_f32() * scale * 0.5, y - height(COUNTER) * scale * 0.5, scale, color, 0.8)
+}
+
+/// The score: right aligned, spacing 5, squeezed into `frame` units.
+pub fn score_fit(mut fb: [u32], art: [u8], v: i32, x: f32, y: f32, scale: f32, frame: f32) {
+    let n = if v < 0 { 0u32 } else { v.to_u32() }
+    let k = 1.1 * scale
+    let w = number_width(SCORE, n, k, 5.0 * scale)
+    let fit = std.f32.min(1.0, frame * scale / w)
+    right_number(mut fb, art, SCORE, n, x, y - height(SCORE) * k, k * fit, 5.0 * scale * fit, 0xffffffu32, 1.0)
+}
+
+/// Single-player HUD score (score_frame_width 175 in career_hud_2d_elements).
+pub fn score(mut fb: [u32], art: [u8], v: i32, x: f32, y: f32, scale: f32) {
+    score_fit(mut fb, art, v, x, y, scale, 175.0f32)
+}

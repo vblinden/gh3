@@ -1,0 +1,77 @@
+namespace gh3.stagework
+
+// The 3D stage of a song as a function of a few words, so that worker threads
+// (each with its own `Game`) can draw rows of it. See docs/PERF.md.
+
+pub const WORDS: u64 = 24
+
+@derive(Copy)
+pub struct Inputs {
+    pub song: u32,
+    pub level: u32,
+    pub key: u32,
+    pub ms: i32,
+    pub health: f32,
+    pub held: u32,
+    pub hit_ms: i32,
+    pub sel1: gh3.bandgame.Selection,
+    pub sel2: gh3.bandgame.Selection,
+    pub coop: bool,
+    pub intro: u32,
+}
+
+fn put_sel(s: gh3.bandgame.Selection, mut w: [u32], at: u64) {
+    w[at] = s.profile
+    w[at + 1u64] = s.outfit
+    w[at + 2u64] = s.style
+    w[at + 3u64] = s.instrument
+    w[at + 4u64] = s.intro_lead.cast_unsigned()
+    w[at + 5u64] = s.intro_pick
+}
+
+fn get_sel(w: [u32], at: u64) -> gh3.bandgame.Selection {
+    gh3.bandgame.Selection {
+        profile: w[at], outfit: w[at + 1u64], style: w[at + 2u64], instrument: w[at + 3u64],
+        intro_lead: w[at + 4u64].cast_signed(), intro_pick: w[at + 5u64],
+    }
+}
+
+pub fn pack(v: Inputs, mut w: [u32]) {
+    w[0u64] = v.song
+    w[1u64] = v.level
+    w[2u64] = v.key
+    w[3u64] = v.ms.cast_unsigned()
+    w[4u64] = v.health.to_bits()
+    w[5u64] = v.held
+    w[6u64] = v.hit_ms.cast_unsigned()
+    w[7u64] = if v.coop { 1u32 } else { 0u32 }
+    w[8u64] = v.intro
+    put_sel(v.sel1, mut w, 9u64)
+    put_sel(v.sel2, mut w, 15u64)
+}
+
+pub fn unpack(w: [u32]) -> Inputs {
+    Inputs {
+        song: w[0u64], level: w[1u64], key: w[2u64], ms: w[3u64].cast_signed(),
+        health: std.f32.from_bits(w[4u64]), held: w[5u64], hit_ms: w[6u64].cast_signed(),
+        coop: w[7u64] != 0u32, intro: w[8u64],
+        sel1: get_sel(w, 9u64), sel2: get_sel(w, 15u64),
+    }
+}
+
+/// Draws rows y0..y1; the slices hold those rows. False without a scene.
+pub fn draw(mut fb: [u32], mut z: [f32], mut scratch: [gh3.raster.ClipVertex], stage: [u8],
+            band: [u8], v: Inputs, y0: i32, y1: i32) -> bool {
+    let scene = gh3.bandgame.scene_for_selected(stage, band, v.song, v.level, v.key, v.ms,
+        v.health, v.held, v.hit_ms, v.sel1, v.sel2, v.coop, v.intro)
+    if !scene.found { return false }
+    scene.y0 = y0
+    scene.y1 = y1
+    gh3.stage_draw.begin(mut fb, mut z)
+    let _ = gh3.stage_draw.draw_pass_scene(mut fb, mut z, mut scratch, stage, scene, false)
+    let _ = gh3.bandgame.draw_scene_selected(mut fb, mut z, stage, band, scene,
+        v.ms, v.held, v.hit_ms, v.sel1, v.sel2, v.coop)
+    let _ = gh3.stage_draw.draw_pass_scene(mut fb, mut z, mut scratch, stage, scene, true)
+    let _ = gh3.stage_draw.draw_beams(mut fb, mut z, stage, scene)
+    true
+}
